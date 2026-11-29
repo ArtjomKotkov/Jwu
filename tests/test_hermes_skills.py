@@ -157,6 +157,16 @@ def test_install_checks_mailbox_availability_in_each_chat():
     assert 'без запасного маршрута' in doc
 
 
+def test_local_review_requires_scope_brief_and_target_comparison_before_verdict():
+    skill = (HERMES_SKILLS / "jwu-job-review/SKILL.md").read_text()
+    brief, gate = skill.split("**Сверка границ перед вердиктом.**", 1)
+    for field in ("критерии готовности", "существенные договорённости", "что не меняем", "точный SHA базы"):
+        assert field in brief
+    assert "передай этот бриф каждому" in brief
+    for marker in ("тот же сценарий на базе", "Вне задачи", "не запускают новый круг", "сделала достижимым"):
+        assert marker in gate.split("## Обязательная запись", 1)[0]
+
+
 def test_native_review_and_voice_callers_do_not_require_a_private_role_catalog():
     for name in ("job-review", "review-pr", "review-queue", "pr-comment", "voice-rewrite"):
         path = HERMES_SKILLS / f"jwu-{name}" / "SKILL.md"
