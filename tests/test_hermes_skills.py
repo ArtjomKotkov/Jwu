@@ -135,6 +135,14 @@ def test_delegated_close_requires_user_decision_after_publication():
     assert 'стандартное закрытие и безопасная уборка не требуют' not in queue
 
 
+def test_post_push_close_menu_distinguishes_review_from_autotests():
+    close = (HERMES_SKILLS / "jwu-close-job/SKILL.md").read_text()
+    start = (HERMES_SKILLS / "jwu-start-job/SKILL.md").read_text()
+    assert '«Закрыть и отправить итог» / «Дождаться ревью» / «Ничего не делать»' in close
+    assert 'не предлагай «Дождаться автотестов»' in close
+    assert 'не жди автотестов после пуша' in start
+
+
 def test_applicable_4test_is_verified_before_work_can_close():
     start = (HERMES_SKILLS / "jwu-start-job/SKILL.md").read_text()
     close = (HERMES_SKILLS / "jwu-close-job/SKILL.md").read_text()
