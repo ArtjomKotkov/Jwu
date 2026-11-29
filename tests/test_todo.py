@@ -284,6 +284,30 @@ def test_board_build_gate_like_conflict(store):
     assert store.get_job(res["taken"][0]["job_id"]).title.startswith("Запустить сборку PR #2")
 
 
+def test_codechat_review_gates_build_on_current_head(store):
+    run = store.start_sync_run(["prs:mine"])
+    for n, state in enumerate(("FAILED", "INPROGRESS", None, "SUCCESSFUL"), 1):
+        builds = [BuildStatus(key="codechat-ai-review", state=state, kind="other")] if state else []
+        store.save_pr_snapshot(run, _approved_pr(n, builds=builds), ["mine"])
+    store.save_pr_snapshot(run, _approved_pr(5, repo="plain"), ["mine"])
+    store.finish_sync_run(run, {"prs:mine": 5})
+    store.set_workspace_settings(store.workspace_id, {todo.BUILD_REQUIRED_SETTING: "*"})
+    board = todo.build(store, store.workspace_id, "me", session="S")
+    by_pr = {i.pr["id"]: i for i in board.items if i.pr}
+    assert {n: i.group for n, i in by_pr.items()} == {
+        1: "fixes", 2: "ai_review_wait", 3: "ai_review_wait", 4: "build", 5: "build"
+    }
+    assert "нейроревью не пройдено" in by_pr[1].problems
+    assert "Ожидает нейроревью" in todo.render_md(board)
+    result = todo.take(store, store.workspace_id, "me", numbers=[by_pr[2].n], session="S")
+    assert not result["taken"] and result["skipped"]
+    store.set_workspace_meta(todo._shown_meta("old"), json.dumps([
+        {"n": 1, "key": by_pr[1].key, "group": "build"},
+    ]))
+    result = todo.take(store, store.workspace_id, "me", numbers=[1], session="old")
+    assert not result["taken"] and "нейроревью не пройдено" in result["skipped"][0]["reason"]
+
+
 def test_build_required_setting(store):
     run = store.start_sync_run(["mine", "prs:mine"])
     store.save_pr_snapshot(run, _approved_pr(2), ["mine"])

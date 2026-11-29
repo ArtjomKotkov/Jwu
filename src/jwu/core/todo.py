@@ -29,7 +29,7 @@ if TYPE_CHECKING:
     from .models import PR, Issue, Job
     from .store import Store
 
-GROUPS = ("simple", "build", "fixes", "demo", "reply", "move", "todo", "review", "close")
+GROUPS = ("simple", "build", "fixes", "ai_review_wait", "demo", "reply", "move", "todo", "review", "close")
 GROUP_TITLES = {
     "reply": "📣 Ответить",
     "move": "➡️ Двигать дальше",
@@ -37,6 +37,7 @@ GROUP_TITLES = {
     "simple": "🔧 Конфликты и сборки",
     "build": "🧪 Запустить сборку",
     "fixes": "✍️ Правки по ревью и QA",
+    "ai_review_wait": "⏳ Ожидает нейроревью",
     "demo": "🎬 Демо и подготовка",
     "todo": "📋 Несделанные задачи",
     "review": "👀 Ждут моего ревью",
@@ -189,6 +190,15 @@ NO_BUILD = "нет сборки на последнем коммите"
 BUILD_RUNNING = "сборка идёт"
 BUILD_RED = "сборка красная"
 TESTS_RED = "тесты упали"
+AI_REVIEW_FAILED = "нейроревью не пройдено"
+AI_REVIEW_KEY = "codechat-ai-review"
+
+
+def _ai_review_state(pr: "PR") -> str:
+    # builds содержит статусы текущего head, а не историю ревью PR.
+    checks = [b for b in pr.builds if b.key.casefold() == AI_REVIEW_KEY]
+    latest = max(checks, key=lambda b: b.date_added, default=None)
+    return latest.state.upper() if latest else ""
 
 
 def _rejected_repeats(store: "Store", pr: "PR") -> int:
@@ -269,6 +279,8 @@ def build(store: "Store", workspace_id: int, login: str, *, session: str = "",
     items: list[Item] = []
     covered: set[str] = set()
     expects_build = build_expected(store, workspace_id)
+    ai_review_repos = {(pr.project, pr.repository) for pr in store.latest_prs()
+                       if any(b.key.casefold() == AI_REVIEW_KEY for b in pr.builds)}
 
     for pr in store.latest_prs("mine"):
         if pr.state and pr.state.upper() != "OPEN":
@@ -285,6 +297,10 @@ def build(store: "Store", workspace_id: int, login: str, *, session: str = "",
         qa = bool(issue and (issue.status or "").casefold() in qa_st)
         if qa:
             review.append(f"QA: {issue.status}")
+        ai_state = _ai_review_state(pr)
+        ai_blocked = (pr.project, pr.repository) in ai_review_repos and ai_state != "SUCCESSFUL"
+        if ai_state == "FAILED":
+            review.append(AI_REVIEW_FAILED)
         tech = []
         if pr.conflicted is True:
             tech.append("конфликт")
@@ -294,15 +310,22 @@ def build(store: "Store", workspace_id: int, login: str, *, session: str = "",
             tech.append(BUILD_RED)
         elif tests_red(pr):
             tech.append(TESTS_RED)
-        elif (not pr.build_state and not pr.tests_pending and expects_build(pr)
+        elif (not ai_blocked and not pr.build_state and not pr.tests_pending and expects_build(pr)
               and not (issue and (issue.status or "").casefold() in demo_st)):
             # сродни конфликту: без сборки на последнем коммите PR дальше не двигают; в очереди
             # CI — ждём («➡️ Двигать дальше» скажет «дождаться»), не в очереди — запустить
             tech.append(NO_BUILD)
-        if not review and not tech:
+        if not review and not tech and not ai_blocked:
             continue
-        group = "fixes" if review else ("build" if tech == [NO_BUILD] else "simple")
+        if review:
+            group = "fixes"
+        elif tech:
+            group = "build" if tech == [NO_BUILD] else "simple"
+        else:
+            group = "ai_review_wait"
         problems = review + tech
+        if ai_blocked and ai_state != "FAILED":
+            problems.append("нейроревью идёт" if ai_state == "INPROGRESS" else "нет результата на последнем коммите")
         if pr.autotests and pr.autotests.state not in ("unknown", "failed"):
             problems.append(pr.autotests.summary())     # «тесты не запускали», «в очереди 10 ч» …
         repeats = _rejected_repeats(store, pr)
@@ -826,6 +849,7 @@ def take(store: "Store", workspace_id: int, login: str, *, numbers: Iterable[int
         raise ValueError(f"keys: нужно столько же ключей, сколько номеров ({len(numbers)})")
     skipped: list[dict] = []
     asked_n: dict[str, int] = {}      # ключ → номер, которым его попросили (в ответе — он, а не новый)
+    shown_builds: set[str] = set()
     if numbers:
         by_n = {row["n"]: row for row in shown}
         for idx, n in enumerate(numbers):
@@ -840,6 +864,8 @@ def take(store: "Store", workspace_id: int, login: str, *, numbers: Iterable[int
                 continue
             wanted_keys.append(row["key"])
             asked_n.setdefault(row["key"], n)
+            if row.get("group") == "build":
+                shown_builds.add(row["key"])
     if group:
         wanted_keys += [i.key for i in board.items if i.group == group and i.taken is None]
     items = {i.key: i for i in board.items}
@@ -864,6 +890,12 @@ def take(store: "Store", workspace_id: int, login: str, *, numbers: Iterable[int
             item = items.get(key)
             if item is None:
                 skipped.append({"key": key, "reason": "больше не требует действия (синк обновился)"})
+                continue
+            if item.group == "ai_review_wait":
+                skipped.append({"key": key, "n": asked_n.get(key, item.n), "reason": "ожидает нейроревью"})
+                continue
+            if key in shown_builds and AI_REVIEW_FAILED in item.problems:
+                skipped.append({"key": key, "n": asked_n[key], "reason": f"{AI_REVIEW_FAILED}: покажи доску заново"})
                 continue
             if item.group == "close":
                 skipped.append({"key": key, "n": asked_n.get(key, item.n), "reason": f"это закрытие работы {key}: «закрой работу {key}» (jwu-close-job)"})
@@ -969,6 +1001,7 @@ _COLUMNS = {
     "simple": ("№", "PR", "Задача", "Заголовок", "Апрувы", "Приоритет", "Что не так", "Взято"),
     "build":  ("№", "PR", "Задача", "Заголовок", "Апрувы", "Приоритет", "Статус", "Взято"),
     "fixes":  ("№", "PR", "Задача", "Заголовок", "Приоритет", "Статус", "Что не так", "Взято"),
+    "ai_review_wait": ("№", "PR", "Задача", "Заголовок", "Приоритет", "Статус", "Нейроревью", "Взято"),
     "todo":   ("№", "Задача", "Заголовок", "Приоритет", "Статус", "Взято"),
     "demo":   ("№", "Задача", "Заголовок", "Приоритет", "Статус", "PR", "Взято"),
     "review": ("№", "PR", "Задача", "Заголовок", "Автор", "Взято"),
@@ -1024,7 +1057,7 @@ def _row(group: str, i: Item) -> list[str]:
         return [str(i.n), pr, key, _title(i), approvals, _prio_cell(i), problems, _taken_cell(i)]
     if group == "build":
         return [str(i.n), pr, key, _title(i), approvals, _prio_cell(i), _cell(i.status), _taken_cell(i)]
-    if group == "fixes":
+    if group in ("fixes", "ai_review_wait"):
         return [str(i.n), pr, key, _title(i), _prio_cell(i), _cell(i.status), problems, _taken_cell(i)]
     if group == "todo":
         status = _cell(i.status) + (" ⚠️ нет в настройках доски" if any("не из настроек доски" in p for p in i.problems) else "")
