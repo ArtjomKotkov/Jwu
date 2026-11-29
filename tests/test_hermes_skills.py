@@ -119,6 +119,30 @@ def test_worker_domain_skills_use_handoff_instead_of_requesting_archive():
                              md.read_text()), md
 
 
+def test_worker_final_report_is_not_a_progress_message():
+    handoff = (ENTRY / "references/hermes-worker-handoff.md").read_text()
+    entry = (ENTRY / "SKILL.md").read_text()
+    assert 'До подтверждённого закрытия и уборки не отправляй `kind=report`' in handoff
+    assert '`kind="text"`' in handoff.split('## Отчёт и архивирование')[1]
+    assert 'не `report`' in entry
+
+
+def test_delegated_close_requires_user_decision_after_publication():
+    close = (HERMES_SKILLS / "jwu-close-job/SKILL.md").read_text()
+    queue = (HERMES_SKILLS / "jwu-review-queue/SKILL.md").read_text()
+    assert 'Закрыть работу №…, убрать её ресурсы и отправить итог оркестратору?' in close
+    assert 'отдельный вопрос о стандартном закрытии или уборке не нужен' not in close
+    assert 'стандартное закрытие и безопасная уборка не требуют' not in queue
+
+
+def test_applicable_4test_is_verified_before_work_can_close():
+    start = (HERMES_SKILLS / "jwu-start-job/SKILL.md").read_text()
+    close = (HERMES_SKILLS / "jwu-close-job/SKILL.md").read_text()
+    assert '**коммит → пуш → PR → 4TEST (если нужен)**' in start
+    assert 'актуальный 4TEST не дублируй' in start
+    assert 'неопубликованный или устаревший обязательный 4TEST' in close
+
+
 def test_install_checks_mailbox_availability_in_each_chat():
     doc = (ENTRY / "references/install.md").read_text()
     assert 'отдельно в чате оркестратора' in doc and 'в связанном чате воркера' in doc
