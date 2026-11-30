@@ -85,6 +85,17 @@ def test_delegated_look_is_tracked_work_even_without_code_changes():
     assert "Просьба только посмотреть или объяснить не требует взятия" not in start
 
 
+def test_worker_first_brief_defaults_to_start_unless_explicitly_transferred():
+    for path in (ENTRY / "SKILL.md", ENTRY / "references/hermes-worker-handoff.md"):
+        text = path.read_text()
+        for marker in ("по умолчанию", "`jwu-start-job`", "`jwu-continue-job`", "точным `job_id`"):
+            assert marker in text.lower(), (path, marker)
+    start = (HERMES_SKILLS / "jwu-start-job/SKILL.md").read_text()
+    resume = (HERMES_SKILLS / "jwu-continue-job/SKILL.md").read_text()
+    assert "запросить уточнение, а не перейти в `jwu-continue-job` или создать дубль" in start
+    assert "Сам ID без поручения продолжить не считается передачей" in resume
+
+
 def test_worker_handoff_uses_typed_mailbox_actions_in_order():
     handoff = (ENTRY / "references/hermes-worker-handoff.md").read_text()
     commands = [json.loads(line) for line in handoff.splitlines() if line.startswith('{"action"')]
