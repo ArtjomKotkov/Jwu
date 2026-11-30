@@ -390,6 +390,28 @@ def test_task_url_jira_and_github():
     assert task_url("", "AB-1") == ""
 
 
+def test_take_starts_new_review_fix_cycle_after_close(store):
+    _seed(store)
+    key = "P/r#2"
+
+    def take_cycle(session):
+        board = todo.build(store, store.workspace_id, "me", session=session)
+        item = next(i for i in board.items if i.key == key)
+        assert item.group == "fixes" and item.taken is None
+        result = todo.take(store, store.workspace_id, "me", numbers=[item.n], session=session, keys=[key])
+        assert not result["skipped"]
+        return result["taken"][0]["job_id"]
+
+    old_id = take_cycle("first")
+    store.set_job_status(old_id, "done")
+    new_id = take_cycle("follow-up")
+    assert new_id != old_id
+    assert store.get_job(old_id).status == "done"
+    job = store.get_job(new_id)
+    assert job.status == "active"
+    assert [(pr.project, pr.repo, pr.pr_id) for pr in job.prs] == [("P", "r", 2)]
+
+
 def test_take_resolves_by_shown_board_not_rebuilt(store):
     """Состав доски сменился между показом и взятием: номер берёт показанное или отказ."""
     _seed(store)

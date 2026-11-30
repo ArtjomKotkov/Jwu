@@ -167,6 +167,17 @@ def test_local_review_requires_scope_brief_and_target_comparison_before_verdict(
         assert marker in gate.split("## Обязательная запись", 1)[0]
 
 
+def test_closed_jobs_are_context_not_a_resume_target():
+    start = (HERMES_SKILLS / "jwu-start-job/SKILL.md").read_text()
+    resume = (HERMES_SKILLS / "jwu-continue-job/SKILL.md").read_text()
+    qa = (HERMES_SKILLS / "jwu-qa-triage/SKILL.md").read_text()
+    assert "Новые замечания после закрытия — новый цикл даже на том же PR" in start
+    assert "бери её штатным `todo_take`" in start
+    assert "Только `paused` можно возобновить" in resume
+    assert "закрытую не переоткрывай" in qa
+    assert not any("jwu_job_reopen" in text or "job reopen" in text for text in (start, resume, qa))
+
+
 def test_native_review_and_voice_callers_do_not_require_a_private_role_catalog():
     for name in ("job-review", "review-pr", "review-queue", "pr-comment", "voice-rewrite"):
         path = HERMES_SKILLS / f"jwu-{name}" / "SKILL.md"
