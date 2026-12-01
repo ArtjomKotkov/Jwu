@@ -141,6 +141,17 @@ def test_all_client_bundles_keep_publication_as_the_goal():
         assert "Если цель — публикация, вернись к отправке через `jwu-start-job`" in close, client
 
 
+def test_routine_worker_updates_are_neither_sent_nor_echoed():
+    for path in (ENTRY / "SKILL.md", ENTRY / "references/hermes-worker-handoff.md"):
+        text = path.read_text()
+        assert "Не отправляй промежуточные статусы" in text
+        assert "не пересказывай письмо пользователю" in text
+        assert "не проси регулярных отчётов" in text
+        assert "разовый вопрос" in text
+        assert "при необходимости отправь рабочее сообщение" not in text.lower()
+        assert "при необходимости сообщи оркестратору остаток" not in text.lower()
+
+
 def test_worker_handoff_uses_typed_mailbox_actions_in_order():
     handoff = (ENTRY / "references/hermes-worker-handoff.md").read_text()
     commands = [json.loads(line) for line in handoff.splitlines() if line.startswith('{"action"')]
