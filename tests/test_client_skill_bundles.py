@@ -11,6 +11,7 @@ from jwu.skills_install import EXPECTED_SKILLS, install_skills, skill_bundle
 
 
 HERMES_ONLY = {
+    "jwu-review-intake",
     "jwu-hermes-role-samples", "jwu-4test-message", "jwu-duty", "jwu-qa-triage", "jwu-reportbot",
 }
 ROLE_REFERENCES = {

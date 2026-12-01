@@ -236,6 +236,27 @@ def test_every_review_round_checks_the_whole_pr_not_just_latest_fixes():
     assert "известные риски для цели всего PR" in start
 
 
+def test_ci_minor_findings_are_not_filtered_as_local_nits():
+    skills = {n: (HERMES_SKILLS / n / "SKILL.md").read_text() for n in
+              ("jwu-start-job", "jwu-job-review", "jwu-build-failure")}
+    for text in skills.values():
+        assert "`minor`" in text and "#56" in text and "#63" in text
+    start = skills["jwu-start-job"]
+    for marker in ("решением по каждому", "исправляем", "не правим — почему",
+                   "нужно согласовать расширение", "без отдельного широкого прогона"):
+        assert marker in start
+    assert "относится к находкам **локального ревью**" in skills["jwu-job-review"]
+
+
+def test_own_pr_findings_pass_through_intake_before_action():
+    for name in ("start-job", "continue-job", "job-review", "build-failure", "pr-comment"):
+        text = (HERMES_SKILLS / f"jwu-{name}/SKILL.md").read_text()
+        assert "`jwu-review-intake`" in text, name
+        assert "Блокеры/важные → собрать правки" not in text
+    for name in ("review-pr", "review-queue"):
+        assert "jwu-review-intake" not in (HERMES_SKILLS / f"jwu-{name}/SKILL.md").read_text()
+
+
 def test_review_rounds_do_not_trigger_full_test_reruns():
     start = (HERMES_SKILLS / "jwu-start-job/SKILL.md").read_text()
     review = (HERMES_SKILLS / "jwu-job-review/SKILL.md").read_text()
@@ -245,6 +266,18 @@ def test_review_rounds_do_not_trigger_full_test_reruns():
     assert "того же упавшего теста на чистой базе" in start
     assert "новый круг сам по себе не запускает тесты" in review
     assert "сверь в журнале снимок, базу, окружение" in resume
+
+
+def test_work_target_merge_is_a_publication_step_not_a_test_trigger():
+    start = (HERMES_SKILLS / "jwu-start-job/SKILL.md").read_text()
+    before, finish = start.split("## 5 — финиш и публикация", 1)
+    assert "не вливай target при старте" in before
+    assert "если поручено разрешить конфликт" in before
+    assert "Если ветка не отстала, merge не нужен" in finish
+    assert "чистый merge не запускает повторные тесты" in finish
+    assert "после разрешения конфликтов" in finish
+    assert "ревью всего итогового диффа" in finish
+    assert "коммит правок → merge target → проверки разрешённых конфликтов → ревью всего итогового диффа → пуш" in finish
 
 
 def test_closed_jobs_are_context_not_a_resume_target():
