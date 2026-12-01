@@ -1095,21 +1095,27 @@ async def jwu_git_switch(branch: str, path: str = "", create: bool = False, base
 
 @mcp.tool()
 async def jwu_git_sync(path: str = "", action: str = "start", target: str = "", mode: str = "",
-                       user_approved: bool = False, workspace: Optional[str] = None) -> dict:
+                       user_approved: bool = False, workspace: Optional[str] = None,
+                       files: Optional[list[str]] = None, job_id: Optional[int] = None) -> dict:
     """Git: подтянуть целевую ветку в текущую. action: start (fetch + merge|rebase origin/<target>;
     target и mode по умолчанию из политики репозитория; перед этим backup-ссылка) | continue
     (конфликты решены — завершить) | abort (отменить merge/rebase). Конфликт — ok:false и список
-    файлов: реши их правками и вызови continue. Откатить всё — jwu_git_undo(backup)."""
+    файлов. После правки вызови continue с точным списком всех ещё конфликтующих files,
+    абсолютным path рабочей копии активной работы и user_approved=True; job_id можно указать для сверки. Без files
+    continue ничего не индексирует. Посторонние staged/изменённые tracked файлы блокируют продолжение;
+    untracked не добавляются. Откатить всё — jwu_git_undo(backup)."""
     from .core import gitops
 
     def run(c):
         if action == "continue":
-            return gitops.sync_continue(c)
+            return gitops.sync_continue(c, files=files, job_id=job_id, user_approved=user_approved)
+        if files is not None:
+            raise ValueError("files допустим только для action='continue'")
         if action == "abort":
-            return gitops.sync_abort(c)
+            return gitops.sync_abort(c, job_id=job_id, user_approved=user_approved)
         if action != "start":
             raise ValueError("action: start | continue | abort")
-        return gitops.sync(c, target=target, mode=mode, user_approved=user_approved)
+        return gitops.sync(c, target=target, mode=mode, user_approved=user_approved, job_id=job_id)
 
     return _git_call(path, workspace, run)
 
@@ -1173,17 +1179,49 @@ async def jwu_git_squash(message: str = "", path: str = "", onto: str = "", dry_
 @mcp.tool()
 async def jwu_git_push(path: str = "", force: bool = False, dry_run: bool = False, user_approved: bool = False,
                        job_id: Optional[int] = None, repo: str = "",
-                       workspace: Optional[str] = None) -> dict:
+                       workspace: Optional[str] = None, pr_id: Optional[int] = None, pr_project: str = "",
+                       pr_repo: str = "", expected_head: str = "", expected_remote_sha: str = "",
+                       expected_destination: str = "") -> dict:
     """ВНЕШНЯЯ ЗАПИСЬ: пуш текущей ветки в одноимённую на origin — единственный инструмент пуша.
     dry_run — что уйдёт (ветка, новые коммиты); показать и спросить «да», потом dry_run=False.
     job_id — пуш ветки рабочей копии работы: папку jwu найдёт сам и проверит, что ветка — та,
     что у работы (repo — какая копия, если их несколько); path тогда не нужен.
-    force — только --force-with-lease и только если ветка разошлась (своя, переписанная).
+    pr_id + job_id — отправить только fast-forward в существующую исходную ветку связанного открытого
+    Bitbucket PR; pr_project/pr_repo уточняют связь, repo выбирает копию. dry_run=True показывает
+    branch, work_branch, expected_head, expected_remote_sha и expected_destination. Передай три expected_* без изменений.
+    В режиме PR path и force запрещены. В обычном режиме force — только --force-with-lease при расхождении.
     Под политикой: ask — user_approved после «да»; grant (develop, release* …) — «да» мало,
     нужен допуск пользователя (запрос уходит в бот; ask_user скажет как); deny — никогда.
     Отказ — ответ {ok: false, blocked, reason, ask_user, retry}: сделай, что в ask_user."""
     from .core import gitops
 
+    if pr_id is not None:
+        from .core import jobspace
+
+        if job_id is None or path or force:
+            raise ValueError("Для пуша в PR нужен job_id; path и force запрещены")
+        ws = _resolve(workspace)
+        if ws.provider != "jira" or not ws.prs_enabled:
+            raise ValueError("Нужен воркспейс с включённым Bitbucket")
+        store = _store_only(workspace)
+        job = store.get_job(job_id)
+        if job is None:
+            raise ValueError(f"Работа #{job_id} не найдена")
+        bb = _builds_svc(workspace).bitbucket
+        if bb is None:
+            raise ValueError("Bitbucket недоступен")
+        try:
+            result = jobspace.push_linked_pr(store, job, repo, pr_id=pr_id, pr_project=pr_project, pr_repo=pr_repo,
+                                             read_pr=bb.pr_raw, read_clone_urls=bb.clone_urls, notify=_grant_notify,
+                                             dry_run=dry_run, user_approved=user_approved, expected_head=expected_head,
+                                             expected_remote_sha=expected_remote_sha, expected_destination=expected_destination)
+        except gitops.Blocked as blocked:
+            result = blocked.to_dict()
+        except jobspace.JobSpaceError as exc:
+            raise ValueError(str(exc)) from exc
+        return _stamp(result, ws)
+    if pr_project or pr_repo or expected_head or expected_remote_sha or expected_destination:
+        raise ValueError("Параметры пуша в PR требуют pr_id")
     if job_id is not None:
         return _push_job(int(job_id), repo, dry_run=dry_run, user_approved=user_approved, force=force,
                          workspace=workspace)

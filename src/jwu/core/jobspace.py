@@ -331,6 +331,40 @@ def push_worktree(store: "Store", job: "Job", repo: str = "", *, dry_run: bool =
     return {**out, "repo": res["meta"].get("repo", "")}
 
 
+def push_linked_pr(store: "Store", job: "Job", repo: str, *, pr_id: int, pr_project: str, pr_repo: str,
+                   read_pr, read_clone_urls, notify, dry_run: bool, user_approved: bool, expected_head: str,
+                   expected_remote_sha: str, expected_destination: str) -> dict:
+    """Only trust the live source of a fully identified link on this active job."""
+    from . import gitops
+
+    links = [p for p in job.prs if p.pr_id == pr_id and (not pr_project or p.project == pr_project)
+             and (not pr_repo or p.repo == pr_repo)]
+    if job.status != "active" or len(links) != 1 or not links[0].project or not links[0].repo:
+        raise JobSpaceError("Нужен однозначно связанный PR активной работы (pr_id, pr_project, pr_repo)")
+    link = links[0]
+    raw = read_pr(link.project, link.repo, pr_id)
+    source = raw.get("fromRef") or {}
+    ref = source.get("id") or ""
+    repository = source.get("repository") or {}
+    project, slug = (repository.get("project") or {}).get("key"), repository.get("slug")
+    if raw.get("id") != pr_id or raw.get("state") != "OPEN" or not ref.startswith("refs/heads/") or not project or not slug:
+        raise JobSpaceError("Нужен открытый Bitbucket PR с исходным репозиторием и веткой")
+    clone_urls = [u["href"] for u in (repository.get("links") or {}).get("clone", []) if u.get("href")]
+    if not clone_urls:
+        clone_urls = read_clone_urls(project, slug)
+    tree = _job_worktree(store, job, repo)
+    try:
+        ctx = gitops.context(store, tree["ref"], notify=notify)
+        result = gitops.push_pr_source(ctx, job_id=job.id, source_repo=f"{project}/{slug}", branch=ref.removeprefix("refs/heads/"),
+                                       clone_urls=clone_urls, dry_run=dry_run,
+                                       user_approved=user_approved, expected_head=expected_head,
+                                       expected_remote_sha=expected_remote_sha, expected_destination=expected_destination,
+                                       live_sha=source.get("latestCommit") or "")
+    except gitops.GitOpError as exc:
+        raise JobSpaceError(str(exc)) from exc
+    return {**result, "pr_id": pr_id, "pr_project": link.project, "pr_repo": link.repo}
+
+
 # --------------------------------------------------------------------------- #
 # Порты стенда
 # --------------------------------------------------------------------------- #

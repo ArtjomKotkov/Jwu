@@ -719,9 +719,9 @@ def grant_direct(store: "Store", *, remote: str, branch: str, op: str, head: str
     return answer_grant(store, int(req["id"]), allow=True, via=via, policy=policy)
 
 
-def consume_grant(store: "Store", *, remote: str, branch: str, op: str, head: str = "",
-                  policy: Optional[Policy] = None) -> Optional[dict]:
-    """Живой допуск под операцию → отметить использованным и вернуть; нет — None."""
+def available_grant(store: "Store", *, remote: str, branch: str, op: str, head: str = "",
+                    policy: Optional[Policy] = None) -> Optional[dict]:
+    """Найти живой допуск, не расходуя его до проверки остальных веток операции."""
     policy = policy or load(store)
     ensure_schema(store.conn)
     now = _iso()
@@ -734,10 +734,20 @@ def consume_grant(store: "Store", *, remote: str, branch: str, op: str, head: st
             continue
         if policy.grant_bind == "head" and row["head_sha"] and not head:
             continue
-        store.conn.execute("UPDATE git_grants SET status = 'used', used_at = ? WHERE id = ?", (now, row["id"]))
-        store.conn.commit()
         return dict(row)
     return None
+
+
+def consume_grant(store: "Store", *, remote: str, branch: str, op: str, head: str = "",
+                  policy: Optional[Policy] = None) -> Optional[dict]:
+    row = available_grant(store, remote=remote, branch=branch, op=op, head=head, policy=policy)
+    if row is None:
+        return None
+    now = _iso()
+    used = store.conn.execute("UPDATE git_grants SET status = 'used', used_at = ? WHERE id = ?"
+                              " AND status = 'granted' AND expires_at > ?", (now, row["id"], now))
+    store.conn.commit()
+    return row if used.rowcount else None
 
 
 # --------------------------------------------------------------------------- #
