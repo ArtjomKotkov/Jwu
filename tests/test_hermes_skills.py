@@ -2,6 +2,8 @@
 
 import json
 import re
+import subprocess
+import sys
 from pathlib import Path
 
 from jwu.skills_install import install_skills, skill_bundle
@@ -53,11 +55,28 @@ def test_native_role_samples_install_with_all_references(tmp_path):
     project = HERMES_SKILLS / skill
     installed = tmp_path / skill
     assert (installed / "SKILL.md").read_bytes() == (project / "SKILL.md").read_bytes()
-    assert {p.stem for p in (installed / "references").glob("*.md")} == roles
+    assert {p.stem for p in (installed / "references").glob("*.md")} == roles | {"named-agents"}
     for role in roles:
         ref = f"references/{role}.md"
         assert ref in (installed / "SKILL.md").read_text(encoding="utf-8")
         assert (installed / ref).read_bytes() == (project / ref).read_bytes()
+
+
+def test_named_sample_delivery_is_explicit_idempotent_and_non_overwriting(tmp_path):
+    install_skills(tmp_path / "skills", target="jwu-hermes")
+    script = tmp_path / "skills/jwu-hermes-role-samples/scripts/install_named_agents.py"
+    args = [sys.executable, str(script), "--hermes-home", str(tmp_path)]
+    agents = tmp_path / "agents"
+    assert not agents.exists()
+    subprocess.run(args, check=True, capture_output=True)
+    paths = sorted(agents.glob("*.md"))
+    assert {p.stem for p in paths} == {"reviewer-jwu-sample", "review-filter-sample", "voice-writer-sample"}
+    times = {p: p.stat().st_mtime_ns for p in paths}
+    subprocess.run(args, check=True, capture_output=True)
+    assert {p: p.stat().st_mtime_ns for p in paths} == times
+    paths[0].write_text("user definition\n")
+    assert subprocess.run(args, capture_output=True).returncode == 1
+    assert paths[0].read_text() == "user definition\n"
 
 
 def test_documented_desktop_handoff_checks_worker_before_sending():
@@ -94,6 +113,32 @@ def test_worker_first_brief_defaults_to_start_unless_explicitly_transferred():
     resume = (HERMES_SKILLS / "jwu-continue-job/SKILL.md").read_text()
     assert "запросить уточнение, а не перейти в `jwu-continue-job` или создать дубль" in start
     assert "Сам ID без поручения продолжить не считается передачей" in resume
+
+
+def test_blocked_publication_keeps_sending_the_pr_as_the_goal():
+    start = (HERMES_SKILLS / "jwu-start-job/SKILL.md").read_text()
+    blocked = start.split("**Если публикация упёрлась в инструмент.**", 1)[1].split("\n\n", 1)[0]
+    assert "сначала проверь доступный разрешённый способ" in blocked
+    assert "паузу не рекомендуй" in blocked
+    assert "ту же работу и рабочую копию" in blocked
+    assert "не подменяй" in blocked
+    examples = (HERMES_SKILLS / "jwu-session-init/references/clarify-menu-russian.md").read_text()
+    example = examples.split("## Пример — PR ещё не обновлён", 1)[1].split("\n## ", 1)[0]
+    assert "PR #42 ещё не обновлён" in example
+    assert "Отправить правки в PR #42" in example
+
+
+def test_all_client_bundles_keep_publication_as_the_goal():
+    for client in ("claude", "codex", "cursor", "jwu-hermes"):
+        bundle = skill_bundle(client)
+        menu = (bundle / "jwu-session-init/references/clarify-menu-russian.md").read_text()
+        start = (bundle / "jwu-start-job/SKILL.md").read_text()
+        close = (bundle / "jwu-close-job/SKILL.md").read_text()
+        assert "Оставить исправление только на машине" not in menu, client
+        assert "Не предлагай хранение правок на машине как вариант" in menu, client
+        assert "**Если публикация упёрлась в инструмент.**" in start, client
+        assert "паузу не рекомендуй" in start, client
+        assert "Если цель — публикация, вернись к отправке через `jwu-start-job`" in close, client
 
 
 def test_worker_handoff_uses_typed_mailbox_actions_in_order():
@@ -178,6 +223,30 @@ def test_local_review_requires_scope_brief_and_target_comparison_before_verdict(
         assert marker in gate.split("## Обязательная запись", 1)[0]
 
 
+def test_every_review_round_checks_the_whole_pr_not_just_latest_fixes():
+    for client in ("jwu-hermes", "claude", "codex", "cursor"):
+        for name in ("jwu-job-review", "jwu-review-pr"):
+            skill = (skill_bundle(client) / name / "SKILL.md").read_text()
+            assert "Каждый круг, включая повторный" in skill, (client, name)
+            assert "цели всего PR" in skill, (client, name)
+            assert "не даёт зелёный свет" in skill, (client, name)
+        queue = (skill_bundle(client) / "jwu-review-queue/SKILL.md").read_text()
+        assert "весь дифф и цель каждого PR" in queue, client
+    start = (HERMES_SKILLS / "jwu-start-job/SKILL.md").read_text()
+    assert "известные риски для цели всего PR" in start
+
+
+def test_review_rounds_do_not_trigger_full_test_reruns():
+    start = (HERMES_SKILLS / "jwu-start-job/SKILL.md").read_text()
+    review = (HERMES_SKILLS / "jwu-job-review/SKILL.md").read_text()
+    resume = (HERMES_SKILLS / "jwu-continue-job/SKILL.md").read_text()
+    assert "3 — правки и проверки" not in start
+    assert "один согласованный набор на готовом кандидате, затем выполни финальное независимое ревью всего диффа" in start
+    assert "того же упавшего теста на чистой базе" in start
+    assert "новый круг сам по себе не запускает тесты" in review
+    assert "сверь в журнале снимок, базу, окружение" in resume
+
+
 def test_closed_jobs_are_context_not_a_resume_target():
     start = (HERMES_SKILLS / "jwu-start-job/SKILL.md").read_text()
     resume = (HERMES_SKILLS / "jwu-continue-job/SKILL.md").read_text()
@@ -196,3 +265,4 @@ def test_native_review_and_voice_callers_do_not_require_a_private_role_catalog()
         assert 'skill_view(name="jwu-hermes-roles")' not in text, path
         dependency = "jwu-voice-rewrite" if name == "pr-comment" else "jwu-hermes-role-samples"
         assert f"jwu-hermes/{dependency}" in text, path
+        assert "agent_profile" in text, path

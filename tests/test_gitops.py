@@ -6,6 +6,7 @@ import pytest
 
 from jwu.core import gitops as go
 from jwu.core import gitpolicy as gp
+from jwu.core import jobspace
 from jwu.core.store import Store
 
 
@@ -79,6 +80,57 @@ def test_main_folder_commit_needs_yes(store, repo):
     with pytest.raises(go.Blocked):
         go.commit(ctx, "b")
     assert go.commit(ctx, "b", user_approved=True)["committed"]
+
+
+def test_explicit_commit_rejects_other_staged_files_before_staging(store, repo):
+    ctx = go.context(store, str(repo))
+    (repo / "a.txt").write_text("approved\n")
+    (repo / " other.txt").write_text("unapproved\n")
+    sh(repo, "add", "--", " other.txt")
+    head = sh(repo, "rev-parse", "HEAD")
+    index = sh(repo, "write-tree")
+    with pytest.raises(go.GitOpError, match="в индексе"):
+        go.commit(ctx, "approved only", files=["a.txt"], user_approved=True)
+    assert sh(repo, "rev-parse", "HEAD") == head
+    assert sh(repo, "write-tree") == index
+
+
+def test_bound_commit_and_push_from_job_copy(store, repo, tmp_path):
+    job = store.create_job("PROJ-1", "x")
+    copy = tmp_path / "jobs" / "copy"
+    sh(repo, "worktree", "add", "-qb", "PROJ-1-fix", str(copy))
+    store.add_job_resource(job.id, "worktree", str(copy), {"repo": str(repo), "branch": "PROJ-1-fix"})
+    ctx = go.context(store, str(copy))
+    (copy / "a.txt").write_text("2\n")
+    (copy / "unrelated.txt").write_text("leave me alone\n")
+    head = sh(copy, "rev-parse", "HEAD")
+    with pytest.raises(go.GitOpError, match="рабочая копия"):
+        go.commit(ctx, "fix", job_id=job.id + 1, files=["a.txt"], user_approved=True)
+    with pytest.raises(go.GitOpError, match="подтверждение"):
+        go.commit(ctx, "fix", job_id=job.id, files=["a.txt"])
+    sh(copy, "switch", "-qc", "wrong-branch")
+    with pytest.raises(go.GitOpError, match="ветка не совпадает"):
+        go.commit(go.context(store, str(copy)), "fix", job_id=job.id, files=["a.txt"], user_approved=True)
+    sh(copy, "switch", "-q", "PROJ-1-fix")
+    assert sh(copy, "rev-parse", "HEAD") == head
+    assert sh(copy, "diff", "--cached") == ""
+    result = go.commit(ctx, "fix", job_id=job.id, files=["a.txt"], user_approved=True)
+    assert result["committed"] and sh(copy, "show", "--format=", "--name-only", "HEAD") == "a.txt"
+    assert (copy / "unrelated.txt").exists()
+    (copy / "unrelated.txt").unlink()
+    assert jobspace.push_worktree(store, job, str(copy), user_approved=True)["pushed"]
+    assert sh(copy, "ls-remote", "origin", "refs/heads/PROJ-1-fix").split()[0] == sh(copy, "rev-parse", "HEAD")
+
+
+def test_explicit_commit_uses_literal_file_names_and_rejects_empty_list(store, repo):
+    ctx = go.context(store, str(repo))
+    (repo / "[a].txt").write_text("literal")
+    (repo / "a.txt").write_text("not selected")
+    with pytest.raises(go.GitOpError, match="хотя бы один файл"):
+        go.commit(ctx, "empty", files=[], user_approved=True)
+    res = go.commit(ctx, "literal only", files=["[a].txt"], user_approved=True)
+    assert res["committed"] and sh(repo, "show", "--format=", "--name-only", "HEAD") == "[a].txt"
+    assert sh(repo, "status", "--porcelain") == "M a.txt"
 
 
 def test_push_ask_then_approved(store, repo):

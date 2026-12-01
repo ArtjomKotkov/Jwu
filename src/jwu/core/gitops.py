@@ -299,20 +299,70 @@ def _need_branch(ctx: Ctx) -> None:
         raise GitOpError(f"{ctx.root}: не на ветке (detached HEAD)")
 
 
-def commit(ctx: Ctx, message: str, *, files: Optional[list[str]] = None, user_approved: bool = False) -> dict:
+def _check_commit_worktree(ctx: Ctx, job_id: int) -> None:
+    root, path = Path(ctx.root).resolve(), Path(ctx.path)
+    job = ctx.store.get_job(job_id)
+    if (not path.is_absolute() or path.resolve() != root or ctx.job_id != job_id
+            or job is None or job.status != "active"):
+        raise GitOpError(f"Нужна зарегистрированная рабочая копия активной работы #{job_id}")
+    matches = [r for r in ctx.store.job_resources(job_id)
+               if r["kind"] == "worktree" and Path(r["ref"]).resolve() == root]
+    if len(matches) != 1 or matches[0]["meta"].get("branch") != ctx.branch:
+        raise GitOpError(f"Рабочая копия или ветка не совпадает с работой #{job_id}")
+    source = matches[0]["meta"].get("repo")
+    origin = gp.repo_of(source, ctx.runner) if source else None
+    args = ("rev-parse", "--path-format=absolute", "--git-common-dir")
+    if not origin or not ctx.remote or origin["remote"] != ctx.remote:
+        raise GitOpError(f"Репозиторий не совпадает с работой #{job_id}")
+    code, common = ctx.runner(["git", "-C", origin["root"], *args])
+    if code or not common or Path(common).resolve() != Path(ctx.git(*args)).resolve():
+        raise GitOpError(f"Репозиторий не совпадает с работой #{job_id}")
+
+
+def _check_commit_index(ctx: Ctx, files: list[str]) -> None:
+    # name-status starts with a status token, so runner.strip() cannot eat a
+    # leading space from a filename. Disable rename pairing for NUL path pairs.
+    staged = ctx.git("diff", "--cached", "--no-renames", "--name-status", "-z")
+    extra = set(staged.split("\0")[1::2]) - set(files)
+    if extra:
+        raise GitOpError("Лишние файлы в индексе: " + ", ".join(repr(p) for p in sorted(extra)))
+
+
+def commit(ctx: Ctx, message: str, *, files: Optional[list[str]] = None,
+           user_approved: bool = False, job_id: Optional[int] = None) -> dict:
     _need_branch(ctx)
     if not (message or "").strip():
         raise GitOpError("Пустое сообщение коммита — его пишет jwu-commit-message")
-    changed = ctx.git("status", "--porcelain", "--", *(files or []), check=False).splitlines()
+    if job_id is not None:
+        _check_commit_worktree(ctx, job_id)
+        if not user_approved:
+            raise GitOpError("Для коммита работы требуется явное подтверждение пользователя")
+        if files is None:
+            raise GitOpError("Для коммита работы перечисли точные файлы")
+    if files is not None:
+        if not files:
+            raise GitOpError("Перечисли хотя бы один файл для коммита")
+        for name in files:
+            path = Path(name)
+            full = Path(ctx.root) / path
+            if (not name or name == "." or path.is_absolute() or path.as_posix() != name
+                    or ".." in path.parts or (full.is_dir() and not full.is_symlink())):
+                raise GitOpError(f"Нужен точный путь файла от корня репозитория: {name!r}")
+        _check_commit_index(ctx, files)
+    changed = ctx.git("--literal-pathspecs", "status", "--porcelain", "--", *(files or [])).splitlines()
     if not changed:
         return {"ok": True, "committed": False, "reason": "нечего коммитить"}
     gate(ctx, "commit", user_approved=user_approved, detail=f"{len(changed)} файлов: {message.splitlines()[0][:80]}")
-    if files:
-        ctx.git("add", "--", *files)
+    if files is not None:
+        ctx.git("--literal-pathspecs", "add", "--", *files)
+        _check_commit_index(ctx, files)
     else:
         ctx.git("add", "-A")
     staged = ctx.git("diff", "--cached", "--name-status").splitlines()
-    ctx.git("commit", "-q", "-m", message)
+    if files is not None:
+        ctx.git("--literal-pathspecs", "commit", "-q", "-m", message, "--only", "--", *files)
+    else:
+        ctx.git("commit", "-q", "-m", message)
     ctx.refresh()
     _record(ctx, f"коммит {ctx.head[:8]} «{message.splitlines()[0][:80]}» ({len(staged)} файлов)")
     return {"ok": True, "committed": True, "sha": ctx.head[:12], "branch": ctx.branch, "files": staged}

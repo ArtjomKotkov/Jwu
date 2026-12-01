@@ -15,7 +15,8 @@ HERMES_ONLY = {
 }
 ROLE_REFERENCES = {
     "references/review-filter-sample.md", "references/reviewer-jwu-sample.md",
-    "references/voice-writer-sample.md",
+    "references/voice-writer-sample.md", "references/named-agents.md",
+    "scripts/install_named_agents.py",
 }
 ORCHESTRATOR_SUPPORT = {
     "references/hermes-worker-handoff.md", "references/install.md", "scripts/run_with_gateway.sh",

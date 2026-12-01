@@ -1067,13 +1067,20 @@ async def jwu_git_log(path: str = "", n: int = 20, ref: str = "", workspace: Opt
 
 @mcp.tool()
 async def jwu_git_commit(message: str, path: str = "", files: Optional[list[str]] = None,
-                         user_approved: bool = False, workspace: Optional[str] = None) -> dict:
-    """Git: add + commit (files — только эти, иначе всё). Сообщение — из jwu-commit-message.
+                         user_approved: bool = False, workspace: Optional[str] = None,
+                         job_id: Optional[int] = None) -> dict:
+    """Git: add + commit. С files — точные файлы, лишнее в индексе блокирует коммит.
+    С job_id обязательны workspace, абсолютный путь корня копии, files и явное «да».
+    Работа должна быть активна, копия, ветка и репозиторий должны совпасть с её ресурсом.
+    Без job_id и files — прежнее поведение add -A. Сообщение — из jwu-commit-message.
     Под политикой: в копии работы обычно allow, в основной папке и общих ветках — ask
     (user_approved после «да»), в прод-ветках — deny. Отказ — {blocked, ask_user, retry}."""
     from .core import gitops
 
-    return _git_call(path, workspace, lambda c: gitops.commit(c, message, files=files, user_approved=user_approved))
+    if job_id is not None and (not path.strip() or not workspace or not workspace.strip()):
+        raise ValueError("Для коммита работы явно укажи path и workspace")
+    return _git_call(path, workspace, lambda c: gitops.commit(
+        c, message, files=files, user_approved=user_approved, job_id=job_id))
 
 
 @mcp.tool()
