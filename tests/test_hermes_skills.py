@@ -147,14 +147,40 @@ def test_routine_worker_updates_are_neither_sent_nor_echoed():
         assert "Не отправляй промежуточные статусы" in text
         assert "не пересказывай письмо пользователю" in text
         assert "не проси регулярных отчётов" in text
-        assert "разовый вопрос" in text
+        for required in ('«разошли всем»', '[JWU-BROADCAST]', 'Принял, делаю',
+                         'reply_to', 'request_id', 'не печатай `[SILENT]`'):
+            assert required in text, (path, required)
+        for obsolete in ('после однократного подтверждения взятия', 'отправь номер оркестратору',
+                         'отправь вопрос оркестратору', 'отправь оркестратору вопрос', 'разовый вопрос'):
+            assert obsolete not in text.lower(), (path, obsolete)
         assert "при необходимости отправь рабочее сообщение" not in text.lower()
         assert "при необходимости сообщи оркестратору остаток" not in text.lower()
 
 
+def test_worker_domain_entrypoints_do_not_reintroduce_progress_mail():
+    obsolete = {
+        'jwu-start-job': 'сообщай ход работы',
+        'jwu-session-init': 'рабочие вопросы передавай связанному оркестратору',
+        'jwu-close-job': 'сообщи остаток обычным рабочим сообщением',
+        'jwu-review-queue': 'перечисли остаток рабочим сообщением',
+    }
+    for skill, instruction in obsolete.items():
+        assert instruction not in (HERMES_SKILLS / skill / 'SKILL.md').read_text().lower(), skill
+
+
+def test_broadcast_receipt_retries_the_same_reply_to_the_same_letter():
+    handoff = (ENTRY / 'references/hermes-worker-handoff.md').read_text()
+    receipt, = [json.loads(line) for line in handoff.splitlines() if line.startswith('{"action"')
+                and json.loads(line).get('kind') == 'reply']
+    assert receipt == {'action': 'send', 'kind': 'reply', 'recipient': 'ORCHESTRATOR_ID',
+                       'reply_to': 'MESSAGE_ID', 'request_id': 'broadcast-ack-MESSAGE_ID',
+                       'text': 'Принял, делаю'}
+
+
 def test_worker_handoff_uses_typed_mailbox_actions_in_order():
     handoff = (ENTRY / "references/hermes-worker-handoff.md").read_text()
-    commands = [json.loads(line) for line in handoff.splitlines() if line.startswith('{"action"')]
+    commands = [json.loads(line) for line in handoff.split("## Отчёт и архивирование", 1)[1].splitlines()
+                if line.startswith('{"action"')]
     report, confirm, request, archive = commands
     assert set(report) == {"action", "kind", "recipient", "request_id", "text"}
     assert report["action"] == "send" and report["kind"] == "report"
