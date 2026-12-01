@@ -294,6 +294,16 @@ def test_own_pr_findings_pass_through_intake_before_action():
         assert "jwu-review-intake" not in (HERMES_SKILLS / f"jwu-{name}/SKILL.md").read_text()
 
 
+def test_review_intake_checks_the_goal_before_the_diff():
+    intake = (HERMES_SKILLS / "jwu-review-intake/SKILL.md").read_text()
+    assert intake.index("Сначала определи ожидаемый результат") < intake.index("Затем сравни")
+    assert "проверь его, даже если код не менялся" in intake
+    assert "Подтвердился тот же сбой в согласованных границах — исправь его в этом PR" in intake
+    assert "Другой старый дефект рядом — вне объёма" in intake
+    assert "Оцени дефект отдельно от предложенного патча" in intake
+    assert "**Не проверено**" in intake
+
+
 def test_review_rounds_do_not_trigger_full_test_reruns():
     start = (HERMES_SKILLS / "jwu-start-job/SKILL.md").read_text()
     review = (HERMES_SKILLS / "jwu-job-review/SKILL.md").read_text()
