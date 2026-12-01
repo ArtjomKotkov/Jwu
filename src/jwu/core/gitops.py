@@ -382,16 +382,73 @@ def switch(ctx: Ctx, branch: str, *, create: bool = False, base: str = "", user_
     return {"ok": True, "branch": ctx.branch, "head": ctx.head[:12]}
 
 
-def sync(ctx: Ctx, *, target: str = "", mode: str = "", user_approved: bool = False) -> dict:
+def _sync_conflicts(ctx: Ctx) -> list[str]:
+    entries = ctx.git("ls-files", "--unmerged", "-z").split("\0")
+    return sorted({entry.split("\t", 1)[1] for entry in entries if entry})
+
+
+def _sync_state_path(ctx: Ctx) -> Path:
+    return Path(ctx.git("rev-parse", "--absolute-git-dir")) / "jwu-sync.json"
+
+
+def _sync_index(ctx: Ctx, conflicts: list[str]) -> str:
+    # Git itself stages non-conflicting changes. Pin their modes, blobs and paths,
+    # not merely their names: an altered auto-merged file is foreign too.
+    import hashlib
+
+    diff = ctx.git("diff", "--cached", "--raw", "--no-renames", "--no-abbrev", "-z").split("\0")
+    allowed = set(conflicts)
+    digest = hashlib.sha256()
+    for change, path in zip(diff[::2], diff[1::2]):
+        if "\n" in path:  # The text runner normalises CR/LF; do not alias filenames.
+            raise GitOpError("Нельзя проверить имя файла с переводом строки")
+        if path not in allowed:
+            digest.update(f"{change}\0{path}\0".encode())
+    return digest.hexdigest()
+
+
+def _sync_snapshot(ctx: Ctx, mode: str, conflicts: list[str]) -> dict:
+    return {"step": ctx.git("rev-parse", "--verify", "MERGE_HEAD" if mode == "merge" else "REBASE_HEAD"),
+            "head": ctx.head, "mode": mode, "index": _sync_index(ctx, conflicts), "conflicts": conflicts,
+            "job_id": ctx.job_id, "workspace_id": ctx.store.workspace_id}
+
+
+def _save_sync_step(ctx: Ctx, mode: str, conflicts: list[str]) -> None:
+    import json
+
+    _sync_state_path(ctx).write_text(json.dumps(_sync_snapshot(ctx, mode, conflicts)))
+
+
+def _sync_context(ctx: Ctx, mode: str, job_id: Optional[int]) -> Ctx:
+    # rebase temporarily detaches HEAD; policy and ownership use its named branch.
+    from dataclasses import replace
+
+    bound = ctx
+    if mode == "rebase":
+        gd = Path(ctx.git("rev-parse", "--absolute-git-dir"))
+        state = gd / ("rebase-merge" if (gd / "rebase-merge").is_dir() else "rebase-apply")
+        ref = (state / "head-name").read_text().rstrip("\n")
+        if not ref.startswith("refs/heads/"):
+            raise GitOpError("Не удалось определить ветку rebase")
+        bound = replace(ctx, branch=ref.removeprefix("refs/heads/"))
+    if job_id is not None:
+        _check_commit_worktree(bound, job_id)
+    return bound
+
+
+def sync(ctx: Ctx, *, target: str = "", mode: str = "", user_approved: bool = False,
+         job_id: Optional[int] = None) -> dict:
     """Подтянуть целевую ветку в текущую (merge|rebase из политики). Конфликт — не откатываем сами."""
     _need_branch(ctx)
     target = target or gp.target_branch(ctx.policy, ctx.remote)
+    if job_id is not None:
+        _check_commit_worktree(ctx, job_id)
     if not target:
         raise GitOpError("Не знаю целевую ветку: укажи target или задай её репозиторию (jwu git repo set --target)")
     mode = mode or gp.sync_mode(ctx.policy, ctx.remote)
     if mode not in gp.SYNC_MODES:
         raise GitOpError(f"mode: {', '.join(gp.SYNC_MODES)}")
-    if ctx.git("status", "--porcelain", check=False).strip():
+    if status(ctx)["in_progress"] or ctx.git("status", "--porcelain").strip():
         raise GitOpError("Есть несохранённое — сначала коммит (jwu_git_commit) или stash")
     gate(ctx, "sync", user_approved=user_approved, detail=f"{mode} origin/{target} → {ctx.branch}")
     ctx.git("fetch", "origin", target)
@@ -400,38 +457,76 @@ def sync(ctx: Ctx, *, target: str = "", mode: str = "", user_approved: bool = Fa
                                                       else ["rebase", f"origin/{target}"])])
     ctx.refresh()
     if code != 0:
-        conflicts = [ln[3:] for ln in ctx.git("status", "--porcelain", check=False).splitlines()
-                     if ln[:2] in ("UU", "AA", "DD", "AU", "UA", "UD", "DU")]
+        conflicts = _sync_conflicts(ctx)
+        if conflicts:
+            _save_sync_step(ctx, mode, conflicts)
         _record(ctx, f"{mode} origin/{target}: конфликты в {len(conflicts)} файлах (backup {ref})")
         return {"ok": False, "conflicts": conflicts, "mode": mode, "target": target, "backup": ref,
-                "next": "реши конфликты и jwu_git_sync_continue, либо jwu_git_sync_abort", "output": out[-1500:]}
+                "next": "реши конфликты и вызови jwu_git_sync(action='continue', files=..., "
+                        "job_id=..., user_approved=True), либо action='abort'", "output": out[-1500:]}
     _record(ctx, f"{mode} origin/{target} → {ctx.head[:8]} (backup {ref})")
     return {"ok": True, "mode": mode, "target": target, "head": ctx.head[:12], "backup": ref}
 
 
-def sync_continue(ctx: Ctx) -> dict:
+def sync_continue(ctx: Ctx, *, files: Optional[list[str]] = None, job_id: Optional[int] = None,
+                  user_approved: bool = False) -> dict:
+    import json
+
     st = status(ctx)
     if not st["in_progress"]:
         raise GitOpError("Ни merge, ни rebase не идут")
-    if st["conflicts"]:
-        return {"ok": False, "conflicts": st["conflicts"], "next": "сначала реши конфликты"}
-    ctx.git("add", "-A")
+    if job_id is None:
+        job_id = ctx.job_id
+    bound = _sync_context(ctx, st["in_progress"], job_id)
+    conflicts = _sync_conflicts(ctx)
+    if files is not None:
+        if job_id is None or not user_approved:
+            raise GitOpError("Для принятия конфликтов нужны зарегистрированная активная работа и подтверждение пользователя")
+        if not conflicts or sorted(files) != conflicts:
+            raise GitOpError(f"Перечисли точные пути всех нерешённых конфликтов: {conflicts!r}")
+        if any((Path(ctx.root) / p).is_dir() for p in files):
+            raise GitOpError("Нельзя индексировать каталог как разрешение конфликта")
+        ctx.git("--literal-pathspecs", "diff", "--check", "HEAD", "--", *files)
+    elif conflicts:
+        return {"ok": False, "conflicts": conflicts, "next": "сначала реши конфликты"}
+    state = _sync_state_path(ctx)
+    if not state.is_file():
+        raise GitOpError("Нет снимка индекса jwu для этого конфликта; безопасный continue невозможен")
+    saved = json.loads(state.read_text())
+    approved = saved["conflicts"]
+    if not set(conflicts) <= set(approved) or saved != _sync_snapshot(ctx, st["in_progress"], approved):
+        raise GitOpError("Шаг sync или посторонние файлы в индексе изменились")
+    paths = [f":(top,exclude,literal){p}" for p in conflicts]
+    if not ctx.ok("diff", "--quiet", "--", *paths):
+        raise GitOpError("Есть посторонние неиндексированные изменения")
+    gate(bound, "sync", user_approved=user_approved, detail=f"continue {st['in_progress']}: {conflicts!r}")
+    if files:
+        ctx.git("--literal-pathspecs", "add", "--", *files)
+        if _sync_conflicts(ctx) or _sync_index(ctx, approved) != saved["index"]:
+            raise GitOpError("Индекс изменился при принятии конфликта")
     if st["in_progress"] == "rebase":
         code, out = ctx.runner(["git", "-C", ctx.root, "-c", "core.editor=true", "rebase", "--continue"])
     else:
         code, out = ctx.runner(["git", "-C", ctx.root, "commit", "--no-edit", "-q"])
     ctx.refresh()
     if code != 0:
-        return {"ok": False, "output": out[-1500:], "conflicts": status(ctx)["conflicts"]}
+        remaining = _sync_conflicts(ctx)
+        if remaining and st["in_progress"] == "rebase" and ctx.git("rev-parse", "REBASE_HEAD") != saved["step"]:
+            _save_sync_step(ctx, "rebase", remaining)
+        return {"ok": False, "output": out[-1500:], "conflicts": remaining}
+    state.unlink(missing_ok=True)
     _record(ctx, f"{st['in_progress']} завершён → {ctx.head[:8]}")
     return {"ok": True, "head": ctx.head[:12]}
 
 
-def sync_abort(ctx: Ctx) -> dict:
+def sync_abort(ctx: Ctx, *, job_id: Optional[int] = None, user_approved: bool = False) -> dict:
     st = status(ctx)
     if not st["in_progress"]:
         raise GitOpError("Ни merge, ни rebase не идут")
+    bound = _sync_context(ctx, st["in_progress"], job_id)
+    gate(bound, "sync", user_approved=user_approved, detail=f"abort {st['in_progress']}")
     ctx.git(st["in_progress"], "--abort")
+    _sync_state_path(ctx).unlink(missing_ok=True)
     ctx.refresh()
     _record(ctx, f"{st['in_progress']} отменён")
     return {"ok": True, "head": ctx.head[:12]}
@@ -543,6 +638,87 @@ def push(ctx: Ctx, *, force: bool = False, dry_run: bool = False, user_approved:
     from . import todo
 
     todo.mark_dirty(ctx.store, branch=(ctx.remote, branch))   # доска дотянет PR ветки, не дожидаясь синка
+    return {**result, "pushed": True}
+
+
+def push_pr_source(ctx: Ctx, *, job_id: int, source_repo: str, branch: str, clone_urls: list[str],
+                   dry_run: bool, user_approved: bool, expected_head: str,
+                   expected_remote_sha: str, expected_destination: str, live_sha: str) -> dict:
+    """Fast-forward one existing PR ref from an exact reviewed commit (never set upstream)."""
+    from urllib.parse import urlsplit
+
+    _need_branch(ctx)
+    _check_commit_worktree(ctx, job_id)
+    ref = f"refs/heads/{branch}"
+    if not branch or not ctx.ok("check-ref-format", ref) or ctx.git("status", "--porcelain").strip():
+        raise GitOpError("Некорректная ветка PR или есть незакоммиченное")
+    urls = ctx.git("remote", "get-url", "--push", "--all", "origin").splitlines()
+    if len(urls) != 1 or ctx.remote != source_repo.lower() or gp.remote_slug(urls[0]) != ctx.remote:
+        raise GitOpError("origin не совпадает с исходным репозиторием PR")
+    url = urls[0]
+    def endpoint(address: str) -> tuple:
+        # HTTP credentials and ssh:// vs scp spelling do not identify different repositories.
+        if "://" not in address and re.match(r"(?:[^/@:]+@)?[^/:]+:", address):
+            address = "ssh://" + address.replace(":", "/", 1)
+        parsed = urlsplit(address)
+        if parsed.scheme not in ("ssh", "http", "https") or parsed.query or parsed.fragment:
+            return (address,)
+        return (parsed.scheme, parsed.hostname, parsed.port, parsed.path.rstrip("/").removesuffix(".git"),
+                parsed.username if parsed.scheme == "ssh" else None)
+
+    if endpoint(url) not in {endpoint(u) for u in clone_urls}:
+        raise GitOpError("Адрес origin не соответствует Bitbucket-репозиторию PR")
+    head = ctx.git("rev-parse", "HEAD").strip()
+    if head != ctx.head:
+        raise GitOpError("HEAD изменился — повтори превью")
+    advertised = ctx.git("ls-remote", "--refs", "--", url, ref).splitlines()
+    if len(advertised) != 1 or advertised[0].split()[1:] != [ref]:
+        raise GitOpError("Исходная ветка PR не существует на origin")
+    remote = advertised[0].split()[0]
+    destination = f"{ctx.remote}:{ref}"
+    if live_sha and live_sha != remote:
+        raise GitOpError("Bitbucket и Git показывают разные SHA исходной ветки PR")
+    if not dry_run and (expected_head != head or expected_destination != destination
+                        or not re.fullmatch(r"[0-9a-f]{%d}" % len(head), expected_remote_sha)
+                        or (remote != expected_remote_sha and remote != head)):
+        raise GitOpError("Назначение, HEAD или SHA ветки PR не совпадает с превью")
+    if not ctx.ok("cat-file", "-e", remote):
+        ctx.git("fetch", "--no-tags", "--no-write-fetch-head", "--", url, ref)
+    contained = ctx.ok("--no-replace-objects", "merge-base", "--is-ancestor", head, remote)
+    if not contained and not ctx.ok("--no-replace-objects", "merge-base", "--is-ancestor", remote, head):
+        raise GitOpError("Не fast-forward: сначала синхронизируй ветку PR")
+    commits = ctx.git("log", "--format=%h %s", f"{remote}..{head}").splitlines()
+    result = {"ok": True, "repo": ctx.remote, "path": ctx.root, "branch": branch, "work_branch": ctx.branch,
+              "expected_destination": destination, "expected_head": head, "expected_remote_sha": remote,
+              "commits": commits, "new_branch": False,
+              "force": False, "pushed": False}
+    if dry_run or contained:
+        return result
+    # Resolve hard denials, missing consent and missing grants before spending any one-shot grant.
+    def priority(name: str) -> int:
+        level = gp.decide(ctx.policy, "push", remote=ctx.remote, branch=name, where=ctx.where).level
+        if level == "deny":
+            return 0
+        if level == "ask" and not user_approved:
+            return 1
+        if level == "grant" and not gp.available_grant(ctx.store, remote=ctx.remote, branch=name, op="push",
+                                                      head=head, policy=ctx.policy):
+            return 2
+        return 3
+
+    for name in sorted(dict.fromkeys((branch, ctx.branch)), key=priority):
+        gate(ctx, "push", branch=name, user_approved=user_approved, detail=f"{head} → {ctx.remote}:{branch} ({remote})")
+    if ctx.git("rev-parse", "HEAD").strip() != head or ctx.git("symbolic-ref", "--short", "HEAD").strip() != ctx.branch:
+        raise GitOpError("Рабочая копия изменилась после превью")
+    # The lease is a compare-and-swap, not permission to rewrite: ancestry was checked on these exact OIDs.
+    out = ctx.git("push", "--porcelain", "--no-follow-tags", "--recurse-submodules=no", f"--force-with-lease={ref}:{remote}",
+                  "--", url, f"{head}:{ref}")
+    if any(line.startswith("=\t") for line in out.splitlines()):
+        raise GitOpError("SHA ветки PR изменился во время пуша — повтори превью")
+    _record(ctx, f"пуш в исходную ветку PR {ctx.remote}:{branch}: {remote} → {head}")
+    from . import todo
+
+    todo.mark_dirty(ctx.store, branch=(ctx.remote, branch))
     return {**result, "pushed": True}
 
 

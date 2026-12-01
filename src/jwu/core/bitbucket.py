@@ -455,6 +455,11 @@ class BitbucketClient:
             {"text": text, "version": int(version)},
         )
 
+    def clone_urls(self, project: str, repo: str) -> list[str]:
+        """Get the authoritative clone addresses when fromRef embeds only repository identity."""
+        data = self._get(f"/projects/{project}/repos/{repo}")
+        return [u["href"] for u in (data.get("links") or {}).get("clone", []) if u.get("href")]
+
     def pr_raw(self, project: str, repo: str, pr_id: int) -> dict:
         return self._get(f"/projects/{project}/repos/{repo}/pull-requests/{pr_id}")
 
