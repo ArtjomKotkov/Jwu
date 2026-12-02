@@ -1,5 +1,6 @@
 """Git-операции под политикой (core.gitops) — на настоящем временном репозитории с bare origin."""
 
+import os
 import subprocess
 
 import pytest
@@ -133,6 +134,55 @@ def test_explicit_commit_uses_literal_file_names_and_rejects_empty_list(store, r
     assert sh(repo, "status", "--porcelain") == "M a.txt"
 
 
+def test_explicit_commit_preserves_cr_lf_and_spaces_in_names(store, repo, monkeypatch):
+    names = [" [a]\n.txt", " [a]\r.txt", " leading.txt"]
+    for name in names:
+        (repo / name).write_text("approved")
+    (repo / "a.txt").write_text("leave unchanged in commit")
+    sh(repo, "--literal-pathspecs", "add", "--", names[1])
+    ctx = go.context(store, str(repo))
+    with pytest.raises(go.GitOpError, match="Лишние файлы в индексе"):
+        go.commit(ctx, "LF only", files=[names[0]], user_approved=True)
+
+    run = subprocess.run
+
+    def warn(args, **kwargs):
+        result = run(args, **kwargs)
+        if args[3:8] == ["diff", "--cached", "--no-renames", "--name-status", "-z"]:
+            result.stderr = b"warning: not a pathname\r\n"
+        return result
+
+    monkeypatch.setattr(subprocess, "run", warn)
+    assert go.commit(ctx, "exact names", files=names, user_approved=True)["committed"]
+    paths = subprocess.check_output(["git", "diff-tree", "--no-commit-id", "--name-only", "-r", "-z", "HEAD"], cwd=repo)
+    assert set(paths.split(b"\0")[:-1]) == {os.fsencode(name) for name in names}
+    assert sh(repo, "log", "-1", "--format=%P") == sh(repo, "rev-parse", "HEAD^")
+    assert sh(repo, "status", "--porcelain") == "M a.txt"
+    assert not go.commit(ctx, "nothing selected changed", files=names, user_approved=True)["committed"]
+
+
+@pytest.mark.parametrize("malformed", [False, True])
+def test_explicit_commit_refuses_unreadable_index_diff(store, repo, monkeypatch, malformed):
+    ctx = go.context(store, str(repo))
+    head = ctx.head
+    (repo / "a.txt").write_text("approved but not staged")
+    index = (repo / ".git/index").read_bytes()
+    run = subprocess.run
+
+    def fail(args, **kwargs):
+        if args[3:8] == ["diff", "--cached", "--no-renames", "--name-status", "-z"]:
+            if malformed:
+                return subprocess.CompletedProcess(args, 0, b"M\0a.txt", b"")
+            raise subprocess.CalledProcessError(1, args, output=b"", stderr=b"error reading index")
+        return run(args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", fail)
+    with pytest.raises(go.GitOpError, match="Не удалось проверить индекс"):
+        go.commit(ctx, "fix", files=["a.txt"], user_approved=True)
+    assert sh(repo, "rev-parse", "HEAD") == head
+    assert (repo / ".git/index").read_bytes() == index
+
+
 def test_push_ask_then_approved(store, repo):
     as_job(store, repo)
     ctx = go.context(store, str(repo))
@@ -210,7 +260,7 @@ def test_sync_backup_and_undo(store, repo, tmp_path):
     assert sh(repo, "rev-parse", "HEAD") == before and not (repo / "theirs.txt").exists()
 
 
-def test_sync_conflict_then_abort(store, repo, tmp_path):
+def test_sync_conflict_then_abort(store, repo, tmp_path, monkeypatch):
     as_job(store, repo)
     ctx = go.context(store, str(repo))
     go.switch(ctx, "PROJ-1-fix", create=True)
@@ -226,6 +276,17 @@ def test_sync_conflict_then_abort(store, repo, tmp_path):
     res = go.sync(ctx)
     assert not res["ok"] and res["conflicts"] == ["a.txt"]
     assert go.status(ctx)["in_progress"] == "merge"
+    (repo / "a.txt").write_text("resolved\n")
+    head, incoming = ctx.head, sh(repo, "rev-parse", "MERGE_HEAD")
+    index = (repo / ".git/index").read_bytes()
+    with monkeypatch.context() as patch:
+        patch.setattr(go, "gate", lambda *a, **kw: pytest.fail("commit must not spend a grant"))
+        for files in (["a.txt"], None):
+            with pytest.raises(go.GitOpError, match="jwu_git_sync.*continue"):
+                go.commit(ctx, "merge", files=files, user_approved=True)
+            assert sh(repo, "rev-parse", "HEAD") == head
+            assert sh(repo, "rev-parse", "MERGE_HEAD") == incoming
+            assert (repo / ".git/index").read_bytes() == index
     go.sync_abort(ctx)
     assert go.status(ctx)["in_progress"] == ""
 
@@ -399,3 +460,145 @@ def test_squash_refuses_dirty_tree_target_and_single_commit(store, repo):
     (repo / "dirty.txt").write_text("d")
     with pytest.raises(go.GitOpError, match="несохранённое"):
         go.squash(ctx, "x", user_approved=True)
+
+
+@pytest.mark.parametrize("omit_deletion", [False, True])
+def test_merge_commit_with_already_staged_deletions(store, repo, tmp_path, omit_deletion):
+    deleted = [f"old {i}.txt" for i in range(5)]
+    conflicts = [f"resolve-{i}.txt" for i in range(3)]
+    for name in deleted + conflicts:
+        (repo / name).write_text("base")
+    sh(repo, "add", "-A")
+    sh(repo, "commit", "-qm", "base")
+    copy = tmp_path / "job"
+    sh(repo, "worktree", "add", "-qb", "fix/issue", str(copy))
+    job = store.create_job("PROJ-1", "merge fix")
+    store.add_job_resource(job.id, "worktree", str(copy), {"repo": str(repo), "branch": "fix/issue"})
+    sh(repo, "rm", "--", *deleted)
+    for name in conflicts:
+        (repo / name).write_text("incoming")
+        (copy / name).write_text("ours")
+    sh(repo, "commit", "-qam", "incoming")
+    sh(copy, "commit", "-qam", "ours")
+    ours, incoming = sh(copy, "rev-parse", "HEAD"), sh(repo, "rev-parse", "HEAD")
+    with pytest.raises(subprocess.CalledProcessError):
+        sh(copy, "merge", "--no-edit", incoming)
+    assert sh(copy, "rev-parse", "MERGE_HEAD") == incoming
+    for name in conflicts:
+        (copy / name).write_text("resolved")
+    (copy / "new-test").write_text("test")
+    (copy / "unrelated").write_text("keep untracked")
+    ctx = go.context(store, str(copy))
+    chosen = conflicts + ["new-test"] + deleted
+    if omit_deletion:
+        index = sh(copy, "ls-files", "--stage", "-z")
+        with pytest.raises(go.GitOpError, match="Лишние файлы в индексе"):
+            go.commit(ctx, "merge", files=chosen[:-1], user_approved=True, job_id=job.id)
+        assert sh(copy, "ls-files", "--stage", "-z") == index
+        assert sh(copy, "rev-parse", "HEAD") == ours
+        assert sh(copy, "rev-parse", "MERGE_HEAD") == incoming
+        return
+    assert go.commit(ctx, "merge", files=chosen, user_approved=True, job_id=job.id)["committed"]
+    assert sh(copy, "log", "-1", "--format=%P").split() == [ours, incoming]
+    assert set(sh(copy, "diff", "--name-only", "--no-renames", ours, "HEAD").splitlines()) == set(chosen)
+    assert all(sh(copy, "show", f"HEAD:{f}") == "resolved" for f in conflicts)
+    assert sh(copy, "show", "HEAD:new-test") == "test"
+    assert sh(copy, "status", "--porcelain") == "?? unrelated"
+
+
+def begin_empty_merge(repo):
+    ours = sh(repo, "rev-parse", "HEAD")
+    sh(repo, "switch", "-qc", "incoming")
+    sh(repo, "commit", "-qm", "incoming", "--allow-empty")
+    incoming = sh(repo, "rev-parse", "HEAD")
+    sh(repo, "switch", "-q", "develop")
+    sh(repo, "merge", "--no-ff", "--no-commit", incoming)
+    return ours, incoming
+
+
+@pytest.mark.parametrize("files", [["a.txt", "example.txt"], None])
+def test_merge_checks_markers_only_in_unmerged_files(store, repo, files):
+    (repo / "example.txt").write_text("documentation\n")
+    sh(repo, "add", "example.txt")
+    sh(repo, "commit", "-qm", "base")
+    sh(repo, "switch", "-qc", "incoming")
+    (repo / "a.txt").write_text("theirs\n")
+    sh(repo, "commit", "-qam", "theirs")
+    incoming = sh(repo, "rev-parse", "HEAD")
+    sh(repo, "switch", "-q", "develop")
+    (repo / "a.txt").write_text("ours\n")
+    sh(repo, "commit", "-qam", "ours")
+    head = sh(repo, "rev-parse", "HEAD")
+    with pytest.raises(subprocess.CalledProcessError):
+        sh(repo, "merge", "--no-edit", incoming)
+    (repo / "example.txt").write_text("<<<<<<< example in documentation\n")
+    ctx = go.context(store, str(repo))
+    index = (repo / ".git/index").read_bytes()
+    with pytest.raises(go.GitOpError, match="a.txt"):
+        go.commit(ctx, "merge", files=files, user_approved=True)
+    assert sh(repo, "rev-parse", "HEAD") == head
+    assert sh(repo, "rev-parse", "MERGE_HEAD") == incoming
+    assert (repo / ".git/index").read_bytes() == index
+
+    (repo / "a.txt").write_text("resolved  \n")
+    assert go.commit(ctx, "merge", files=files, user_approved=True)["committed"]
+    assert sh(repo, "log", "-1", "--format=%P").split() == [head, incoming]
+    assert sh(repo, "show", "HEAD:example.txt") == "<<<<<<< example in documentation"
+
+
+def test_merge_refuses_hidden_extra_staged_gitlink_before_add(store, repo):
+    ours, incoming = begin_empty_merge(repo)
+    sh(repo, "config", "diff.ignoreSubmodules", "all")
+    sh(repo, "update-index", "--add", "--cacheinfo", f"160000,{incoming},hidden")
+    assert sh(repo, "diff", "--cached", "--name-only") == ""
+    assert sh(repo, "diff", "--cached", "--name-only", "--ignore-submodules=none") == "hidden"
+    (repo / "a.txt").write_text("approved but not staged")
+    index = (repo / ".git/index").read_bytes()
+    ctx = go.context(store, str(repo))
+    with pytest.raises(go.GitOpError, match="Лишние файлы в индексе: 'hidden'"):
+        go.commit(ctx, "merge", files=["a.txt"], user_approved=True)
+    assert (repo / ".git/index").read_bytes() == index
+    assert sh(repo, "rev-parse", "HEAD") == ours
+    assert sh(repo, "rev-parse", "MERGE_HEAD") == incoming
+
+
+def test_merge_without_tree_changes_still_needs_policy_approval(store, repo):
+    ours, incoming = begin_empty_merge(repo)
+    tree = sh(repo, "rev-parse", "HEAD^{tree}")
+    assert sh(repo, "write-tree") == tree
+    (repo / "unrelated").write_text("keep untracked")
+    ctx = go.context(store, str(repo))
+    with pytest.raises(go.Blocked) as denied:
+        go.commit(ctx, "merge", files=["a.txt"])
+    assert denied.value.level == "ask"
+    assert sh(repo, "rev-parse", "HEAD") == ours
+    assert sh(repo, "rev-parse", "MERGE_HEAD") == incoming
+    assert sh(repo, "write-tree") == tree
+    assert go.commit(ctx, "merge", files=["a.txt"], user_approved=True)["committed"]
+    assert sh(repo, "log", "-1", "--format=%P").split() == [ours, incoming]
+    assert sh(repo, "rev-parse", "HEAD^{tree}") == tree
+    assert sh(repo, "status", "--porcelain") == "?? unrelated"
+
+
+def test_merge_with_only_already_staged_deletion(store, repo):
+    sh(repo, "switch", "-qc", "incoming")
+    sh(repo, "rm", "--", "a.txt")
+    sh(repo, "commit", "-qm", "delete a.txt")
+    incoming = sh(repo, "rev-parse", "HEAD")
+    sh(repo, "switch", "-q", "develop")
+    ours = sh(repo, "rev-parse", "HEAD")
+    sh(repo, "merge", "--no-ff", "--no-commit", incoming)
+    assert not (repo / "a.txt").exists()
+    assert sh(repo, "status", "--porcelain") == "D  a.txt"
+    ctx = go.context(store, str(repo))
+    run = ctx.runner
+
+    def without_add(args):
+        assert args[3:5] != ["--literal-pathspecs", "add"]
+        return run(args)
+
+    ctx.runner = without_add
+    result = go.commit(ctx, "merge staged deletion", files=["a.txt"], user_approved=True)
+    assert result["committed"] and result["files"] == ["D\ta.txt"]
+    assert sh(repo, "log", "-1", "--format=%P").split() == [ours, incoming]
+    assert sh(repo, "ls-tree", "--name-only", "HEAD") == ""
