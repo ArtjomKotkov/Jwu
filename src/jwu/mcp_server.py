@@ -1134,12 +1134,13 @@ async def jwu_git_sync(path: str = "", action: str = "start", target: str = "", 
 @mcp.tool()
 async def jwu_git_local_merge(workspace: str, path: str, source: str, target: str, dry_run: bool = True,
                               expected_source: str = "", expected_target: str = "", user_approved: bool = False,
-                              expected_plan: str = "") -> dict:
+                              expected_plan: str = "", resolutions: dict[str, str] | None = None) -> dict:
     """Влить source в target: только локальные ветки, без переключения, fetch и push.
 
     Обязательны workspace (slug или id) и абсолютный path зарегистрированного корня
-    основного репозитория, не связанной рабочей копии. Для изменения ветки цель
-    не должна быть открыта ни в одной рабочей копии.
+    основного репозитория или зарегистрированной копии ветки-источника. Цель может быть свободна
+    или открыта в чистой основной копии. Для простых конфликтов можно передать resolutions
+    {путь: точный итоговый текст UTF-8} для всех конфликтных файлов: сначала новый preview, затем тот же ввод.
     Сначала dry_run=True. Для применения повтори те же workspace, path, source и target с dry_run=False
     и тремя значениями из превью: expected_source, expected_target и expected_plan=plan_id.
     Действует local_merge цели (если не задан — её sync), а для merge-коммита ещё commit.
@@ -1168,7 +1169,7 @@ async def jwu_git_local_merge(workspace: str, path: str, source: str, target: st
                     result = localmerge.local_merge(
                         store, path, source, target, dry_run=dry_run,
                         expected_source=expected_source, expected_target=expected_target,
-                        expected_plan=expected_plan, user_approved=not dry_run and user_approved,
+                        expected_plan=expected_plan, user_approved=not dry_run and user_approved, resolutions=resolutions,
                     )
                 except gitops.Blocked as exc:
                     result = exc.to_dict()

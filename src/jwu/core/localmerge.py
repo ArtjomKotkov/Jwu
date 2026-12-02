@@ -1,4 +1,4 @@
-"""Merge exact local branch tips without checking out or updating a working tree."""
+"""Merge exact local branch tips using native Git worktrees and merge."""
 
 from __future__ import annotations
 
@@ -6,12 +6,11 @@ import hashlib
 import json
 import os
 import re
-import select
 import stat
 import subprocess
 import tempfile
 import unicodedata
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 from . import gitops as go, gitpolicy as gp, linked_worktree, resource_paths
@@ -32,15 +31,16 @@ class _Git:
     def cmd(self, *args: str) -> list[str]:
         return ["git", "--no-replace-objects", "-c", "advice.graftFileDeprecated=false", "-C", str(self.root), *args]
 
-    def run(self, *args: str, **env: str) -> subprocess.CompletedProcess:
+    def run(self, *args: str, data: bytes | None = None, **env: str) -> subprocess.CompletedProcess:
         try:
-            return subprocess.run(self.cmd(*args), stdin=subprocess.DEVNULL, capture_output=True,
+            return subprocess.run(self.cmd(*args), input=data, stdin=subprocess.DEVNULL if data is None else None,
+                                  capture_output=True,
                                   env={**self.env, **env}, timeout=_TIMEOUT)
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise go.GitOpError(f"Не удалось выполнить git {args[0]}: {exc}") from exc
 
-    def read(self, *args: str) -> str:
-        proc = self.run(*args)
+    def read(self, *args: str, **kwargs) -> str:
+        proc = self.run(*args, **kwargs)
         if proc.returncode:
             raise go.GitOpError(f"git {args[0]}: {_error(proc.stderr)}")
         return os.fsdecode(proc.stdout).rstrip("\n")
@@ -50,14 +50,33 @@ def _error(raw: bytes) -> str:
     return raw.decode(errors="replace").strip()[-600:] or "Git не подтвердил результат"
 
 
-def _repo(store, path: str) -> tuple[_Git, str]:
+def _runner(cmd: list[str]) -> tuple[int, str]:
+    proc = _Git(Path(cmd[2])).run(*cmd[3:])
+    return proc.returncode, os.fsdecode(proc.stdout)
+
+
+def _repo(store, path: str, source: str) -> tuple[_Git, str, int | None]:
     try:
         root = resource_paths.canonical(path)
     except resource_paths.PathConflict as exc:
         raise go.GitOpError(str(exc)) from exc
     ws = store.get_workspace(store.workspace_id)
-    if not ws or ws.archived or not any(entry.path == str(root) for entry in ws.paths):
-        raise go.GitOpError("Укажи точный зарегистрированный корень репозитория в выбранном воркспейсе")
+    registered = {entry.path for entry in ws.paths} if ws and not ws.archived else set()
+    resource_id = None
+    if str(root) not in registered:
+        job = go._job_of(store, str(root))
+        resource = store.job_worktree(job) if job else None
+        if not resource or resource["ref"] != path or resource["meta"]["repo"] not in registered:
+            raise go.GitOpError("Нужен зарегистрированный репозиторий или его рабочая копия задачи")
+        main = Path(resource["meta"]["repo"])
+        try:
+            identity = linked_worktree.identify(_runner, root, source=main)
+        except linked_worktree.WorktreeIdentityError as exc:
+            raise go.GitOpError(str(exc)) from exc
+        if (identity.main != main or identity.branch != resource["meta"]["branch"]
+                or _HEADS + identity.branch != _ref(_Git(root), source)):
+            raise go.GitOpError("Источник не совпадает с зарегистрированной веткой работы")
+        root, resource_id = main, resource["id"]
     git = _Git(root)
     if git.read("rev-parse", "--show-toplevel") != str(root):
         raise go.GitOpError("Путь не является корнем зарегистрированного Git-репозитория")
@@ -68,7 +87,7 @@ def _repo(store, path: str) -> tuple[_Git, str]:
     if origin.returncode not in (0, 2):
         raise go.GitOpError(f"Не удалось определить политику репозитория: {_error(origin.stderr)}")
     remote = gp.remote_slug(os.fsdecode(origin.stdout).rstrip("\n")) if origin.returncode == 0 else ""
-    return git, remote
+    return git, remote, resource_id
 
 
 def _ref(git: _Git, branch: str) -> str:
@@ -94,69 +113,39 @@ def _tip(git: _Git, ref: str) -> str:
 
 
 def _worktrees(git: _Git) -> list[linked_worktree.Entry]:
-    def run(cmd: list[str]) -> tuple[int, str]:
-        proc = git.run(*cmd[3:])
-        return proc.returncode, os.fsdecode(proc.stdout)
-
     try:
-        return linked_worktree.entries(run, git.root)
+        return linked_worktree.entries(_runner, git.root)
     except linked_worktree.WorktreeIdentityError as exc:
         raise go.GitOpError(str(exc)) from exc
 
 
-def _checkout(rows: list[linked_worktree.Entry], target: str) -> str:
-    # Be conservative on case/Unicode-folding filesystems.
+def _target_checkout(git: _Git, target: str) -> str:
+    # Never choose one of several equivalent/forced checkouts.
     marker = unicodedata.normalize("NFD", f"branch {target}").casefold()
-    return next((str(r.path) for r in rows if any(unicodedata.normalize("NFD", f).casefold() == marker
-                                                 for f in r.fields)), "")
+    matches = [r for r in _worktrees(git) if any(unicodedata.normalize("NFD", f).casefold() == marker
+                                                for f in r.fields)]
+    if not matches:
+        return ""
+    if len(matches) != 1 or f"branch {target}" not in matches[0].fields:
+        raise go.GitOpError("Неоднозначная целевая рабочая копия")
+    return str(matches[0].path)
 
 
-@contextmanager
-def _lock_checkouts(git: _Git, rows: list[linked_worktree.Entry], source: str):
-    """Keep normal checkout/index writers out until the prepared ref update commits."""
-    fmt = git.read("rev-parse", "--show-ref-format")
-    if fmt == "--show-ref-format":  # Older versions only implement the files backend.
-        setting = git.run("config", "--get", "extensions.refstorage")
-        if setting.returncode == 1 and not setting.stdout and not setting.stderr:
-            fmt = "files"
-    if fmt != "files":
-        raise go.GitOpError("Не удалось подтвердить файловый формат ссылок Git для безопасного слияния")
-    common = git.read("rev-parse", "--path-format=absolute", "--git-common-dir")
-    with ExitStack() as locks:
-        try:
-            for row in rows:
-                wt = _Git(row.path)
-                if (row.prunable or wt.read("rev-parse", "--show-toplevel") != str(row.path)
-                        or wt.read("rev-parse", "--path-format=absolute", "--git-common-dir") != common):
-                    raise go.GitOpError(f"Не удалось подтвердить рабочую копию {row.path}")
-                admin = Path(wt.read("rev-parse", "--absolute-git-dir"))
-                if (not admin.is_absolute() or admin != admin.resolve()
-                        or not stat.S_ISREG((admin / "HEAD").lstat().st_mode)):
-                    raise go.GitOpError(f"Не удалось подтвердить каталог Git рабочей копии {row.path}")
-                # A files-backend transaction verifies the main checkout's
-                # HEAD itself when it verifies that checkout's source ref.
-                transaction_owns_head = row.path == git.root and f"branch {source}" in row.fields
-                for name in (("index.lock",) if transaction_owns_head else ("index.lock", "HEAD.lock")):
-                    path = admin / name
-                    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                    try:
-                        identity = os.fstat(fd)
-                        locks.callback(_release_lock, path, identity)
-                    finally:
-                        os.close(fd)
-                if any(os.path.lexists(admin / name) for name in ("rebase-merge", "rebase-apply", "BISECT_START")):
-                    raise go.GitOpError(f"В рабочей копии {row.path} идёт rebase или bisect")
-        except OSError as exc:
-            raise go.GitOpError(f"Не удалось безопасно заблокировать рабочие копии: {exc}") from exc
-        yield
+def _primary_id(git, store):
+    store.check_worktree_path(git.root, include_paths=True)
+    nodes = [git.root.stat(), Path(git.read("rev-parse", "--absolute-git-dir")).stat()]
+    return [(s.st_dev, s.st_ino) for s in nodes]
 
 
-def _release_lock(path: Path, identity: os.stat_result) -> None:
-    try:
-        if os.path.samestat(path.lstat(), identity):
-            path.unlink()
-    except FileNotFoundError:
-        pass
+def _clean_target(git: _Git, ref: str, sha: str) -> bool:
+    admin = Path(git.read("rev-parse", "--absolute-git-dir"))
+    busy = ("index.lock", "HEAD.lock", "MERGE_HEAD", "MERGE_AUTOSTASH", "CHERRY_PICK_HEAD", "REVERT_HEAD",
+            "rebase-apply", "rebase-merge", "sequencer", "BISECT_START")
+    ref_lock = git.read("rev-parse", "--path-format=absolute", "--git-path", f"{ref}.lock")
+    return (not os.path.lexists(ref_lock) and not any(os.path.lexists(admin / name) for name in busy)
+            and git.read("symbolic-ref", "--no-recurse", "HEAD") == ref and git.read("rev-parse", "HEAD") == sha
+            and not git.read("status", "--porcelain=v1", "-z", "-uall", "--ignore-submodules=none")
+            and all(row.startswith("H ") for row in git.read("ls-files", "-v", "-z").split("\0") if row))
 
 
 def _ancestor(git: _Git, older: str, newer: str) -> bool:
@@ -166,103 +155,99 @@ def _ancestor(git: _Git, older: str, newer: str) -> bool:
     return proc.returncode == 0
 
 
-def _merge_tree(git: _Git, target: str, source: str, **env: str) -> tuple[str, list[str]]:
+def _merge_tree(git: _Git, target: str, source: str, resolutions, env) -> tuple[str, list[str]]:
     drivers = git.run("config", "--get-regexp", r"^merge\..*\.driver$")
     if drivers.returncode != 1 or drivers.stderr:
         raise go.GitOpError("Нельзя безопасно проверить слияние: внешние merge-драйверы или ошибка Git config")
     renormalize = git.run("config", "--bool", "--get", "merge.renormalize")
     if (renormalize.returncode, renormalize.stdout, renormalize.stderr) not in ((1, b"", b""), (0, b"false\n", b"")):
         raise go.GitOpError("Нельзя безопасно проверить слияние с merge.renormalize")
-    proc = git.run("merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", target, source, **env)
-    fields = os.fsdecode(proc.stdout).split("\0")
-    tree, *paths = fields[:-1] if fields[-1] == "" else ("",)
-    if _OID.fullmatch(tree):
-        if proc.returncode == 0 and not paths:
+    proc = git.run("merge-tree", "--write-tree", "--messages", "-z", target, source, **env)
+    stages, sep, notes = os.fsdecode(proc.stdout).partition("\0\0")
+    tree, *entries = stages.split("\0")
+    if sep and _OID.fullmatch(tree):
+        if proc.returncode == 0 and not entries:
             return tree, []
-        if proc.returncode == 1 and paths and all(paths):
-            return "", list(dict.fromkeys(paths))
+        if proc.returncode == 1 and entries and all("\t" in row for row in entries):
+            paths = list(dict.fromkeys(row.split("\t", 1)[1] for row in entries))
+            if resolutions is not None:
+                if set(resolutions) != set(paths):
+                    raise go.GitOpError("Нужны точные решения для всех и только конфликтных путей")
+                tree = _resolved_tree(git, tree, entries, notes, resolutions, env)
+            return tree, paths
     raise go.GitOpError(f"Git не смог однозначно проверить слияние: {_error(proc.stderr)}")
 
 
-def _preview_tree(git: _Git, target: str, source: str) -> tuple[str, list[str]]:
+def _resolved_tree(git, tree, entries, notes, resolutions, env):
+    """Overlay explicit regular-file blobs on Git's result using a disposable index."""
+    # Accept only Git's one-path content conflicts, not rename/delete/type conflicts or binary warnings.
+    messages = notes.removesuffix("\0").split("\0")
+    if (len(messages) % 4 or any(n != "1" or kind not in ("Auto-merging", "CONFLICT (contents)")
+                                  for n, kind in zip(messages[::4], messages[2::4]))
+            or {p for p, k in zip(messages[1::4], messages[2::4]) if k == "CONFLICT (contents)"} != set(resolutions)):
+        raise go.GitOpError("Поддерживаются только простые текстовые конфликты содержимого")
+    files = {p: {} for p in resolutions}
+    for row in entries:
+        header, path = row.split("\t", 1)
+        mode, oid, stage = header.split()
+        if path not in files or mode not in ("100644", "100755") or not _OID.fullmatch(oid):
+            raise go.GitOpError("Неподдерживаемый тип конфликтного файла")
+        blob = git.run("cat-file", "blob", oid, **env)
+        if blob.returncode or b"\0" in blob.stdout:
+            raise go.GitOpError("Конфликтный файл не является простым текстом")
+        try:
+            blob.stdout.decode("utf-8")
+        except UnicodeError as exc:
+            raise go.GitOpError("Конфликтный файл не в UTF-8") from exc
+        files[path][stage] = mode
+    _check_hook(git, "post-index-change")
+    # A temporary index must not spill sharedindex files into the real Git directory.
+    index = ("-c", "core.splitIndex=false")
+    git.read(*index, "read-tree", tree, **env)
+    for path, modes in files.items():
+        if set(modes) != {"1", "2", "3"} or len(set(modes.values())) != 1:
+            raise go.GitOpError("Для решения нужны три версии обычного файла одного режима")
+        oid = git.read("hash-object", "-w", "--stdin", data=resolutions[path].encode("utf-8"), **env)
+        git.read(*index, "update-index", "--cacheinfo", modes["2"], oid, path, **env)
+    return git.read(*index, "write-tree", **env)
+
+
+def _preview_tree(git: _Git, target: str, source: str, resolutions) -> tuple[str, list[str]]:
     objects = git.read("rev-parse", "--path-format=absolute", "--git-path", "objects")
     with tempfile.TemporaryDirectory(prefix="jwu-local-merge-") as tmp:
         info = Path(tmp) / "info"
         info.mkdir()
         (info / "alternates").write_bytes(os.fsencode(objects) + b"\n")
-        return _merge_tree(git, target, source, GIT_OBJECT_DIRECTORY=tmp)
+        env = dict(GIT_OBJECT_DIRECTORY=tmp, GIT_INDEX_FILE=str(Path(tmp) / "index"))
+        return _merge_tree(git, target, source, resolutions, env)
 
 
-def _check_ref_hooks(git: _Git) -> None:
+def _check_hook(git: _Git, event: str) -> None:
     # --git-path honors core.hooksPath, including relative paths. Never run a
     # hook to test for it or redirect hooksPath to make the transaction pass.
-    hook = Path(git.read("rev-parse", "--path-format=absolute", "--git-path", "hooks/reference-transaction"))
+    hook = Path(git.read("rev-parse", "--path-format=absolute", "--git-path", f"hooks/{event}"))
     if not hook.is_absolute():
-        raise go.GitOpError("Не удалось определить путь хука reference-transaction")
+        raise go.GitOpError(f"Не удалось определить путь хука {event}")
     try:
         mode = hook.stat().st_mode
     except (FileNotFoundError, NotADirectoryError):
         pass
     except OSError as exc:
-        raise go.GitOpError(f"Не удалось проверить хук reference-transaction: {exc}") from exc
+        raise go.GitOpError(f"Не удалось проверить хук {event}: {exc}") from exc
     else:
         if not stat.S_ISREG(mode) or os.access(hook, os.X_OK):
-            raise go.GitOpError("Локальное слияние запрещено: обнаружен хук reference-transaction")
+            raise go.GitOpError(f"Локальное слияние запрещено: обнаружен хук {event}")
     # Newer Git also supports hooks declared entirely in configuration. Fail
     # closed on an event declaration rather than guessing which command runs.
-    configured = git.run("config", "--get-regexp", r"^hook\..*\.event$", "^reference-transaction$")
+    configured = git.run("config", "--get-regexp", r"^hook\..*\.event$", f"^{event}$")
     if (configured.returncode, configured.stdout, configured.stderr) != (1, b"", b""):
-        raise go.GitOpError("Настроен хук reference-transaction или не удалось проверить конфигурацию Git")
+        raise go.GitOpError(f"Настроен хук {event} или не удалось проверить конфигурацию Git")
 
 
-def _ref_update(git: _Git, rows: list[linked_worktree.Entry], source: str, target: str,
-                source_sha: str, target_sha: str, result_sha: str) -> None:
-    def send(proc, commands: str) -> None:
-        proc.stdin.write(os.fsencode(commands))
-        proc.stdin.flush()
-
-    def expect(proc, phase: str) -> None:
-        if not select.select([proc.stdout], [], [], _TIMEOUT)[0] or proc.stdout.readline() != f"{phase}: ok\n".encode():
-            raise go.GitOpError("Git не подтвердил транзакцию веток")
-
-    committing = False
-    with _lock_checkouts(git, rows, source), tempfile.TemporaryFile() as errors:
-        _check_ref_hooks(git)
-        try:
-            with subprocess.Popen(git.cmd("update-ref", "-m", f"jwu local merge {source}", "--stdin"),
-                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors,
-                                  env=git.env, bufsize=0) as proc:
-                try:
-                    send(proc, f"start\noption no-deref\nverify {source} {source_sha}\n"
-                         f"option no-deref\nupdate {target} {result_sha} {target_sha}\nprepare\n")
-                    expect(proc, "start")
-                    expect(proc, "prepare")
-                    # Checking just the old OID can accept a symref with the same peeled OID.
-                    if _tip(git, source) != source_sha or _tip(git, target) != target_sha:
-                        raise go.GitOpError("SHA или тип локальной ветки изменился")
-                    latest = _worktrees(git)
-                    if latest != rows or _checkout(latest, target):
-                        raise go.GitOpError("Список или состояние рабочих копий изменилось")
-                    committing = True
-                    send(proc, "commit\n")
-                    expect(proc, "commit")
-                    proc.stdin.close()
-                    if proc.wait(timeout=_TIMEOUT):
-                        raise go.GitOpError("Git не завершил транзакцию веток")
-                finally:
-                    if proc.poll() is None:
-                        # EOF aborts a prepared transaction and releases Git's own ref locks.
-                        proc.stdin.close()
-                        try:
-                            proc.wait(timeout=2)
-                        except subprocess.TimeoutExpired:
-                            proc.kill()
-        except (go.GitOpError, OSError, subprocess.TimeoutExpired) as exc:
-            errors.seek(0)
-            detail = errors.read(32768)
-            state = ("Не подтверждён итог записи — сначала проверь целевую ветку"
-                     if committing else "Ветки не обновлены — повтори превью")
-            raise go.GitOpError(f"{state}: {_error(detail) if detail else exc}") from exc
+def _check_target_options(git, branch):
+    options = git.run("config", "--get-all", f"branch.{branch}.mergeOptions")
+    if options.returncode != 1 or options.stderr:
+        raise go.GitOpError("Не поддерживаются индивидуальные mergeOptions целевой ветки")
 
 
 def _gate(ctx: go.Ctx, ops: list[str], user_approved: bool, detail: str) -> None:
@@ -281,16 +266,57 @@ def _gate(ctx: go.Ctx, ops: list[str], user_approved: bool, detail: str) -> None
         go.gate(ctx, op, user_approved=user_approved, detail=detail)
 
 
+@contextmanager
+def _temporary_checkout(git: _Git, rev: str, *, detached=False):
+    # 'worktree add' without --force arbitrates ownership of an unoccupied branch.
+    with tempfile.TemporaryDirectory(prefix="jwu-local-merge-") as temp:
+        path = Path(temp).resolve() / "checkout"
+        git.read("worktree", "add", "--detach" if detached else "--no-guess-remote", "--", str(path), rev)
+        try:
+            yield _Git(path)
+        finally:
+            git.read("worktree", "remove", "--force", "--", str(path))
+
+
+def _prepare(git, source, target, tree, resolutions, message):
+    """Let Git merge the exact tips. The named target does not move until verification."""
+    with _temporary_checkout(git, target, detached=True) as scratch:
+        args = ("merge", "--no-ff", "--no-edit", "--no-autostash", "-m", message)
+        if resolutions is None:
+            scratch.read(*args, source)
+        else:
+            proc = scratch.run(*args, "--no-commit", source)
+            pending = scratch.read("diff", "--name-only", "--diff-filter=U", "-z").split("\0")
+            if proc.returncode != 1 or set(pending[:-1]) != set(resolutions) or pending[-1] != "":
+                raise go.GitOpError("Git не подтвердил ожидаемый набор конфликтов в отдельной копии")
+            for name, content in resolutions.items():
+                file = scratch.root / name
+                if file.resolve() != file or not stat.S_ISREG(file.lstat().st_mode):
+                    raise go.GitOpError("Конфликтный путь не является обычным файлом")
+                file.write_bytes(content.encode("utf-8"))
+                scratch.read("--literal-pathspecs", "add", "--", name)
+            if scratch.read("write-tree") != tree:
+                raise go.GitOpError("Подготовленное дерево не совпало с превью")
+            scratch.read("commit", "-m", message)
+        sha, actual, *parents = scratch.read("show", "-s", "--format=%H %T %P", "HEAD").split()
+        if not _OID.fullmatch(sha) or actual != tree or parents != [target, source]:
+            raise go.GitOpError("Дерево или родители коммита отличаются от превью")
+        return sha
+
+
 def local_merge(store, path, source, target, *, dry_run=True, expected_source="", expected_target="", expected_plan="",
-                user_approved=False, notify=None) -> dict:
-    """Preview/apply from the canonical registered repo. Only the target ref may change."""
-    git, remote = _repo(store, path)
+                user_approved=False, resolutions: dict[str, str] | None = None, notify=None) -> dict:
+    """Preview/apply a local Git merge; only an exact, clean primary checkout can be updated in place."""
+    if resolutions is not None and (not isinstance(resolutions, dict) or not resolutions or any(
+            not isinstance(k, str) or not isinstance(v, str) or "\0" in v for k, v in resolutions.items())):
+        raise go.GitOpError("resolutions: нужен непустой объект {конфликтный путь: итоговый текст UTF-8}")
+    git, remote, rid = _repo(store, path, source)
     src, dst = _ref(git, source), _ref(git, target)
     source_sha, target_sha = _tip(git, src), _tip(git, dst)
     if not dry_run and (expected_source, expected_target) != (source_sha, target_sha):
         raise go.GitOpError("Нужны полные совпадающие SHA обеих веток из свежего превью")
     source_branch, target_branch = src[len(_HEADS):], dst[len(_HEADS):]
-    result = {"ok": True, "path": str(git.root), "dry_run": dry_run, "changed": False,
+    result = {"ok": True, "path": path, "repository": str(git.root), "dry_run": dry_run, "changed": False,
               "source": source_branch, "target": target_branch, "source_ref": src, "target_ref": dst,
               "source_sha": source_sha, "target_sha": target_sha,
               "expected_source": source_sha, "expected_target": target_sha,
@@ -303,44 +329,73 @@ def local_merge(store, path, source, target, *, dry_run=True, expected_source=""
     else:
         if git.read("rev-parse", "--is-shallow-repository") != "false":
             raise go.GitOpError("История неполная; трёхстороннее локальное слияние не проверено")
-        tree, conflicts = _preview_tree(git, target_sha, source_sha)
-        if conflicts:
-            result.update(ok=False, kind="conflict", conflicts=conflicts)
+        tree, conflicts = _preview_tree(git, target_sha, source_sha, resolutions)
+        result.update(conflicts=conflicts)
+        if conflicts and resolutions is None:
+            result.update(ok=False, kind="conflict")
         else:
             result.update(kind="merge", tree=tree)
-    # Canonical, versioned snapshot shared by CLI and MCP, not an authorization token.
-    snapshot = ["local-merge-v1", str(Path(store.path).resolve()), store.workspace_id, str(git.root),
-                src, dst, source_sha, target_sha, result["kind"], tree]
+    if resolutions is not None:
+        if not result["conflicts"]:
+            raise go.GitOpError("У плана нет конфликтных путей для resolutions")
+        result["resolutions"] = resolutions
+
+    checkout = _target_checkout(git, dst)
+    result.update(checkout=checkout, mode="checkout" if checkout else "temporary-worktree")
+    identity = []
+    if result["kind"] != "already-up-to-date":
+        _check_hook(git, "reference-transaction")
+        _check_target_options(git, target_branch)
+        if checkout == str(git.root):
+            identity = _primary_id(git, store)
+            if not _clean_target(git, dst, target_sha):
+                result.update(ok=False, blocked="target-dirty-or-busy")
+        elif checkout:
+            result.update(ok=False, blocked="target-checked-out")
+    snapshot = ["local-merge-v2", str(Path(store.path).resolve()), store.workspace_id, path, rid, str(git.root),
+                src, dst, source_sha, target_sha, result["kind"], result["mode"], checkout, identity,
+                result.get("blocked"), result["conflicts"], tree]
     result["plan_id"] = hashlib.sha256(json.dumps(snapshot, separators=(",", ":")).encode("ascii")).hexdigest()
     if not dry_run and expected_plan != result["plan_id"]:
         raise go.GitOpError("Нужен точный expected_plan из свежего превью этих веток")
-    if not result["ok"] or result["kind"] == "already-up-to-date":
-        return result
-    rows = _worktrees(git)
-    if checkout := _checkout(rows, dst):
-        return {**result, "ok": False, "blocked": "target-checked-out", "checkout": checkout}
-    _check_ref_hooks(git)
-    if dry_run:
+    if dry_run or not result["ok"] or result["kind"] == "already-up-to-date":
         return result
 
-    # Judge the branch being written, in the canonical repo, not the caller's checkout/HEAD.
-    if (_tip(git, src), _tip(git, dst)) != (source_sha, target_sha):
-        raise go.GitOpError("SHA веток изменились — повтори превью")
-    ctx = go.Ctx(store, path, str(git.root), remote, target_branch, target_sha, "main",
-                 gp.load_existing(store))  # Local grant request only; never call the external notifier.
+    ctx = go.Ctx(store, path, str(git.root), remote, target_branch, target_sha, "main", gp.load_existing(store))
     detail = (f"{gp.LOCAL_MERGE_GRANT_PREFIX}{src} ({source_sha}) → {dst} ({target_sha}); "
-              f"{result['kind']}{' tree ' + tree if tree else ''}; {git.root}")
+              f"{result['kind']}; {git.root}; {result['mode']}; plan {result['plan_id']}")
     _gate(ctx, ["local_merge", "commit"] if tree else ["local_merge"], user_approved, detail)
+
+    def recheck():
+        main, current_remote, resource = _repo(store, path, source)
+        if (main.root, current_remote, resource) != (git.root, remote, rid):
+            raise go.GitOpError("Репозиторий или привязка работы изменились")
+        if (_tip(git, src), _tip(git, dst)) != (source_sha, target_sha):
+            raise go.GitOpError("Ветки не обновлены: изменились SHA")
+        if _target_checkout(git, dst) != checkout:
+            raise go.GitOpError("Состояние рабочих копий изменилось; повтори превью")
+        if checkout:
+            if _primary_id(git, store) != identity or not _clean_target(git, dst, target_sha):
+                raise go.GitOpError("Целевая рабочая копия изменилась или занята")
+        _check_hook(git, "reference-transaction")
+
+    recheck()
+    result_sha = source_sha
     if tree:
-        _check_ref_hooks(git)
-        checked_tree, _ = _merge_tree(git, target_sha, source_sha)
-        if checked_tree != tree:
-            raise go.GitOpError("Результат слияния изменился — повтори превью")
-        result_sha = git.read("commit-tree", tree, "-p", target_sha, "-p", source_sha,
-                              "-m", f"Merge branch '{source_branch}' into {target_branch}")
-        if not _OID.fullmatch(result_sha):
-            raise go.GitOpError("Git не подтвердил SHA merge-коммита")
-    else:
-        result_sha = source_sha
-    _ref_update(git, rows, src, dst, source_sha, target_sha, result_sha)
+        result_sha = _prepare(git, source_sha, target_sha, tree, resolutions,
+                              f"Merge branch '{source_branch}' into {target_branch}")
+        recheck()
+    destination = nullcontext(git) if checkout else _temporary_checkout(git, target_branch)
+    with destination as dest:
+        _check_hook(dest, "reference-transaction")
+        if (_target_checkout(git, dst) != str(dest.root) or not _clean_target(dest, dst, target_sha)
+                or _tip(git, src) != source_sha or _tip(git, dst) != target_sha):
+            raise go.GitOpError("Репозиторий изменился перед применением; повтори превью")
+        _check_target_options(dest, target_branch)
+        try:
+            dest.read("merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", result_sha)
+            if _tip(git, dst) != result_sha or not _clean_target(dest, dst, result_sha):
+                raise go.GitOpError("Git не подтвердил чистый checkout на ожидаемом коммите")
+        except go.GitOpError as exc:
+            raise go.GitOpError(f"Итог не подтверждён: проверь {dst}, HEAD, индекс и файлы; {exc}") from exc
     return {**result, "changed": True, "result_sha": result_sha}

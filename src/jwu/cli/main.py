@@ -4928,13 +4928,14 @@ git_app.add_typer(git_hook_app, name="hook")
 @git_app.command("local-merge")
 def git_local_merge(
     ctx: typer.Context,
-    path: str = typer.Option(..., "--path", help="Абсолютный путь к зарегистрированному корню основного репозитория."),
+    path: str = typer.Option(..., "--path", help="Абсолютный путь к основному репозиторию или зарегистрированной копии задачи."),
     source: str = typer.Option(..., "--source", help="Локальная ветка-источник."),
     target: str = typer.Option(..., "--target", help="Локальная целевая ветка."),
     apply: bool = typer.Option(False, "--apply", help="Применить показанное превью вместо нового предпросмотра."),
     expected_source: str = typer.Option("", "--expected-source", help="Полный SHA источника из превью."),
     expected_target: str = typer.Option("", "--expected-target", help="Полный SHA цели из превью."),
     expected_plan: str = typer.Option("", "--expected-plan", help="Точное значение plan_id из превью."),
+    resolutions: Optional[str] = typer.Option(None, "--resolutions", help="JSON: конфликтный путь → итоговый текст UTF-8."),
     yes: bool = typer.Option(False, "--yes", "-y", help="Пользователь подтвердил именно это превью."),
 ) -> None:
     """Влить одну локальную ветку в другую без переключения, fetch и push. Ответ — JSON."""
@@ -4952,6 +4953,9 @@ def git_local_merge(
     from ..core import gitops, localmerge
 
     try:
+        choices = json.loads(resolutions) if resolutions is not None else None
+        if resolutions is not None and not isinstance(choices, dict):
+            raise ValueError("--resolutions: нужен JSON-объект с путями и итоговым текстом")
         db = db_path()
         ensure_db_available(db)
         with Store(db) as store:
@@ -4962,6 +4966,7 @@ def git_local_merge(
                     store, path, source, target, dry_run=not apply,
                     expected_source=expected_source, expected_target=expected_target,
                     expected_plan=expected_plan, user_approved=apply and yes,
+                    resolutions=choices,
                 )
             except gitops.Blocked as exc:
                 result = exc.to_dict()

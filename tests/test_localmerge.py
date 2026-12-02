@@ -162,14 +162,14 @@ def test_refuses_target_in_linked_checkout(setup, tmp_path):
     assert git(linked, "rev-parse", "HEAD") == base and not (linked / "source.txt").exists()
 
 
-def test_refuses_target_in_main_checkout(setup):
-    _, repo, base = setup
-    edit(repo, "source.txt", "source\n")
+def test_fast_forward_updates_clean_main_checkout(setup):
+    _, repo, _ = setup
+    source = edit(repo, "source.txt", "source\n")
     git(repo, "switch", "-q", "target")
-    state = checkout_state(repo)
     preview = plan(setup)
-    assert preview["checkout"] == str(repo) and not apply(setup, preview, user_approved=True)["changed"]
-    assert checkout_state(repo) == state and git(repo, "rev-parse", "target") == base
+    assert preview["checkout"] == str(repo) and apply(setup, preview, user_approved=True)["changed"]
+    assert git(repo, "rev-parse", "HEAD") == source
+    assert (repo / "source.txt").read_bytes() == b"source\n" and not git(repo, "status", "--porcelain")
 
 
 def test_default_main_protection_is_checked_even_for_fast_forward(setup):
@@ -251,7 +251,6 @@ def test_ref_hook_refused_before_gate_or_write(setup, monkeypatch, location):
         hook.touch()  # No script body. Do not run a hook to test its discovery.
         hook.chmod(0o755)
     monkeypatch.setattr(lm, "_gate", lambda *_: pytest.fail("reached gate with configured hook"))
-    monkeypatch.setattr(lm, "_ref_update", lambda *_: pytest.fail("ref transaction must not start"))
     before = git(repo, "show-ref"), objects(repo), checkout_state(repo)
     with pytest.raises(go.GitOpError, match="reference-transaction"):
         plan(setup)
@@ -466,3 +465,197 @@ def test_cli_and_mcp_policy_check_the_named_target_not_checkout(setup):
         assert decision["level"] == level and level in result.stdout
         assert decision["rule"] in " ".join(result.stdout.split())
     assert git(repo, "branch", "--show-current") == "feature/source"
+
+
+def task_copy(setup):
+    store, repo, _ = setup
+    git(repo, "switch", "-q", "target")
+    copy = repo.parent / "task"
+    git(repo, "worktree", "add", "-q", str(copy), "feature/source")
+    job = store.create_job("TEST-71", "temporary merge fixture")
+    store.add_job_resource(job.id, "worktree", str(copy), {"repo": str(repo), "branch": "feature/source"})
+    return store, copy, setup[2]
+
+
+@pytest.mark.parametrize("divergent", [False, True])
+def test_registered_task_into_main(setup, divergent):
+    store, repo, base = setup
+    source, target = diverge(repo) if divergent else (edit(repo, "source.txt", "source\n"), base)
+    caller = task_copy(setup)
+    git(repo, "branch", "-m", "target", "main")
+    policy = gp.default_policy(store, store.workspace_id)
+    policy.repos.append(gp.Repo(remote="example/localmerge", rules=[
+        gp.Rule(name="local-main", branch=["main"], where="main", ops={"local_merge": "ask", "commit": "ask"}),
+    ]))
+    gp.save(store, policy)
+    dirty_source = caller[1] / "private.txt"
+    dirty_source.write_text("keep me")
+    preview = plan(caller, target="main")
+    assert preview["ok"] and preview["checkout"] == str(repo) and preview["repository"] == str(repo)
+    with pytest.raises(go.Blocked) as blocked:
+        apply(caller, preview, target="main")
+    assert blocked.value.level == "ask" and git(repo, "rev-parse", "HEAD") == target
+    result = apply(caller, preview, target="main", user_approved=True)
+    assert result["changed"] and result["result_sha"] == git(repo, "rev-parse", "HEAD")
+    if divergent:
+        assert git(repo, "show", "-s", "--format=%T %P").split() == [preview["tree"], target, source]
+    else:
+        assert result["result_sha"] == source
+    assert (repo / "source.txt").read_text() == "source\n" and not git(repo, "status", "--porcelain")
+    assert dirty_source.read_text() == "keep me" and git(caller[1], "rev-parse", "HEAD") == source
+
+
+@pytest.mark.parametrize("dirty", ["staged", "unstaged", "untracked", "busy", "ref-lock"])
+def test_main_state_preserved_before_gate(setup, dirty):
+    store, repo, _ = setup
+    edit(repo, "new.txt", "new\n")
+    caller = task_copy(setup)
+    clean = plan(caller)
+    if dirty == "busy":
+        (repo / ".git" / "index.lock").touch()
+    elif dirty == "ref-lock":
+        (repo / ".git" / "refs" / "heads" / "target.lock").touch()
+    elif dirty == "untracked":
+        (repo / "new.txt").write_text("mine\n")
+    else:
+        (repo / "common.txt").write_text("mine\n")
+        if dirty == "staged":
+            git(repo, "add", "common.txt")
+    before = checkout_state(repo), objects(repo), git(repo, "show-ref")
+    preview = plan(caller)
+    assert not preview["ok"] and preview["blocked"] == "target-dirty-or-busy"
+    with pytest.raises(go.GitOpError, match="expected_plan"):
+        apply(caller, clean, user_approved=True)
+    assert not apply(caller, preview, user_approved=True)["changed"]
+    assert (checkout_state(repo), objects(repo), git(repo, "show-ref")) == before and not gp.audit_log(store)
+
+
+def test_free_to_open_requires_new_preview(setup):
+    store, repo, _ = setup
+    edit(repo, "new.txt", "new\n")
+    preview = plan(setup)
+    git(repo, "switch", "-q", "target")
+    current = plan(setup)
+    assert current["ok"] and current["plan_id"] != preview["plan_id"]
+    with pytest.raises(go.GitOpError, match="expected_plan"):
+        apply(setup, preview)
+    assert not gp.audit_log(store)
+
+
+@pytest.mark.parametrize("opened", [False, True])
+def test_resolve_exact_result_including_uncontested_changes(setup, opened):
+    store, repo, _ = setup
+    edit(repo, "clean-source.txt", "keep source\n")
+    source, target = diverge(repo, conflict=True)
+    caller = task_copy(setup) if opened else setup
+    choice = {"common.txt": "chosen text, not either side\nбез последней новой строки"}
+    initial = plan(caller)
+    assert initial["kind"] == "conflict" and initial["conflicts"] == list(choice)
+    before = checkout_state(repo), objects(repo), git(repo, "show-ref"), git(repo, "worktree", "list")
+    preview = plan(caller, resolutions=choice)
+    assert preview["ok"] and preview["kind"] == "merge" and preview["plan_id"] != initial["plan_id"]
+    with pytest.raises(go.GitOpError, match="expected_plan"):
+        apply(caller, preview, resolutions={"common.txt": "other"}, user_approved=True)
+    for wrong in ({**choice, "clean-source.txt": "extra"}, {"bogus": "extra"}):
+        with pytest.raises(go.GitOpError, match="конфликтных путей"):
+            apply(caller, preview, resolutions=wrong, user_approved=True)
+    assert not gp.audit_log(store)
+    set_policy(store, local_merge="ask", commit="deny")
+    with pytest.raises(go.Blocked) as blocked:
+        apply(caller, preview, resolutions=choice)
+    assert (blocked.value.op, blocked.value.level) == ("commit", "deny")
+    set_policy(store, local_merge="ask", commit="allow")
+    with pytest.raises(go.Blocked) as blocked:
+        apply(caller, preview, resolutions=choice)
+    assert blocked.value.level == "ask"
+    assert (checkout_state(repo), objects(repo), git(repo, "show-ref"), git(repo, "worktree", "list")) == before
+    result = apply(caller, preview, resolutions=choice, user_approved=True)
+    assert result["changed"] and git(repo, "show", "-s", "--format=%H %T %P", "target").split() == [
+        result["result_sha"], preview["tree"], target, source]
+    assert git(repo, "show", "target:common.txt") == choice["common.txt"]
+    assert git(repo, "show", "target:clean-source.txt") == "keep source"
+    if opened:
+        assert (repo / "common.txt").read_bytes() == choice["common.txt"].encode()
+        assert (repo / "clean-source.txt").read_text() == "keep source\n" and not git(repo, "status", "--porcelain")
+    else:
+        assert checkout_state(repo) == before[0]
+    assert len(git(repo, "worktree", "list").splitlines()) == len(before[3].splitlines())
+
+
+def test_unregistered_linked_caller_is_not_a_registered_task(setup):
+    store, repo, _ = setup
+    git(repo, "switch", "-q", "target")
+    path = repo.parent / "unregistered-copy"
+    git(repo, "worktree", "add", "-q", str(path), "feature/source")
+    with pytest.raises(go.GitOpError, match="зарегистрированный"):
+        plan((store, path, setup[2]))
+
+
+def test_rejects_binary_conflict_resolution_before_gate(setup):
+    store, repo, _ = setup
+    for branch in ("target", "feature/source"):
+        git(repo, "switch", "-q", branch)
+        (repo / "common.txt").write_bytes(b"\0" + branch.encode())
+        git(repo, "commit", "-qam", "binary change")
+    before = objects(repo), checkout_state(repo), git(repo, "show-ref")
+    assert not plan(setup)["ok"]
+    with pytest.raises(go.GitOpError, match="текст"):
+        plan(setup, resolutions={"common.txt": "text"})
+    assert (objects(repo), checkout_state(repo), git(repo, "show-ref")) == before and not gp.audit_log(store)
+
+
+def test_multiple_resolutions_do_not_import_unrelated_scratch_files(setup, monkeypatch):
+    from contextlib import contextmanager
+
+    _, repo, _ = setup
+    edit(repo, "two words.txt", "second base\n")
+    git(repo, "branch", "-f", "target", "HEAD")
+    for branch in ["target", "feature/source"]:
+        git(repo, "switch", "-q", branch)
+        edit(repo, "common.txt", branch + " common\n")
+        edit(repo, "two words.txt", branch + " second\n")
+    choices = {"two words.txt": "", "common.txt": "one\n"}
+    with pytest.raises(go.GitOpError, match="конфликтных путей"):
+        plan(setup, resolutions={"two words.txt": ""})
+    preview = plan(setup, resolutions=choices)
+    assert preview["resolutions"] == choices and sorted(preview["conflicts"]) == sorted(choices)
+    temporary = lm._temporary_checkout
+
+    @contextmanager
+    def checkout(*args, **kwargs):
+        with temporary(*args, **kwargs) as scratch:
+            if kwargs.get("detached"):
+                (scratch.root / "scratch-only").write_text("not selected")
+            yield scratch
+
+    monkeypatch.setattr(lm, "_temporary_checkout", checkout)
+    assert apply(setup, preview, resolutions=choices, user_approved=True)["changed"]
+    assert git(repo, "ls-tree", "--name-only", "target").splitlines() == ["common.txt", "two words.txt"]
+    assert git(repo, "show", "target:two words.txt") == ""
+
+
+def test_ignored_file_in_target_is_not_overwritten(setup):
+    _, repo, base = setup
+    edit(repo, "local.tmp", "incoming\n")
+    git(repo, "switch", "-q", "target")
+    (repo / ".git" / "info").mkdir(exist_ok=True)
+    (repo / ".git" / "info" / "exclude").write_text("local.tmp\n")
+    (repo / "local.tmp").write_text("keep this file")
+    preview = plan(setup)
+    with pytest.raises(go.GitOpError):
+        apply(setup, preview, user_approved=True)
+    assert (repo / "local.tmp").read_text() == "keep this file" and git(repo, "rev-parse", "target") == base
+
+
+def test_prepared_tree_mismatch_does_not_start_merge_in_primary(setup, monkeypatch):
+    _, repo, _ = setup
+    _, target = diverge(repo)
+    caller = task_copy(setup)
+    before = checkout_state(repo), git(repo, "worktree", "list", "--porcelain"), git(repo, "show-ref")
+    # Simulate the native merge producing a different tree than the previewed strategy.
+    monkeypatch.setattr(lm, "_preview_tree", lambda *_: (git(repo, "rev-parse", "HEAD^{tree}"), []))
+    preview = plan(caller)
+    with pytest.raises(go.GitOpError, match="Дерево или родители"):
+        apply(caller, preview, user_approved=True)
+    assert not (repo / ".git" / "MERGE_HEAD").exists() and git(repo, "rev-parse", "HEAD") == target
+    assert (checkout_state(repo), git(repo, "worktree", "list", "--porcelain"), git(repo, "show-ref")) == before

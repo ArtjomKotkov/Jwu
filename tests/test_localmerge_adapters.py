@@ -70,9 +70,9 @@ def test_cli_preview_and_apply_are_distinct(operation):
                                           "dry_run": False, "changed": True}
     base = tuple(params.values())
     assert calls == [
-        (*base, dict(dry_run=True, expected_source="", expected_target="", expected_plan="", user_approved=False)),
-        (*base, dict(dry_run=False, **SNAPSHOT, user_approved=False)),
-        (*base, dict(dry_run=False, **SNAPSHOT, user_approved=True)),
+        (*base, dict(dry_run=True, resolutions=None, expected_source="", expected_target="", expected_plan="", user_approved=False)),
+        (*base, dict(dry_run=False, **SNAPSHOT, resolutions=None, user_approved=False)),
+        (*base, dict(dry_run=False, **SNAPSHOT, resolutions=None, user_approved=True)),
     ]
 
 
@@ -112,8 +112,8 @@ def test_mcp_preview_and_apply_forward_snapshot(operation):
                                         "dry_run": False, "changed": True}
     base = tuple(params.values())
     assert calls == [
-        (*base, dict(dry_run=True, expected_source="", expected_target="", expected_plan="", user_approved=False)),
-        (*base, dict(dry_run=False, **SNAPSHOT, user_approved=True)),
+        (*base, dict(dry_run=True, resolutions=None, expected_source="", expected_target="", expected_plan="", user_approved=False)),
+        (*base, dict(dry_run=False, **SNAPSHOT, resolutions=None, user_approved=True)),
     ]
 
 
@@ -190,3 +190,18 @@ def test_adapters_return_core_preflight_refusals(operation, preflight):
     assert res.exit_code == 1
     assert json.loads(res.stdout) == expected
     assert _mcp(**params) == expected
+
+
+def test_adapters_pass_exact_resolution(operation):
+    params, _, calls, _ = operation
+    choice = {"two words.txt": "Согласованный итог\n"}
+    assert _cli(params, "--resolutions", json.dumps(choice)).exit_code == 0
+    _mcp(**params, resolutions=choice)
+    assert [call[-1]["resolutions"] for call in calls] == [choice, choice]
+
+
+@pytest.mark.parametrize("value", ["null", "[]", "not-json"])
+def test_cli_rejects_non_object_resolutions(operation, value):
+    params, _, _, merge = operation
+    assert _cli(params, "--resolutions", value).exit_code != 0
+    merge.assert_not_called()
