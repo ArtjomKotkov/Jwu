@@ -9,6 +9,7 @@ discard, history, undo), снимается backup-ссылка ``refs/jwu/backu
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 from dataclasses import dataclass, field
@@ -319,17 +320,38 @@ def _check_commit_worktree(ctx: Ctx, job_id: int) -> None:
         raise GitOpError(f"Репозиторий не совпадает с работой #{job_id}")
 
 
-def _check_commit_index(ctx: Ctx, files: list[str]) -> None:
-    # name-status starts with a status token, so runner.strip() cannot eat a
-    # leading space from a filename. Disable rename pairing for NUL path pairs.
-    staged = ctx.git("diff", "--cached", "--no-renames", "--name-status", "-z")
-    extra = set(staged.split("\0")[1::2]) - set(files)
-    if extra:
-        raise GitOpError("Лишние файлы в индексе: " + ", ".join(repr(p) for p in sorted(extra)))
+def _check_commit_index(ctx: Ctx, files: Optional[list[str]], *, merge: bool) -> dict[str, bytes]:
+    # A merge commits the whole index, including gitlinks hidden by diff config.
+    args = ["git", "-C", ctx.root, "diff", "--cached", "--no-renames", "--name-status", "-z"]
+    if merge:
+        args.append("--ignore-submodules=none")
+    # The text runner translates CR/LF and mixes stderr into these literal paths.
+    try:
+        staged = subprocess.run(args, capture_output=True, timeout=600, check=True).stdout
+    except subprocess.CalledProcessError as exc:
+        raise GitOpError(f"Не удалось проверить индекс: {exc.stderr[-600:].decode(errors='replace')}") from exc
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise GitOpError(f"Не удалось проверить индекс: {exc}") from exc
+    fields = staged.split(b"\0")
+    statuses, paths = fields[:-1:2], fields[1:-1:2]
+    if (fields[-1] or len(fields) % 2 != 1 or not all(paths)
+            or any(status not in (b"A", b"D", b"M", b"T", b"U", b"X", b"B") for status in statuses)):
+        raise GitOpError("Не удалось проверить индекс: неожиданный формат git diff")
+    entries = {os.fsdecode(path): status for path, status in zip(paths, statuses)}
+    if files is not None:
+        extra = entries.keys() - set(files)
+        if extra:
+            raise GitOpError("Лишние файлы в индексе: " + ", ".join(repr(p) for p in sorted(extra)))
+    return entries
 
 
 def commit(ctx: Ctx, message: str, *, files: Optional[list[str]] = None,
            user_approved: bool = False, job_id: Optional[int] = None) -> dict:
+    state = _sync_state_path(ctx)
+    gd = state.parent
+    merging = (gd / "MERGE_HEAD").is_file()
+    if state.is_file() and (merging or (gd / "rebase-merge").is_dir() or (gd / "rebase-apply").is_dir()):
+        raise GitOpError("Идёт синхронизация Jwu: для продолжения вызови jwu_git_sync(action='continue')")
     _need_branch(ctx)
     if not (message or "").strip():
         raise GitOpError("Пустое сообщение коммита — его пишет jwu-commit-message")
@@ -339,6 +361,7 @@ def commit(ctx: Ctx, message: str, *, files: Optional[list[str]] = None,
             raise GitOpError("Для коммита работы требуется явное подтверждение пользователя")
         if files is None:
             raise GitOpError("Для коммита работы перечисли точные файлы")
+    merge = files is not None and merging
     if files is not None:
         if not files:
             raise GitOpError("Перечисли хотя бы один файл для коммита")
@@ -348,18 +371,36 @@ def commit(ctx: Ctx, message: str, *, files: Optional[list[str]] = None,
             if (not name or name == "." or path.is_absolute() or path.as_posix() != name
                     or ".." in path.parts or (full.is_dir() and not full.is_symlink())):
                 raise GitOpError(f"Нужен точный путь файла от корня репозитория: {name!r}")
-        _check_commit_index(ctx, files)
-    changed = ctx.git("--literal-pathspecs", "status", "--porcelain", "--", *(files or [])).splitlines()
-    if not changed:
+    entries = _check_commit_index(ctx, files, merge=merge)
+    conflicts = [name for name, kind in entries.items() if kind == b"U"]
+    if conflicts:
+        # Like sync_continue, let Git recognise the repository's conflict markers.
+        # Whitespace in an ordinary conflict resolution is not a reason to refuse it.
+        ctx.git("--literal-pathspecs", "-c", "core.whitespace=-trailing-space,-space-before-tab",
+                "diff", "--check", "HEAD", "--", *conflicts)
+    submodules = ["--ignore-submodules=none"] if merge else []
+    status_options = [*submodules, "--untracked-files=all"] if merge else []
+    changed = ctx.git("--literal-pathspecs", "status", "--porcelain", *status_options,
+                      "--", *(files or [])).splitlines()
+    if not changed and not merge:
         return {"ok": True, "committed": False, "reason": "нечего коммитить"}
     gate(ctx, "commit", user_approved=user_approved, detail=f"{len(changed)} файлов: {message.splitlines()[0][:80]}")
     if files is not None:
-        ctx.git("--literal-pathspecs", "add", "--", *files)
-        _check_commit_index(ctx, files)
+        to_add = files
+        if merge:
+            entries = _check_commit_index(ctx, files, merge=True)
+            deleted = {name for name, kind in entries.items() if kind == b"D"}
+            if any(os.path.lexists(Path(ctx.root) / name) for name in deleted):
+                raise GitOpError("Удалённый в индексе файл появился снова: сначала уточни состав слияния")
+            # A merge may only record ancestry, with nothing new to stage.
+            to_add = [name for name in files if name not in deleted] if changed else []
+        if to_add:
+            ctx.git("--literal-pathspecs", "add", "--", *to_add)
+        _check_commit_index(ctx, files, merge=merge)
     else:
         ctx.git("add", "-A")
-    staged = ctx.git("diff", "--cached", "--name-status").splitlines()
-    if files is not None:
+    staged = ctx.git("diff", "--cached", "--name-status", *submodules).splitlines()
+    if files is not None and not merge:
         ctx.git("--literal-pathspecs", "commit", "-q", "-m", message, "--only", "--", *files)
     else:
         ctx.git("commit", "-q", "-m", message)
