@@ -2874,6 +2874,26 @@ async def jwu_job_worktree(job_id: int, repo: str, branch: str = "", base: str =
 
 
 @mcp.tool()
+async def jwu_job_worktree_rebind(job_id: int, path: str, branch: str, workspace: str, dry_run: bool = True,
+                                  expected_branch: str = "", expected_head: str = "",
+                                  user_approved: bool = False) -> dict:
+    """Перепривязать существующую чистую копию активной работы к уже открытой ветке.
+
+    Только запись Jwu, без переключения ветки, удаления копии и пуша. Укажи корень
+    копии и контур. Сначала dry_run; затем передай old_branch и head из превью
+    как expected_branch и expected_head, с user_approved после подтверждения.
+    Действует Git-политика worktree; разрешение на пуш проверяется отдельно.
+    """
+    from .core import gitops
+
+    if not workspace.strip() or not path.strip():
+        raise ValueError("Явно укажи path и workspace")
+    return _git_call(path, workspace, lambda ctx: gitops.rebind_worktree(
+        ctx, job_id, branch, dry_run=dry_run, expected_branch=expected_branch,
+        expected_head=expected_head, user_approved=user_approved))
+
+
+@mcp.tool()
 async def jwu_job_resource(job_id: int, kind: str, ref: str, workspace: Optional[str] = None) -> dict:
     """Запомнить, что создала работа, чтобы уборка снесла и это.
 

@@ -2487,6 +2487,27 @@ class Store:
                  "meta": json.loads(r["meta"] or "{}"), "created_at": r["created_at"],
                  "removed_at": r["removed_at"]} for r in rows]
 
+    def rebind_job_worktree(self, job_id: int, resource: dict, branch: str) -> bool:
+        """Compare and update one live worktree record of an active job in this workspace."""
+        uid = self._require_own_job(job_id)
+        before = json.dumps(resource["meta"], ensure_ascii=False)
+        after = json.dumps({**resource["meta"], "branch": branch}, ensure_ascii=False)
+        row = self.conn.execute(
+            "SELECT meta FROM job_resources WHERE id = ? AND job_id = ? AND workspace_id = ? "
+            "AND kind = 'worktree' AND ref = ? AND removed_at = ''",
+            (resource["id"], uid, self.workspace_id, resource["ref"]),
+        ).fetchone()
+        if row is None or json.dumps(json.loads(row["meta"]), ensure_ascii=False) != before:
+            return False
+        cur = self.conn.execute(
+            "UPDATE job_resources SET meta = ? WHERE id = ? AND job_id = ? AND workspace_id = ? "
+            "AND kind = 'worktree' AND ref = ? AND removed_at = '' AND meta = ? "
+            "AND EXISTS (SELECT 1 FROM jobs WHERE id = ? AND workspace_id = ? AND status = 'active')",
+            (after, resource["id"], uid, self.workspace_id, resource["ref"], row["meta"], uid, self.workspace_id),
+        )
+        self.conn.commit()
+        return cur.rowcount == 1
+
     def mark_job_resource_removed(self, resource_id: int) -> None:
         self.conn.execute("UPDATE job_resources SET removed_at = ? WHERE id = ?", (_now(), resource_id))
         self.conn.commit()

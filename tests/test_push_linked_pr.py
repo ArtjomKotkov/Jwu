@@ -53,6 +53,74 @@ def approved(plan):
     return {k: plan[k] for k in ("expected_head", "expected_remote_sha", "expected_destination")}
 
 
+def rebind(wt, store, **kwargs):
+    job = store.get_job(1)
+    return asyncio.run(mcp.jwu_job_worktree_rebind(job.id, str(wt), "review/source", "work", **kwargs))
+
+
+def test_rebind_preserves_worktree_and_enables_guarded_pr_preview(linked):
+    call, wt, remote, _, store = linked
+    git("switch", "-c", "review/source", cwd=wt)
+    with pytest.raises(ValueError, match="ветка не совпадает"):
+        call(dry_run=True)
+    plan = rebind(wt, store)
+    before = store.job_resources(plan["job_id"])
+    assert plan["old_branch"] == "job-local" and not plan["changed"]
+    assert before[0]["meta"]["branch"] == "job-local"
+    for opts in ({"user_approved": False}, {"expected_branch": "stale"}, {"expected_head": plan["head"][:12]}):
+        with pytest.raises(ValueError, match="превью"):
+            rebind(wt, store, **{**dict(dry_run=False, user_approved=True, expected_head=plan["head"],
+                                      expected_branch=plan["old_branch"]), **opts})
+    assert store.job_resources(plan["job_id"]) == before
+    assert rebind(wt, store, dry_run=False, user_approved=True, expected_head=plan["head"],
+                  expected_branch=plan["old_branch"])["changed"]
+    after = store.job_resources(plan["job_id"])
+    assert after == [{**before[0], "meta": {**before[0]["meta"], "branch": "review/source"}}]
+    assert (wt / "change").read_text() == "change"
+    assert git("rev-parse", "HEAD", cwd=wt).strip() == plan["head"]
+    push = call(dry_run=True)
+    assert push["expected_remote_sha"] != plan["head"] and not push["pushed"]
+    assert git("rev-parse", "review/source", cwd=remote).strip() == push["expected_remote_sha"]
+
+
+def test_rebind_refuses_wrong_branch_dirty_checkout_and_policy_deny(linked):
+    _, wt, _, _, store = linked
+    with pytest.raises(ValueError, match="ветка или HEAD"):
+        rebind(wt, store)
+    git("switch", "-c", "review/source", cwd=wt)
+    dirty = wt / "untracked"
+    dirty.touch()
+    with pytest.raises(ValueError, match="чистая копия"):
+        rebind(wt, store)
+    dirty.unlink()
+    plan = rebind(wt, store)
+    policy = gitpolicy.ensure(store)
+    policy.rules.insert(0, gitpolicy.Rule(name="protect", branch=["review/source"], ops={"worktree": "deny"}))
+    gitpolicy.save(store, policy)
+    res = rebind(wt, store, dry_run=False, expected_branch=plan["old_branch"], expected_head=plan["head"],
+                 user_approved=True)
+    assert res["blocked"] == "deny"
+    assert store.job_resources(plan["job_id"])[0]["meta"]["branch"] == "job-local"
+
+
+def test_rebind_refuses_job_closed_after_preview(linked, monkeypatch):
+    _, wt, _, _, store = linked
+    git("switch", "-c", "review/source", cwd=wt)
+    plan = rebind(wt, store)
+    original = gitops.gate
+
+    def close_after_gate(*args, **kwargs):
+        decision = original(*args, **kwargs)
+        store.set_job_status(plan["job_id"], "done")
+        return decision
+
+    monkeypatch.setattr(gitops, "gate", close_after_gate)
+    with pytest.raises(ValueError, match="Запись рабочей копии изменилась"):
+        rebind(wt, store, dry_run=False, expected_branch=plan["old_branch"], expected_head=plan["head"],
+               user_approved=True)
+    assert store.job_resources(plan["job_id"])[0]["meta"]["branch"] == "job-local"
+
+
 def test_refuses_changed_live_destination_even_at_same_sha(linked):
     call, _, remote, raw, _ = linked
     plan = call(dry_run=True)

@@ -4417,6 +4417,33 @@ def job_worktree(
     console.print(f"{'Создана' if res.get('created') else 'Уже есть'} копия: [bold]{res['ref']}[/bold] · ветка {res['meta'].get('branch', '')}")
 
 
+@job_app.command("worktree-rebind")
+def job_worktree_rebind(
+    job_id: int = typer.Argument(...),
+    path: str = typer.Option(..., "--path", help="Абсолютный путь к корню копии."),
+    branch: str = typer.Option(..., "--branch", help="Уже открытая ветка копии."),
+    apply: bool = typer.Option(False, "--apply", help="Применить подтверждённое превью."),
+    expected_branch: str = typer.Option("", "--expected-branch", help="Старая ветка из превью."),
+    expected_head: str = typer.Option("", "--expected-head", help="Полный HEAD из превью."),
+) -> None:
+    """Обновить ветку копии в журнале Jwu; без --apply только превью."""
+    from ..core import gitops
+
+    with _store() as store:
+        try:
+            ctx = gitops.context(store, path)
+            result = gitops.rebind_worktree(ctx, job_id, branch, dry_run=not apply,
+                                           expected_branch=expected_branch, expected_head=expected_head,
+                                           user_approved=apply)
+        except gitops.Blocked as exc:
+            _emit_json(exc.to_dict())
+            raise typer.Exit(code=1) from exc
+        except gitops.GitOpError as exc:
+            err.print(str(exc), markup=False)
+            raise typer.Exit(code=1) from exc
+    _emit_json(result)
+
+
 @job_app.command("resource")
 def job_resource(
     job_id: int = typer.Argument(..., help="ID работы."),

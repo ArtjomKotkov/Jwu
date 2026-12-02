@@ -299,7 +299,7 @@ def _need_branch(ctx: Ctx) -> None:
         raise GitOpError(f"{ctx.root}: не на ветке (detached HEAD)")
 
 
-def _check_commit_worktree(ctx: Ctx, job_id: int) -> None:
+def _registered_worktree(ctx: Ctx, job_id: int) -> dict:
     root, path = Path(ctx.root).resolve(), Path(ctx.path)
     job = ctx.store.get_job(job_id)
     if (not path.is_absolute() or path.resolve() != root or ctx.job_id != job_id
@@ -307,7 +307,7 @@ def _check_commit_worktree(ctx: Ctx, job_id: int) -> None:
         raise GitOpError(f"Нужна зарегистрированная рабочая копия активной работы #{job_id}")
     matches = [r for r in ctx.store.job_resources(job_id)
                if r["kind"] == "worktree" and Path(r["ref"]).resolve() == root]
-    if len(matches) != 1 or matches[0]["meta"].get("branch") != ctx.branch:
+    if len(matches) != 1:
         raise GitOpError(f"Рабочая копия или ветка не совпадает с работой #{job_id}")
     source = matches[0]["meta"].get("repo")
     origin = gp.repo_of(source, ctx.runner) if source else None
@@ -317,6 +317,47 @@ def _check_commit_worktree(ctx: Ctx, job_id: int) -> None:
     code, common = ctx.runner(["git", "-C", origin["root"], *args])
     if code or not common or Path(common).resolve() != Path(ctx.git(*args)).resolve():
         raise GitOpError(f"Репозиторий не совпадает с работой #{job_id}")
+    return matches[0]
+
+
+def _check_commit_worktree(ctx: Ctx, job_id: int) -> None:
+    if _registered_worktree(ctx, job_id)["meta"].get("branch") != ctx.branch:
+        raise GitOpError(f"Рабочая копия или ветка не совпадает с работой #{job_id}")
+
+
+def rebind_worktree(ctx: Ctx, job_id: int, branch: str, *, dry_run: bool = True,
+                    expected_branch: str = "", expected_head: str = "", user_approved: bool = False) -> dict:
+    """Update the registered branch of an existing clean worktree without switching it."""
+    resource = _registered_worktree(ctx, job_id)
+    old = resource["meta"].get("branch")
+
+    def check_checkout() -> None:
+        if (not branch or ctx.branch != branch or not ctx.ok("check-ref-format", f"refs/heads/{branch}")
+                or ctx.git("symbolic-ref", "--quiet", "--short", "HEAD", check=False) != branch
+                or ctx.git("rev-parse", "HEAD") != ctx.head):
+            raise GitOpError("Текущая ветка или HEAD не совпадают с ожидаемыми")
+        gd = Path(ctx.git("rev-parse", "--absolute-git-dir"))
+        pending = ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply",
+                   "sequencer", "BISECT_START")
+        if ctx.git("--no-optional-locks", "status", "--porcelain") or any((gd / name).exists() for name in pending):
+            raise GitOpError("Для перепривязки нужна чистая копия без начатых операций Git")
+
+    check_checkout()
+    if not old:
+        raise GitOpError("У рабочей копии нет зарегистрированной ветки")
+    result = {"ok": True, "job_id": job_id, "resource_id": resource["id"], "path": ctx.root,
+              "old_branch": old, "branch": branch, "head": ctx.head, "changed": False, "dry_run": dry_run}
+    if dry_run or old == branch:
+        return result
+    if not user_approved or expected_branch != old or expected_head != ctx.head:
+        raise GitOpError("Нужно подтверждение точного превью: прежняя ветка и полный HEAD")
+    gate(ctx, "worktree", branch=branch, user_approved=user_approved,
+         detail=f"перепривязать копию работы #{job_id}: {old} → {branch} ({ctx.head})")
+    check_checkout()
+    if not ctx.store.rebind_job_worktree(job_id, resource, branch):
+        raise GitOpError("Запись рабочей копии изменилась — повтори превью")
+    _record(ctx, f"перепривязал копию {ctx.root}: {old} → {branch} ({ctx.head})")
+    return {**result, "changed": True}
 
 
 def _check_commit_index(ctx: Ctx, files: list[str]) -> None:
