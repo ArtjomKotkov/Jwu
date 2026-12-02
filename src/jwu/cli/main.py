@@ -19,6 +19,7 @@ from rich.table import Table
 from ..core.bitbucket import BitbucketError
 from ..core.github import GitHubError
 from ..core import secrets
+from ..core.gitpolicy import OPS as GIT_POLICY_OPS
 from ..core.config import ConfigError, db_path, load_config, save_config, telegram_token
 from ..core import notify
 from ..core.dates import fmt_dt
@@ -4913,7 +4914,7 @@ def worker_stop(name: str = typer.Argument(...),
 # jwu git — политика git воркспейса, допуски, журнал, хук
 # --------------------------------------------------------------------------- #
 
-git_app = typer.Typer(help="Политика git: что агенту можно делать с git, где и с чьего разрешения; допуски; хук.")
+git_app = typer.Typer(help="Локальное слияние, политика git, допуски и хук.")
 app.add_typer(git_app, name="git")
 git_policy_app = typer.Typer(help="Политика git воркспейса: показать, править, проверить.")
 git_app.add_typer(git_policy_app, name="policy")
@@ -4923,6 +4924,55 @@ git_rule_app = typer.Typer(help="Правила политики: по ветк�
 git_app.add_typer(git_rule_app, name="rule")
 git_hook_app = typer.Typer(help="Хук Claude Code: пишущий git из Bash — только через jwu_git_*.")
 git_app.add_typer(git_hook_app, name="hook")
+
+@git_app.command("local-merge")
+def git_local_merge(
+    ctx: typer.Context,
+    path: str = typer.Option(..., "--path", help="Абсолютный путь к зарегистрированному корню основного репозитория."),
+    source: str = typer.Option(..., "--source", help="Локальная ветка-источник."),
+    target: str = typer.Option(..., "--target", help="Локальная целевая ветка."),
+    apply: bool = typer.Option(False, "--apply", help="Применить показанное превью вместо нового предпросмотра."),
+    expected_source: str = typer.Option("", "--expected-source", help="Полный SHA источника из превью."),
+    expected_target: str = typer.Option("", "--expected-target", help="Полный SHA цели из превью."),
+    expected_plan: str = typer.Option("", "--expected-plan", help="Точное значение plan_id из превью."),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Пользователь подтвердил именно это превью."),
+) -> None:
+    """Влить одну локальную ветку в другую без переключения, fetch и push. Ответ — JSON."""
+    root = ctx.find_root()
+    workspace = root.params.get("workspace")
+    if root.get_parameter_source("workspace") != click.core.ParameterSource.COMMANDLINE or not (
+        workspace and workspace.strip()
+    ):
+        raise click.UsageError("Перед git явно укажите --workspace <slug или id>.", ctx)
+    if not path.strip() or not Path(path).is_absolute() or not source.strip() or not target.strip():
+        raise click.UsageError("Нужны абсолютный --path и непустые --source и --target.", ctx)
+    if apply and not (expected_source.strip() and expected_target.strip() and expected_plan.strip()):
+        raise click.UsageError("Для --apply нужны --expected-source, --expected-target и --expected-plan из превью.", ctx)
+
+    from ..core import gitops, localmerge
+
+    try:
+        db = db_path()
+        ensure_db_available(db)
+        with Store(db) as store:
+            ws = workspaces.resolve_workspace(store, explicit=workspace)
+            store.use_workspace(ws.id)
+            try:
+                result = localmerge.local_merge(
+                    store, path, source, target, dry_run=not apply,
+                    expected_source=expected_source, expected_target=expected_target,
+                    expected_plan=expected_plan, user_approved=apply and yes,
+                )
+            except gitops.Blocked as exc:
+                result = exc.to_dict()
+    except (ConfigError, workspaces.WorkspaceError, gitops.GitOpError, ValueError) as exc:
+        err.print(str(exc), markup=False, highlight=False)
+        raise typer.Exit(code=1) from exc
+
+    _emit_json({**result, "workspace": ws.slug})
+    if result.get("ok") is not True or result.get("blocked"):
+        raise typer.Exit(code=1)
+
 
 _LEVEL_STYLE = {"allow": "green", "ask": "yellow", "grant": "magenta", "deny": "red"}
 
@@ -4962,6 +5012,8 @@ def git_policy_show(as_toml: bool = typer.Option(False, "--toml", help="В ви�
                   f"guard={'вкл' if pol.guard else 'выкл'}, sync={pol.sync}, допуск {pol.grant_ttl // 60} мин через "
                   f"{', '.join(pol.grant_via)}, запрос ждёт ответа {pol.request_ttl // 60} мин", highlight=False)
     console.print("Операции: " + ", ".join(f"{op} {_level(lv)}" for op, lv in pol.ops.items()))
+    if "local_merge" not in pol.ops:
+        console.print("Без явной настройки local_merge наследует sync для целевой ветки.")
 
     def rules(title: str, items) -> None:
         for i, r in enumerate(items, 1):
@@ -5048,9 +5100,7 @@ def git_policy_import(path: Path = typer.Argument(..., help="TOML-файл по�
 
 
 @git_policy_app.command("check")
-def git_policy_check(op: str = typer.Argument(..., help="Операция: " + ", ".join(
-                         ("commit", "switch", "sync", "stash", "discard", "history", "push", "force_push",
-                          "delete_branch", "tag", "worktree", "worktree_create"))),
+def git_policy_check(op: str = typer.Argument(..., help="Операция: " + ", ".join(GIT_POLICY_OPS)),
                      branch: str = typer.Option("", "--branch", "-b", help="Ветка (по умолчанию — текущая в папке)."),
                      repo: str = typer.Option("", "--repo", "-r", help="project/repo (по умолчанию — из папки)."),
                      where: str = typer.Option("", "--where", help="job | main (по умолчанию — по папке)."),

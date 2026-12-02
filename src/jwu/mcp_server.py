@@ -30,7 +30,7 @@ Jira/Support всё так же выполняется один раз на во
 
 Транспорт — stdio (запуск как подпроцесс Claude Code). Инструменты объявлены async:
 общие клиенты и SQLite-соединения используются только в потоке event-loop.
-Перепривязка выполняется в отдельном потоке со своими Store и клиентом Bitbucket.
+Перепривязка и локальное слияние выполняются в отдельных потоках со своими Store.
 """
 
 from __future__ import annotations
@@ -1132,6 +1132,54 @@ async def jwu_git_sync(path: str = "", action: str = "start", target: str = "", 
 
 
 @mcp.tool()
+async def jwu_git_local_merge(workspace: str, path: str, source: str, target: str, dry_run: bool = True,
+                              expected_source: str = "", expected_target: str = "", user_approved: bool = False,
+                              expected_plan: str = "") -> dict:
+    """Влить source в target: только локальные ветки, без переключения, fetch и push.
+
+    Обязательны workspace (slug или id) и абсолютный path зарегистрированного корня
+    основного репозитория, не связанной рабочей копии. Для изменения ветки цель
+    не должна быть открыта ни в одной рабочей копии.
+    Сначала dry_run=True. Для применения повтори те же workspace, path, source и target с dry_run=False
+    и тремя значениями из превью: expected_source, expected_target и expected_plan=plan_id.
+    Действует local_merge цели (если не задан — её sync), а для merge-коммита ещё commit.
+    При blocked=ask покажи план и спроси в чате; только после «да» повтори его с user_approved=True.
+    При allow отдельное подтверждение политики не нужно. При blocked=grant покажи запрос на консольный допуск,
+    при blocked=deny остановись. Активный Git-хук reference-transaction блокирует изменение ветки.
+    Если план изменился, нужно новое превью и согласие.
+    О смене ветки сообщай только при ok=True, dry_run=False и changed=True;
+    новый SHA — в result_sha. Если изменять нечего, changed=False.
+    """
+    if not (workspace.strip() and path.strip() and Path(path).is_absolute() and source.strip() and target.strip()):
+        raise ValueError("Нужны явный workspace, абсолютный path и непустые source и target")
+    if not dry_run and not (expected_source.strip() and expected_target.strip() and expected_plan.strip()):
+        raise ValueError("Для применения нужны expected_source, expected_target и expected_plan из превью")
+
+    def run() -> dict:
+        from .core import gitops, localmerge
+
+        try:
+            db = db_path()
+            ensure_db_available(db)
+            with Store(db) as store:
+                ws = ws_mod.resolve_workspace(store, explicit=workspace)
+                store.use_workspace(ws.id)
+                try:
+                    result = localmerge.local_merge(
+                        store, path, source, target, dry_run=dry_run,
+                        expected_source=expected_source, expected_target=expected_target,
+                        expected_plan=expected_plan, user_approved=not dry_run and user_approved,
+                    )
+                except gitops.Blocked as exc:
+                    result = exc.to_dict()
+                return _stamp(result.copy(), ws)
+        except (ws_mod.WorkspaceError, gitops.GitOpError) as exc:
+            raise ValueError(str(exc)) from exc
+
+    return await asyncio.to_thread(run)
+
+
+@mcp.tool()
 async def jwu_git_stash(path: str = "", action: str = "push", message: str = "", user_approved: bool = False,
                         workspace: Optional[str] = None) -> dict:
     """Git: stash push (с неотслеживаемыми) | pop | apply | list. Под политикой."""
@@ -1321,17 +1369,18 @@ async def jwu_git_grant_wait(grant_id: int, timeout: int = 240, workspace: Optio
 
 
 @mcp.tool()
-async def jwu_git_policy(path: str = "", workspace: Optional[str] = None) -> dict:
-    """Git: политика для репозитория в path и его текущей ветки — какой уровень у каждой
+async def jwu_git_policy(path: str = "", workspace: Optional[str] = None, branch: str = "") -> dict:
+    """Git: политика для репозитория в path и ветки branch (короткое имя; по умолчанию текущая) — какой уровень у каждой
     операции (allow | ask | grant | deny) и каким правилом решено, плюс ожидающие допуски.
     Только чтение: менять политику и выдавать допуски агент НЕ может (это делает пользователь
     сам: jwu git policy edit / jwu git grant)."""
     from .core import gitpolicy
 
     def run(c):
-        table = {op: gitpolicy.decide(c.policy, op, remote=c.remote, branch=c.branch, where=c.where).to_dict()
+        target = branch or c.branch
+        table = {op: gitpolicy.decide(c.policy, op, remote=c.remote, branch=target, where=c.where).to_dict()
                  for op in gitpolicy.OPS}
-        return {"ok": True, "repo": c.remote, "branch": c.branch, "where": c.where,
+        return {"ok": True, "repo": c.remote, "branch": target, "where": c.where,
                 "guard": gitpolicy.guard_on(c.policy, c.remote),
                 "ops": {op: {"level": d["level"], "rule": d["rule"]} for op, d in table.items()},
                 "pending_grants": gitpolicy.pending_grants(c.store)}

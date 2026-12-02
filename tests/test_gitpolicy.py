@@ -63,6 +63,40 @@ def test_legacy_push_protected_becomes_grant_rule(store):
     assert shared.branch == ["develop", "rc-*"] and shared.ops["push"] == "grant"
 
 
+def test_local_merge_inherits_effective_sync_until_explicitly_configured(store):
+    pol = gp.ensure(store)
+    repo = gp.Repo(remote="proj/app", rules=[gp.Rule(name="frozen", branch=["frozen/*"], ops={"sync": "deny"})])
+    pol.repos.append(repo)
+    pol.ops["sync"] = "grant"
+    gp.save(store, pol)
+
+    def decision(branch, where="main", op="local_merge"):
+        saved = gp.from_toml(gp.to_toml(gp.load(store)))
+        return gp.decide(saved, op, remote=repo.remote, branch=branch, where=where)
+
+    for branch, where, expected in [("topic", "job", "grant"), ("topic", "main", "ask"),
+                                    ("master", "main", "deny"), ("frozen/custom", "job", "deny")]:
+        d = decision(branch, where)
+        assert (d.op, d.level) == ("local_merge", expected)
+        assert decision(branch, where, "sync").rule in d.rule
+    assert "local_merge" not in gp.load(store).ops
+
+    repo.rules.append(gp.Rule(branch=["frozen/custom"], where="main", ops={"local_merge": "ask"}))
+    gp.save(store, pol)
+    assert decision("frozen/custom").level == "ask"
+    assert decision("frozen/custom", "job").level == decision("frozen/other").level == "deny"
+    assert decision("frozen/custom", op="sync").level == "deny"
+
+    pol.ops["local_merge"] = "allow"
+    repo.ops["local_merge"] = "deny"
+    pol.rules.insert(0, gp.Rule(branch=["frozen/*"], ops={"local_merge": "grant"}))
+    gp.save(store, pol)
+    assert decision("frozen/custom").level == "ask"  # repo rule
+    assert decision("frozen/other").level == "grant"  # workspace rule
+    assert decision("topic").level == "deny"  # repo ops
+    assert gp.decide(gp.load(store), "local_merge", remote="other/repo", branch="topic").level == "allow"
+
+
 def test_validation_errors():
     with pytest.raises(gp.PolicyError, match="уровня"):
         gp.Rule(branch=["x"], ops={"push": "maybe"}).validate()

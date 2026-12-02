@@ -29,7 +29,7 @@ import fnmatch
 import json
 import re
 import subprocess
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Iterable, Optional
@@ -38,10 +38,11 @@ if TYPE_CHECKING:
     from .store import Store
 
 LEVELS = ("allow", "ask", "grant", "deny")
-OPS = ("commit", "switch", "sync", "stash", "discard", "history",
+OPS = ("commit", "switch", "sync", "local_merge", "stash", "discard", "history",
        "push", "force_push", "delete_branch", "tag", "worktree", "worktree_create")
 OP_TITLES = {
     "commit": "коммит", "switch": "переключить/создать ветку", "sync": "подтянуть целевую ветку",
+    "local_merge": "слить локальные ветки",
     "stash": "stash", "discard": "выкинуть несохранённое", "history": "переписать незапушенную историю",
     "push": "пуш", "force_push": "force-пуш", "delete_branch": "удалить ветку", "tag": "тег",
     "worktree": "убрать рабочую копию (worktree)",
@@ -555,7 +556,13 @@ def decide(policy: Policy, op: str, *, remote: str = "", branch: str = "", where
             return Decision(level=r.ops[op], rule=f"воркспейс · {r.label()}", **base)
     if repo is not None and op in repo.ops:
         return Decision(level=repo.ops[op], rule=f"репозиторий {repo.remote} · операции", **base)
-    return Decision(level=policy.ops.get(op, DEFAULT_OPS[op]), rule="воркспейс · операции", **base)
+    if op in policy.ops:
+        return Decision(level=policy.ops[op], rule="воркспейс · операции", **base)
+    if op == "local_merge":
+        # No static default: an existing branch-specific sync restriction must survive.
+        inherited = decide(policy, "sync", remote=remote, branch=branch, where=where)
+        return replace(inherited, op=op, rule=f"наследует sync: {inherited.rule}")
+    return Decision(level=DEFAULT_OPS[op], rule="воркспейс · операции", **base)
 
 
 def guard_on(policy: Policy, remote: str = "") -> bool:
@@ -596,18 +603,33 @@ def expire_requests(store: "Store", policy: Optional[Policy] = None) -> int:
     return len(rows)
 
 
+# Snapshot-bound approvals are not interchangeable with ordinary branch-wide ones.
+LOCAL_MERGE_GRANT_PREFIX = "local_merge: "
+
+
+def _exact_grant(op: str, detail: str) -> bool:
+    return op in ("worktree_create", "local_merge") or (
+        op in ("sync", "commit") and detail.startswith(LOCAL_MERGE_GRANT_PREFIX))
+
+
 def request_grant(store: "Store", *, remote: str, branch: str, op: str, head: str = "",
                   detail: str = "", job_id: Optional[int] = None) -> dict:
     """Запрос допуска (агент упёрся в ``grant``). Тот же открытый запрос не плодится."""
-    exact = op == "worktree_create"
-    if exact and (not head or not detail or job_id is None):
+    exact = _exact_grant(op, detail)
+    if op == "worktree_create" and (not head or not detail or job_id is None):
         raise PolicyError("Допуск на создание копии требует точную работу, путь и исходный коммит")
+    if op == "local_merge" and not detail.startswith(LOCAL_MERGE_GRANT_PREFIX):
+        raise PolicyError("Допуск на локальное слияние требует запроса на точный план")
+    if exact and not head:
+        raise PolicyError("Точный допуск Git требует исходный SHA")
     expire_requests(store)
     row = store.conn.execute(
         "SELECT * FROM git_grants WHERE workspace_id = ? AND remote = ? AND branch = ? AND op = ?"
         " AND head_sha = ? AND status = 'requested'"
-        + (" AND detail = ? AND job_id = ?" if exact else "") + " ORDER BY id DESC LIMIT 1",
-        (store.workspace_id, remote, branch, op, head, *((detail, job_id) if exact else ()))).fetchone()
+        + (" AND detail = ? AND job_id IS ?" if exact else " AND substr(detail, 1, ?) != ?")
+        + " ORDER BY id DESC LIMIT 1",
+        (store.workspace_id, remote, branch, op, head,
+         *((detail, job_id) if exact else (len(LOCAL_MERGE_GRANT_PREFIX), LOCAL_MERGE_GRANT_PREFIX)))).fetchone()
     if row is not None:
         return {**dict(row), "new": False}
     cur = store.conn.execute(
@@ -741,11 +763,12 @@ def available_grant(store: "Store", *, remote: str, branch: str, op: str, head: 
         "SELECT * FROM git_grants WHERE workspace_id = ? AND remote = ? AND branch = ? AND op = ?"
         " AND status = 'granted' AND expires_at > ? ORDER BY id DESC",
         (store.workspace_id, remote, branch, op, now)).fetchall()
+    exact = _exact_grant(op, detail)
+    if op == "worktree_create" and job_id is None:
+        return None
     for row in rows:
-        if op == "worktree_create":
-            # A creation grant is for one checkout and start commit, not any use of the branch.
-            if (head and detail and job_id is not None
-                    and (row["head_sha"], row["detail"], row["job_id"]) == (head, detail, job_id)):
+        if exact or _exact_grant(op, row["detail"]):
+            if exact and head and detail and (row["head_sha"], row["detail"], row["job_id"]) == (head, detail, job_id):
                 return dict(row)
             continue
         if policy.grant_bind == "head" and row["head_sha"] and head and row["head_sha"] != head:
@@ -822,6 +845,7 @@ def to_toml(policy: Policy) -> str:
         git["repo"] = repos
     head = ("# Политика git воркспейса (jwu). Уровни: allow | ask | grant | deny.\n"
             f"# Операции: {', '.join(OPS)}.\n"
+            "# Без явного local_merge действует уровень sync для той же цели.\n"
             "# Правила — по порядку, первое совпадение; репозиторий раньше воркспейса.\n"
             "# match: branch (маски), key (префикс задачи в ветке, «*» — любой), where = any | job | main.\n\n")
     return head + tomli_w.dumps({"git": git})
