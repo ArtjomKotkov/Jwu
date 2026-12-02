@@ -1,0 +1,697 @@
+"""Snapshot-bound removal for an exact Jwu-managed linked checkout."""
+from __future__ import annotations
+
+import ctypes
+import errno
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import stat
+import subprocess
+import sys
+import time
+from contextlib import ExitStack, contextmanager
+from pathlib import Path
+from typing import NamedTuple
+
+from . import bounded_process, gitpolicy, jobspace, linked_worktree, resource_paths
+
+_TRACKED_BYTES = 128 * 1024 * 1024
+_TRACKED_FILES = 50_000
+_MAX_LOSS_LIST_BYTES = 32_768
+_ADMIN_MESSAGE = "COMMIT_EDITMSG"
+_ADMIN_FILES = {"HEAD", "ORIG_HEAD", "commondir", "gitdir", "index", "logs/HEAD", _ADMIN_MESSAGE}
+_ADMIN_POINTERS = {"HEAD", "commondir", "gitdir"}
+_ADMIN_HISTORY = {"ORIG_HEAD", "logs/HEAD"}
+_MOUNT_REASON = "внутри рабочей копии или Git admin найдено отдельное монтирование"
+_SNAPSHOT_VERSION = 1
+_MAX_LOCAL_HISTORY = 256
+
+
+class Keep(Exception):
+    """A preflight failed; no removal was attempted."""
+
+
+class Uncertain(Exception):
+    """Git may have removed the checkout; automatic retry is unsafe."""
+
+
+def require_current_snapshot(expected: dict) -> None:
+    if expected.get("version") != _SNAPSHOT_VERSION:
+        raise Keep("Превью рабочей копии устарело; нужно новое превью")
+
+
+def _git(root, *args):
+    return ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", str(root), *args]
+
+
+def _read(runner, root, *args):
+    code, out = runner(_git(root, *args))
+    if code or len(out) > bounded_process.OUTPUT_LIMIT:
+        raise Keep(f"не удалось проверить Git: {' '.join(args[:2])}")
+    return out
+
+
+def _node(path: Path, *, directory: bool) -> list[int]:
+    s = path.lstat()
+    valid = stat.S_ISDIR(s.st_mode) if directory else stat.S_ISREG(s.st_mode)
+    if not valid or s.st_uid != os.geteuid() or s.st_mode & 0o022:
+        raise Keep("путь не принадлежит текущему пользователю или доступен для чужой записи")
+    return [s.st_dev, s.st_ino, s.st_mode, s.st_uid]
+
+
+def _identity(runner, path: Path, repo: Path, branch: str) -> dict:
+    _canonical(path)
+    _canonical(repo)
+    root, gitfile = _node(path, directory=True), _node(path / ".git", directory=False)
+    common = repo / ".git"
+    common_node = _node(common, directory=True)
+    reason = "Git не подтверждает точные путь, репозиторий и ветку связанной копии"
+    def shared_runner(cmd):
+        code, out = runner(_git(cmd[2], *cmd[3:]))
+        return (code, out) if len(out) <= bounded_process.OUTPUT_LIMIT else (2, "")
+
+    try:
+        shared = linked_worktree.identify(shared_runner, path, source=repo)
+        rows = linked_worktree.entries(shared_runner, repo)
+    except linked_worktree.WorktreeIdentityError as exc:
+        raise Keep(reason) from exc
+    admin = shared.admin
+    _canonical(admin)
+    _node(admin / "gitdir", directory=False)
+    if (shared.common != common or shared.branch != branch or shared.main != repo or path in repo.parents
+            or rows[0].path != repo or shared.entry not in rows[1:]
+            or any(row.path != path and f"branch refs/heads/{branch}" in row.fields for row in rows)):
+        raise Keep(reason)
+    head = _read(runner, path, "rev-parse", "--verify", "HEAD^{commit}").strip()
+    if head != shared.head or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", head):
+        raise Keep(reason)
+    if shared.entry.lock is not None or shared.entry.prunable:
+        raise Keep("Git-копия заблокирована или её регистрация требует ремонта")
+    return {"repo": str(repo), "branch": branch, "head": head, "admin": str(admin),
+            "root_node": root, "common_node": common_node, "admin_node": _node(admin, directory=True),
+            "gitfile_node": gitfile}
+
+
+def _entries(raw: str, *, index: bool) -> dict[str, tuple[str, str]]:
+    entries = {}
+    for entry in filter(None, raw.split("\0")):
+        header, sep, name = entry.partition("\t")
+        slot = " 0" if index else ""
+        kind = " " if index else " blob "
+        match = re.fullmatch(rf"(100644|100755|120000){kind}([0-9a-f]{{40}}|[0-9a-f]{{64}}){slot}", header)
+        rel = Path(name)
+        if (not sep or not match or not name or rel.is_absolute() or str(rel) != name or ".." in rel.parts
+                or any(part.casefold() == ".git" for part in rel.parts) or name in entries):
+            raise Keep("индекс или HEAD содержит неподтверждённый путь, конфликт или тип файла")
+        entries[name] = match.groups()
+    if len(entries) > _TRACKED_FILES:
+        raise Keep("слишком много файлов для точной проверки")
+    return entries
+
+
+def _assert_idle(path: Path, admin: Path) -> None:
+    for target in (path, admin):
+        try:
+            scan = bounded_process.run(["lsof", "-nP", "-Fpcfan", "+D", str(target)], cwd="/")
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise Keep("не удалось проверить открытые файлы и процессы через lsof") from exc
+        if scan[1]:
+            raise Keep("найдены открытые файлы или процессы в рабочей копии/Git")
+        if scan != (1, b"", b""):
+            raise Keep("lsof не подтвердил отсутствие открытых файлов и процессов")
+
+
+def _lock_stamp(path: Path) -> tuple[int, ...]:
+    return _stamp(path.lstat())
+
+
+@contextmanager
+def _hold_locks(paths: tuple[Path, ...]):
+    """Hold Git writers out until removal; release only locks whose inode we own."""
+    owned = {}
+
+    def release(path, identity):
+        try:
+            if _lock_stamp(path) == identity:
+                path.unlink()
+        except FileNotFoundError:
+            pass  # Git removes the linked admin directory on success.
+
+    with ExitStack() as stack:
+        for path in paths:
+            try:
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            except OSError as exc:
+                raise Keep(f"не удалось получить замок Git: {path.name}") from exc
+            try:
+                info = os.fstat(fd)
+                identity = _stamp(info)
+                owned[path] = identity
+                stack.callback(release, path, identity)
+            finally:
+                os.close(fd)
+        yield owned
+
+
+def _ref_locks(runner, path: Path, common: Path, branch: str, head: str, *, owned=None) -> tuple[Path, Path]:
+    """Confirm exact files-backend locks for the common repo, even for a packed branch."""
+    reason = "не удалось подтвердить файловый формат ссылок Git для удаления"
+    code, fmt = runner(_git(path, "rev-parse", "--show-ref-format"))
+    if code or fmt.rstrip("\n") != "files":
+        raise Keep(reason)
+
+    ref = f"refs/heads/{branch}"
+    ref_path, packed = common / ref, common / "packed-refs"
+    if (runner(_git(path, "check-ref-format", ref)) != (0, "")
+            or _read(runner, path, "symbolic-ref", "--quiet", "--no-recurse", "HEAD").rstrip("\n") != ref
+            or runner(_git(path, "symbolic-ref", "--quiet", "--no-recurse", ref)) != (1, "")
+            or _read(runner, path, "rev-parse", "--path-format=absolute", "--git-path", ref,
+                     "--git-path", "packed-refs").splitlines() != [str(ref_path), str(packed)]):
+        raise Keep("не удалось подтвердить стандартный путь текущей ветки Git")
+    if _read(runner, path, "rev-parse", "--verify", "HEAD^{commit}").strip() != head:
+        raise Keep("текущий коммит ветки Git изменился после проверки")
+
+    locks = []
+    try:
+        for target in (ref_path, packed):
+            _canonical(target)
+            try:
+                _node(target, directory=False)
+            except FileNotFoundError:
+                pass  # loose ref or packed-refs need not exist
+            lock = target.with_name(target.name + ".lock")
+            locks.append(lock)
+            try:
+                stamp = _lock_stamp(lock)  # includes dangling symlinks
+            except FileNotFoundError:
+                stamp = None
+            if stamp != (owned or {}).get(lock):
+                raise Keep(f"найден чужой или изменившийся замок Git: {lock.relative_to(common)}")
+            if not lock.parent.is_dir():
+                raise Keep("не подтверждён каталог замка текущей ветки Git")
+    except (OSError, resource_paths.PathConflict) as exc:
+        raise Keep("не удалось проверить блокировки текущей ветки Git") from exc
+    return locks[0], locks[1]
+
+
+def check_dependencies(store, job, res: dict) -> None:
+    """Other live resources of this job may back a stand that uses the checkout."""
+    if store.conn.execute(
+        "SELECT 1 FROM job_resources WHERE job_id = ? AND id != ? AND removed_at = '' "
+        "UNION ALL SELECT 1 FROM job_worktree_reservations WHERE job_id = ? LIMIT 1",
+        (job.uid, res["id"], job.uid),
+    ).fetchone():
+        raise Keep("у работы есть другие ресурсы с неподтверждёнными связями с копией")
+
+
+def check_registry(store, res: dict) -> None:
+    try:
+        resource_paths.check_job_removal(store.conn, res["id"], res["ref"])
+    except resource_paths.PathConflict as exc:
+        raise Keep(str(exc)) from exc
+
+
+def _canonical(path: Path) -> None:
+    resource_paths.canonical(str(path))  # lstat components; never resolve a symlink
+    for parent in path.parents:
+        s = parent.lstat()
+        sticky_root = s.st_uid == 0 and s.st_mode & stat.S_ISVTX
+        if (not stat.S_ISDIR(s.st_mode) or s.st_uid not in (0, os.geteuid())
+                or (s.st_mode & 0o022 and not sticky_root)):
+            raise Keep("родительский каталог допускает подмену пути")
+
+
+class _DarwinStatfs(ctypes.Structure):
+    # Darwin's 64-bit inode ABI (sys/mount.h), on both arm64 and x86_64.
+    _fields_ = [
+        ("bsize", ctypes.c_uint32), ("iosize", ctypes.c_int32),
+        ("blocks", ctypes.c_uint64 * 5), ("fsid", ctypes.c_int32 * 2),
+        ("flags_before_names", ctypes.c_uint32 * 4),
+        ("fstype", ctypes.c_char * 16), ("mountpoint", ctypes.c_char * 1024),
+        ("source", ctypes.c_char * 1024), ("tail", ctypes.c_uint32 * 8),
+    ]
+
+
+class _Native:
+    def __init__(self):
+        if sys.platform == "darwin" and ctypes.sizeof(ctypes.c_void_p) == 8:
+            libc = ctypes.CDLL(None, use_errno=True)
+            self.statfs = getattr(libc, "fstatfs$INODE64", libc.fstatfs)
+            self.statfs.argtypes = [ctypes.c_int, ctypes.POINTER(_DarwinStatfs)]
+            self.xattrs = libc.flistxattr
+            self.xattrs.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+            self.xattrs.restype = ctypes.c_ssize_t
+            self.acl = libc.acl_get_fd_np
+            self.acl.argtypes = [ctypes.c_int, ctypes.c_int]
+            self.acl.restype = ctypes.c_void_p
+            self.acl_free = libc.acl_free
+            self.acl_free.argtypes = [ctypes.c_void_p]
+        elif sys.platform != "linux" or not hasattr(os, "listxattr"):
+            raise Keep("платформа не позволяет подтвердить границы монтирования и xattrs")
+
+    def mount(self, fd):
+        if sys.platform == "linux":
+            # st_dev and st_ino can even be identical on both sides of a bind.
+            # fdinfo is for this opened object, not a racy pathname lookup.
+            data = Path(f"/proc/self/fdinfo/{fd}").read_bytes()
+            if match := re.search(rb"(?m)^mnt_id:\s*([0-9]+)$", data):
+                return int(match[1])
+        else:
+            info = _DarwinStatfs()
+            if self.statfs(fd, ctypes.byref(info)) == 0 and info.mountpoint:
+                return tuple(info.fsid), info.mountpoint
+        raise Keep("не удалось подтвердить идентификатор монтирования")
+
+    def plain_metadata(self, fd, node, name):
+        if sys.platform == "linux":
+            attrs = os.listxattr(fd)
+        else:
+            # A nonzero list includes com.apple.ResourceFork, even when the
+            # ordinary data fork matches HEAD. Never silently ignore API errors.
+            attrs = self.xattrs(fd, None, 0, 0)
+            if attrs < 0:
+                raise Keep(f"не удалось проверить xattrs: {name!r}")
+            ctypes.set_errno(0)
+            acl = self.acl(fd, 0x100)  # ACL_TYPE_EXTENDED
+            if acl:
+                self.acl_free(acl)
+                raise Keep(f"неподдерживаемый ACL: {name!r}")
+            if ctypes.get_errno() != errno.ENOENT:
+                raise Keep(f"не удалось проверить ACL: {name!r}")
+        if attrs:
+            raise Keep(f"неподдерживаемые xattrs или resource fork: {name!r}")
+        if getattr(node, "st_flags", 0) or (stat.S_ISREG(node.st_mode) and node.st_nlink != 1):
+            raise Keep(f"неподдерживаемые флаги файла или жёсткие ссылки: {name!r}")
+
+
+def _stamp(node):
+    return (node.st_dev, node.st_ino, node.st_mode, node.st_uid, node.st_gid, node.st_nlink,
+            node.st_size, node.st_mtime_ns, node.st_ctime_ns)
+
+
+@contextmanager
+def _open_node(parent, name, native, mount, *, directory=False):
+    observed = os.stat(name, dir_fd=parent, follow_symlinks=False)
+    if observed.st_dev != os.fstat(parent).st_dev:
+        raise Keep(_MOUNT_REASON)
+    kind = stat.S_ISDIR if directory else stat.S_ISREG
+    if not kind(observed.st_mode) or observed.st_uid != os.geteuid() or observed.st_mode & 0o022:
+        raise Keep(f"неподдерживаемый тип или владелец файла/каталога: {os.fsdecode(name)!r}")
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | (os.O_DIRECTORY if directory else 0)
+    fd = os.open(name, flags, dir_fd=parent)
+    try:
+        node = os.fstat(fd)
+        if native.mount(fd) != mount:
+            raise Keep(_MOUNT_REASON)
+        if _stamp(node) != _stamp(observed):
+            raise Keep("путь изменился во время проверки")
+        native.plain_metadata(fd, node, os.fsdecode(name))
+        yield fd, node
+        if (_stamp(os.fstat(fd)) != _stamp(node)
+                or _stamp(os.stat(name, dir_fd=parent, follow_symlinks=False)) != _stamp(node)):
+            raise Keep("путь изменился во время проверки")
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def _anchor(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+class _Scan:
+    def __init__(self, native):
+        self.native = native
+        self.receipt = {}
+        self.remaining = _TRACKED_BYTES
+        self.nodes = 0
+        self.deadline = time.monotonic() + 10
+
+    def tick(self):
+        self.nodes += 1
+        if self.nodes > _TRACKED_FILES or time.monotonic() >= self.deadline:
+            raise Keep("превышен бюджет проверки содержимого")
+
+    def file(self, parent, name, mount, *, algorithm=None, payload_limit=None, key):
+        with _open_node(parent, name, self.native, mount) as (fd, node):
+            if node.st_size > self.remaining or (payload_limit is not None and node.st_size > payload_limit):
+                raise Keep("превышен бюджет проверки содержимого")
+            self.remaining -= node.st_size
+            raw = hashlib.sha256()
+            blob = hashlib.new(algorithm, f"blob {node.st_size}\0".encode()) if algorithm else None
+            payload = bytearray() if payload_limit is not None else None
+            self.receipt[key] = _stamp(node)
+            left = node.st_size
+            while left:
+                chunk = os.read(fd, min(65536, left))
+                if not chunk or time.monotonic() >= self.deadline:
+                    raise Keep("файл изменился или превышен бюджет проверки")
+                left -= len(chunk)
+                raw.update(chunk)
+                if blob is not None:
+                    blob.update(chunk)
+                if payload is not None:
+                    payload.extend(chunk)
+            if os.read(fd, 1):
+                raise Keep("файл изменился во время проверки")
+            mode = "100755" if node.st_mode & stat.S_IXUSR else "100644"
+            return (mode, blob.hexdigest() if blob else "", raw.hexdigest()), bytes(payload) if payload is not None else None
+
+    def tree(self, folder, mount, *, admin=False, algorithm=None, prefix="", depth=0, owned=None):
+        if depth > 64:
+            raise Keep("превышена глубина проверки содержимого")
+        files, pointers = {}, {}
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                self.tick()
+                name = prefix + entry.name
+                if admin and name in (owned or {}):
+                    with _open_node(folder, entry.name, self.native, mount) as (_, node):
+                        if _stamp(node) != owned[name] or node.st_size:
+                            raise Keep(f"замок Git изменился: {name!r}")
+                    continue
+                key = ("admin:" if admin else "worktree:") + name
+                known_dir = name in {"logs", "refs"}
+                if admin and name not in _ADMIN_FILES and not known_dir:
+                    raise Keep(f"неподдерживаемые данные Git admin: {name!r}")
+                if not admin and entry.name.casefold() == ".git" and name != ".git":
+                    raise Keep(f"вложенные или неоднозначные данные Git: {name!r}")
+                if entry.is_dir(follow_symlinks=False):
+                    if (admin and not known_dir) or name == ".git":
+                        raise Keep(f"неподдерживаемый каталог: {name!r}")
+                    with _open_node(folder, entry.name, self.native, mount, directory=True) as (child, node):
+                        self.receipt[key] = _stamp(node)
+                        more, raw = self.tree(child, mount, admin=admin, algorithm=algorithm,
+                                              prefix=name + "/", depth=depth + 1, owned=owned)
+                    files[name] = ("directory", "", "")
+                    files.update(more)
+                    pointers.update(raw)
+                else:
+                    if admin and known_dir:
+                        raise Keep(f"неподдерживаемый файл Git admin: {name!r}")
+                    payload_limit = None
+                    if name == ".git" or (admin and name in _ADMIN_POINTERS):
+                        payload_limit = 65536
+                    elif admin and (name in _ADMIN_HISTORY or name == _ADMIN_MESSAGE):
+                        payload_limit = 131072
+                    files[name], raw = self.file(folder, entry.name, mount, algorithm=algorithm,
+                                                 payload_limit=payload_limit, key=key)
+                    if raw is not None:
+                        pointers[name] = raw
+        return files, pointers
+
+
+def _admin(scan, path, common, branch, pointer, *, owned=None):
+    reason = "не подтверждены стандартные указатели отдельной рабочей копии Git"
+    if not pointer.startswith(b"gitdir: ") or not pointer.endswith(b"\n"):
+        raise Keep(reason)
+    raw = os.fsdecode(pointer[8:-1])
+    admin = Path(raw)
+    if str(admin) != raw or admin.name == ".." or admin.parent != common / "worktrees":
+        raise Keep(reason)
+    native = scan.native
+    with _anchor(common) as shared:
+        mount = native.mount(shared)
+        with _open_node(shared, "worktrees", native, mount, directory=True) as (parent, _):
+            with _open_node(parent, admin.name, native, mount, directory=True) as (folder, _):
+                admin_locks = {lock.name: stamp for lock, stamp in (owned or {}).items() if lock.parent == admin}
+                files, pointers = scan.tree(folder, mount, admin=True, owned=admin_locks)
+    payloads = {name: pointers.pop(name) for name in (*_ADMIN_HISTORY, _ADMIN_MESSAGE) if name in pointers}
+    if (pointers != {"HEAD": b"ref: refs/heads/" + os.fsencode(branch) + b"\n", "commondir": b"../..\n",
+                     "gitdir": os.fsencode(path / ".git") + b"\n"} or "index" not in files):
+        raise Keep(reason)
+    return admin, files, payloads
+
+
+def _ignored(runner, path, candidates, deadline):
+    ignored = set()
+    # Check only observed paths; ls-files --others would recurse through the
+    # checkout again without a mount guard. --quiet avoids quoted filenames.
+    for name in candidates:
+        if time.monotonic() >= deadline:
+            raise Keep("превышен бюджет классификации ignored и untracked")
+        status, output = runner(_git(path, "check-ignore", "--no-index", "--quiet", "--", "./" + name))
+        if status not in (0, 1) or output:
+            raise Keep("не удалось отличить ignored от untracked")
+        if status == 0:
+            ignored.add(name.removesuffix("/"))
+    return ignored
+
+
+def _content(runner, path, head, files, admin_files, gitfile, deadline):
+    if runner(_git(path, "config", "--includes", "--name-only", "-z", "--get-regexp",
+                   r"^filter\..*\.(clean|process)$")) != (1, ""):
+        raise Keep("есть внешние Git-фильтры или настройки фильтров не подтверждены")
+    tags = _read(runner, path, "ls-files", "-v", "-z").split("\0")
+    if any(entry and not entry.startswith("H ") for entry in tags):
+        raise Keep("индекс содержит непроверяемые записи (sparse/assume-unchanged)")
+    index = _entries(_read(runner, path, "ls-files", "--stage", "-z"), index=True)
+    base = _entries(_read(runner, path, "ls-tree", "-rz", head), index=False)
+    parents = {str(parent) for name in index for parent in Path(name).parents}
+    candidates = [name + ("/" if file[0] == "directory" else "") for name, file in files.items()
+                  if name not in index and (file[0] != "directory" or name not in parents)]
+    ignored = _ignored(runner, path, candidates, deadline)
+    losses = []
+    for name in sorted(base.keys() | index.keys() | files.keys()):
+        staged, committed, live = index.get(name), base.get(name), files.get(name)
+        types = []
+        if staged != committed:
+            types.append("staged")
+        if staged != (live[:2] if live else None):
+            if staged is not None:
+                types.append("unstaged")
+            elif live is not None and (live[0] != "directory" or name not in parents):
+                types.append("ignored" if name in ignored else "untracked")
+        if types:
+            losses.append({"path": name, "types": types})
+    git_admin = [{"path": name, "sha256": data[2]} for name, data in sorted(admin_files.items()) if data[2]]
+    if len(json.dumps(losses, ensure_ascii=True)) > _MAX_LOSS_LIST_BYTES:
+        raise Keep("перечень локальных потерь слишком велик, чтобы показать его целиком")
+    receipt = json.dumps([head, base, index, files, losses, git_admin, gitfile],
+                         sort_keys=True, separators=(",", ":")).encode("ascii")
+    return {"local_losses": losses, "git_admin_files": git_admin, "gitfile_sha256": gitfile,
+            "loss_digest": hashlib.sha256(receipt).hexdigest()}
+
+
+def check_policy(store, snapshot: dict) -> list[str]:
+    decision = gitpolicy.decide(gitpolicy.load_existing(store), "worktree",
+                                remote=snapshot["remote"], branch=snapshot["branch"], where="job")
+    if decision.level not in {"allow", "ask"}:
+        raise Keep(f"Git-политика worktree: {decision.level} ({decision.rule})")
+    stamp = [decision.level, decision.rule]
+    if "policy" in snapshot and snapshot["policy"] != stamp:
+        raise Keep("Git-политика изменилась после превью")
+    return stamp
+
+
+def _remote_snapshot(runner, path: Path, common: Path, branch: str, head: str, tips: list[str]) -> dict:
+    """Use the live exact origin branch, not a possibly stale tracking ref."""
+    why = "не удалось подтвердить, что коммит сохранён в удалённой ветке origin"
+    raw = _read(runner, path, "remote", "get-url", "--all", "origin").splitlines()
+    if len(raw) != 1:
+        raise Keep(why)
+    url, = raw
+    if not re.fullmatch(r"(?:https://[^/@\s]+/[^\s?#]+|ssh://[^/\s]+/[^\s?#]+|[^@:/\s]+@[^:/\s]+:[^\s?#]+)", url):
+        raise Keep(why)
+    if not (slug := gitpolicy.remote_slug(url)):
+        raise Keep(why)
+    options = ("-c", "protocol.allow=never", "-c", "protocol.https.allow=always", "-c", "protocol.ssh.allow=always",
+               "-c", "http.sslVerify=true", "-c", "http.followRedirects=false",
+               "-c", "core.sshCommand=ssh -oBatchMode=yes -oStrictHostKeyChecking=yes")
+    if _read(runner, path, *options, "ls-remote", "--get-url", "--", url).splitlines() != [url]:
+        raise Keep(why)
+    ref = f"refs/heads/{branch}"
+    code, out = runner(_git(path, *options, "ls-remote", "--exit-code", "--refs", "--", url, ref))
+    oid, sep, remote_ref = out.rstrip("\n").partition("\t")
+    try:
+        (common / "info/grafts").lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        raise Keep(why)
+    if (code or not sep or remote_ref != ref or not re.fullmatch(rf"[0-9a-f]{{{len(head)}}}", oid)
+            or _read(runner, path, "rev-parse", "--is-shallow-repository").strip() != "false"
+            or runner(_git(path, "cat-file", "-t", oid)) != (0, "commit\n")
+            or runner(_git(path, "rev-list", "--max-count=1", *tips, f"^{oid}", "--")) != (0, "")):
+        raise Keep(why)
+    return {"remote": slug, "remote_ref": ref, "remote_head": oid,
+            "origin_hash": hashlib.sha256(os.fsencode(url)).hexdigest()}
+
+
+def _history(payloads: dict[str, bytes], head: str) -> list[str]:
+    """Only discard reflog/ORIG_HEAD when their commits are recoverable too."""
+    why = "не удалось подтвердить локальную историю отдельной рабочей копии"
+    tips = {head}
+    oid = re.compile(rb"[0-9a-f]{%d}" % len(head))
+    for name in sorted(_ADMIN_HISTORY & payloads.keys()):
+        payload = payloads[name]
+        if payload and not payload.endswith(b"\n"):
+            raise Keep(why)
+        for line in payload.splitlines():
+            raw = line.split(b" ", 2)[:2] if name == "logs/HEAD" else [line]
+            if (name == "logs/HEAD" and len(raw) != 2) or not all(oid.fullmatch(x) for x in raw):
+                raise Keep(why)
+            tips.update(os.fsdecode(x) for x in raw if x.strip(b"0"))
+            if len(tips) > _MAX_LOCAL_HISTORY:
+                raise Keep(why)
+    return sorted(tips)
+
+
+class _CheckedAdmin(NamedTuple):
+    folder: int
+    mount: object
+    scan: _Scan
+    gitfile: tuple[str, str, str]
+    pointer: bytes
+    admin: Path
+    admin_files: dict
+    payloads: dict[str, bytes]
+
+
+@contextmanager
+def _checked_admin(path, repo, branch, *, owned=None):
+    _canonical(path)
+    _canonical(repo)
+    common = repo / ".git"
+    _node(common, directory=True)
+    native = _Native()
+    scan = _Scan(native)
+    with _anchor(path.parent) as parent:
+        mount = native.mount(parent)
+        with _open_node(parent, path.name, native, mount, directory=True) as (folder, _):
+            gitfile, pointer = scan.file(folder, ".git", mount, payload_limit=65536, key="worktree:.git")
+            # Do not let Git read an unverified admin directory or config.worktree.
+            admin, admin_files, payloads = _admin(scan, path, common, branch, pointer, owned=owned)
+            yield _CheckedAdmin(folder, mount, scan, gitfile, pointer, admin, admin_files, payloads)
+
+
+def _inspect(store, job, res, runner, *, owned=None) -> dict:
+    path, branch = Path(res["ref"]), res["meta"]["branch"]
+    repo = resource_paths.canonical(res["meta"]["repo"])
+    jobs_dir = jobspace.jobs_dir(store, store.workspace_id)
+    if jobs_dir is None or path != jobs_dir.resolve(strict=True) / jobspace.worktree_name(repo, job):
+        raise Keep("копия не в штатном каталоге Jwu для этой работы")
+    parent = _node(path.parent, directory=True)
+    check_registry(store, res)
+    if store.job_worktree(job.id) != res:
+        raise Keep("не подтверждена единственная регистрация копии в этой работе")
+    check_dependencies(store, job, res)
+    with _checked_admin(path, repo, branch, owned=owned) as checked:
+        folder, mount, scan, gitfile, pointer, admin, admin_files, payloads = checked
+        identity = _identity(runner, path, repo, branch)
+        if Path(identity["admin"]) != admin:
+            raise Keep("регистрация отдельной рабочей копии изменилась")
+        if _ADMIN_MESSAGE in payloads:
+            # Ordinary git commit leaves this file behind. A different message
+            # may be a draft; don't dispose of it as reconstructible metadata.
+            obj = _read(runner, path, "cat-file", "commit", identity["head"])
+            _, divider, message = obj.partition("\n\n")
+            if not divider or os.fsencode(message) != payloads[_ADMIN_MESSAGE]:
+                raise Keep("содержимое COMMIT_EDITMSG не совпадает с сообщением HEAD; возможен черновик")
+        algorithm = "sha1" if len(identity["head"]) == 40 else "sha256"
+        files, pointers = scan.tree(folder, mount, algorithm=algorithm)
+        if pointers != {".git": pointer} or files.pop(".git")[2] != gitfile[2]:
+            raise Keep("указатель отдельной рабочей копии изменился")
+        details = _content(runner, path, identity["head"], files, admin_files, gitfile[2], scan.deadline)
+    _ref_locks(runner, path, repo / ".git", branch, identity["head"], owned=owned)
+    _assert_idle(path, admin)
+    # Own lock creation changes the admin root timestamps, not the verified file entries.
+    nodes = json.dumps(scan.receipt, sort_keys=True, separators=(",", ":")).encode("ascii")
+    return {"version": _SNAPSHOT_VERSION, **identity, "parent_node": parent,
+            "admin_parent_node": _node(admin.parent, directory=True), **details,
+            "nodes_digest": hashlib.sha256(nodes).hexdigest(), "history": _history(payloads, identity["head"])}
+
+
+_CHECK_ERRORS = (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError,
+                 subprocess.TimeoutExpired, sqlite3.Error)
+
+
+def snapshot(store, job, res, runner) -> dict:
+    """Inspect local data and prove the commits are recoverable from the live origin."""
+    try:
+        local = _inspect(store, job, res, runner)
+        origin = _remote_snapshot(runner, Path(res["ref"]), Path(local["repo"]) / ".git",
+                                  local["branch"], local["head"], local["history"])
+        return {**local, **origin, "policy": check_policy(store, {**local, **origin})}
+    except _CHECK_ERRORS as exc:
+        raise Keep("не удалось подтвердить читаемый снимок рабочей копии") from exc
+
+
+def confirm_paths_absent(res: dict, expected: dict) -> None:
+    """Unlike lexists(), distinguish absence from an inaccessible path."""
+    try:
+        source, admin = Path(res["ref"]), Path(expected["admin"])
+        common = Path(expected["repo"]) / ".git"
+        _canonical(common)
+        if admin.parent != common / "worktrees" or _node(common, directory=True) != expected["common_node"]:
+            raise Keep("исходный репозиторий изменился; удаление не подтверждено")
+        for path, parent_key in ((source, "parent_node"), (admin, "admin_parent_node")):
+            _canonical(path.parent)
+            try:
+                parent_node = _node(path.parent, directory=True)
+            except FileNotFoundError:
+                if path == admin:
+                    # Git removes the empty worktrees directory after its last entry.
+                    continue
+                raise
+            if parent_node != expected[parent_key]:
+                raise Keep("родительский каталог изменился; удаление не подтверждено")
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                continue
+            raise Keep("исходный путь или Git admin остался либо появился снова")
+    except _CHECK_ERRORS as exc:
+        raise Keep("не удалось подтвердить отсутствие исходного пути и Git admin") from exc
+
+
+def remove(store, job, runner, res: dict, expected: dict, *, user_approved: bool, discard_local_changes: bool) -> None:
+    require_current_snapshot(expected)
+    started = False
+    try:
+        source, repo, admin = Path(res["ref"]), Path(expected["repo"]), Path(expected["admin"])
+        common, branch, head = repo / ".git", expected["branch"], expected["head"]
+        with _checked_admin(source, repo, branch) as checked:
+            current = _identity(runner, source, repo, branch)
+            if checked.admin != admin or any(current[k] != expected[k] for k in current):
+                raise Keep("идентичность рабочей копии изменилась после превью")
+            refs = _ref_locks(runner, source, common, branch, head)
+        with _hold_locks((*refs, admin / "index.lock", admin / "HEAD.lock")) as owned:
+            # Network check first; don't introduce a network wait between the
+            # last local scan/idle check and the recursive Git command.
+            origin = _remote_snapshot(runner, source, common, branch, head, expected["history"])
+            local = _inspect(store, job, res, runner, owned=owned)
+            policy = check_policy(store, expected)
+            if {**local, **origin, "policy": policy} != expected:
+                raise Keep("состояние, история или перечень локальных потерь изменились после превью")
+            losses = bool(local["local_losses"])
+            if losses and not (user_approved and discard_local_changes):
+                raise Keep("нужно отдельное подтверждение показанного перечня локальных потерь")
+            if policy[0] == "ask" and not user_approved:
+                raise Keep("нужно явное согласие по Git-политике")
+            if any(_lock_stamp(lock) != stamp for lock, stamp in owned.items()):
+                raise Keep("замки Git изменились во время проверки")
+            # Point-in-time checks are not isolation against other OS programs.
+            started = True
+            force = ("--force",) if losses else ()
+            code, _ = runner(_git(repo, "-c", "core.untrackedCache=false", "worktree", "remove", *force, "--", str(source)))
+            if code:
+                raise Keep("Git не подтвердил полное удаление рабочей копии")
+            confirm_paths_absent(res, expected)
+            if (any(row.path == source for row in linked_worktree.entries(runner, repo))
+                    or _node(common, directory=True) != expected["common_node"]
+                    or _read(runner, repo, "rev-parse", "--verify", f"refs/heads/{branch}^{{commit}}").strip() != head):
+                raise Keep("Git не подтвердил снятие регистрации и сохранение ветки")
+    except (Keep, *_CHECK_ERRORS) as exc:
+        if started:
+            raise Uncertain(f"удаление не подтверждено: {source}; {exc}; нужна ручная сверка без повтора") from exc
+        if isinstance(exc, Keep):
+            raise
+        raise Keep("не удалось подтвердить состояние рабочей копии перед удалением") from exc

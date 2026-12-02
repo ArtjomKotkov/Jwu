@@ -38,7 +38,7 @@ description: Use when the user wants a rough request turned into a clear, self-c
 - какие файлы и функции задеты, с номерами строк;
 - есть ли в проекте **уже работающий образец** («повторяй подход `add_worklog`»);
 - где лежат тесты и в каком они стиле;
-- что ограничивает — правила воркспейса (`jwu_workspace_current()` → `rules_md`),
+- что ограничивает — правила воркспейса (`jwu workspace current --json` в папке проекта → `rules_md`),
   соглашения, запреты.
 
 Инструменты: `codebase-memory` (`search_graph`, `search_code`, `get_architecture`),

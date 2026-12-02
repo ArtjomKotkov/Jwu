@@ -17,16 +17,23 @@ import sqlite3
 import sys
 import threading
 import weakref
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import TYPE_CHECKING, Callable
+from uuid import uuid4
 
+from . import resource_paths
 from .models import (
     NOTE_KINDS,
     WORKSPACE_PROVIDERS, WORKSPACE_RULE_BADGES, WORKSPACE_RULE_KINDS, Delta, Issue, Job,
     JobPRLink, JobRecord, LocalFeature, Mention, Note, PR, Workspace, WorkspacePath,
-    WorkspaceRule,
+    WorkspaceRule, pr_note_key,
 )
+
+if TYPE_CHECKING:
+    from .handoff import Handoff
 
 # Префикс ключей локальных фич должен читаться как ключ Jira: HOMEJWU-1, FEAT-3.
 _FEATURE_PREFIX_RE = re.compile(r"^[A-Z][A-Z0-9]{1,7}$")
@@ -35,6 +42,10 @@ _FEATURE_PREFIX_RE = re.compile(r"^[A-Z][A-Z0-9]{1,7}$")
 # в Bitbucket он сквозной по инстансу, а в GitHub нумерация СВОЯ в каждом репозитории,
 # и PR #1 двух репозиториев одного контура иначе слиплись бы в один.
 PRRef = tuple[str, str, int]
+
+
+class JobWorktreeConflict(ValueError):
+    """The job's sole worktree slot cannot safely be used for this request."""
 
 # Воркспейс, в который уезжают данные, накопленные до появления воркспейсов.
 DEFAULT_WORKSPACE_SLUG = "work"
@@ -268,8 +279,7 @@ CREATE TABLE IF NOT EXISTS queue_items (
 CREATE INDEX IF NOT EXISTS idx_queue_items_ws ON queue_items(workspace_id, status, position);
 """
 
-# Что создала работа (рабочие копии, docker-ресурсы, каталоги кеша) — чтобы при закрытии
-# убрать ровно своё. Docker-ресурсы дополнительно ищутся по метке jwu.job=<id>.
+# Реестр ресурсов работы (рабочие копии, Docker, каталоги). Закрытие его сохраняет.
 JOB_RESOURCES_SCHEMA = """
 CREATE TABLE IF NOT EXISTS job_resources (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -298,6 +308,15 @@ CREATE INDEX IF NOT EXISTS idx_pending_ws    ON pending_changes(workspace_id);
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _worktree_metadata(ref: str, meta: dict | None) -> bool:
+    if not isinstance(meta, dict):
+        return False
+    repo, branch = meta.get("repo"), meta.get("branch")
+    return ("\0" not in ref and Path(ref).is_absolute()
+            and isinstance(repo, str) and "\0" not in repo and Path(repo).is_absolute()
+            and isinstance(branch, str) and "\0" not in branch and bool(branch.strip()))
 
 
 @dataclass
@@ -387,7 +406,7 @@ def _readiness_detail(sig: dict) -> str:
 # --------------------------------------------------------------------------- #
 
 # Версия схемы, до которой доводится любая открываемая БД. Хранится в meta['schema_version'].
-SCHEMA_VERSION = 16
+SCHEMA_VERSION = 22
 
 
 def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
@@ -635,6 +654,89 @@ def _m016_drop_queue(conn: sqlite3.Connection) -> None:
     conn.execute("DROP TABLE IF EXISTS queue_items")
 
 
+def _m017_job_worktree_slot(conn: sqlite3.Connection) -> None:
+    """Guard new writes without choosing or deleting any pre-existing worktrees."""
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS job_worktree_reservations (
+            job_id INTEGER PRIMARY KEY,
+            ref    TEXT NOT NULL,
+            repo   TEXT NOT NULL,
+            branch TEXT NOT NULL
+        );
+        CREATE TRIGGER IF NOT EXISTS job_worktree_slot_insert BEFORE INSERT ON job_resources
+        WHEN NEW.kind = 'worktree' AND NEW.removed_at = '' AND (
+            EXISTS (SELECT 1 FROM job_resources WHERE job_id = NEW.job_id AND kind = 'worktree' AND removed_at = '')
+            OR EXISTS (SELECT 1 FROM job_worktree_reservations WHERE job_id = NEW.job_id)
+        ) BEGIN SELECT RAISE(ABORT, 'job worktree slot occupied'); END;
+        CREATE TRIGGER IF NOT EXISTS job_worktree_slot_update
+        BEFORE UPDATE OF job_id, kind, removed_at ON job_resources
+        WHEN NEW.kind = 'worktree' AND NEW.removed_at = ''
+            AND (OLD.job_id != NEW.job_id OR OLD.kind != 'worktree' OR OLD.removed_at != '') AND (
+            EXISTS (SELECT 1 FROM job_resources WHERE job_id = NEW.job_id AND kind = 'worktree' AND removed_at = '')
+            OR EXISTS (SELECT 1 FROM job_worktree_reservations WHERE job_id = NEW.job_id)
+        ) BEGIN SELECT RAISE(ABORT, 'job worktree slot occupied'); END;
+    """)
+
+
+def _m018_job_cleanup_previews(conn: sqlite3.Connection) -> None:
+    conn.execute("""CREATE TABLE IF NOT EXISTS job_cleanup_previews (
+        token TEXT PRIMARY KEY, workspace_id INTEGER NOT NULL, job_uid INTEGER NOT NULL,
+        expires_at REAL NOT NULL, plan TEXT NOT NULL
+    )""")
+
+
+def _m019_job_cleanup_reservations(conn: sqlite3.Connection) -> None:
+    conn.execute("""CREATE TABLE IF NOT EXISTS job_cleanup_reservations (
+        resource_id INTEGER PRIMARY KEY, workspace_id INTEGER NOT NULL, job_uid INTEGER NOT NULL,
+        attempt TEXT NOT NULL, claim INTEGER NOT NULL, expires_at REAL NOT NULL,
+        phase TEXT NOT NULL CHECK (phase IN ('checking', 'removing')), entry TEXT NOT NULL
+    )""")
+    conn.execute("CREATE INDEX IF NOT EXISTS job_cleanup_reservations_attempt ON job_cleanup_reservations(attempt)")
+
+
+def _m020_worktree_removals(conn: sqlite3.Connection) -> None:
+    conn.execute("""CREATE TABLE IF NOT EXISTS worktree_removals (
+        ref TEXT PRIMARY KEY NOT NULL, attempt TEXT NOT NULL UNIQUE, repo TEXT NOT NULL,
+        admin TEXT NOT NULL, branch TEXT NOT NULL, head TEXT NOT NULL, created_at TEXT NOT NULL
+    )""")
+
+
+def _m021_job_lifecycle(conn: sqlite3.Connection) -> None:
+    """Give every job an opaque state version, independent of clocks and reused job numbers."""
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        _add_column(conn, "jobs", "lifecycle_token", "TEXT NOT NULL DEFAULT ''")
+        _add_column(conn, "jobs", "previous_lifecycle_token", "TEXT NOT NULL DEFAULT ''")
+        conn.execute("UPDATE jobs SET lifecycle_token = lower(hex(randomblob(16))) WHERE lifecycle_token = ''")
+        conn.execute("""
+            CREATE TRIGGER IF NOT EXISTS jobs_lifecycle_insert AFTER INSERT ON jobs
+            WHEN NEW.lifecycle_token = '' BEGIN
+                UPDATE jobs SET lifecycle_token = lower(hex(randomblob(16))) WHERE id = NEW.id;
+            END
+        """)
+        # Rotate even for writes made by other status paths (including older clients).
+        conn.execute("""
+            CREATE TRIGGER IF NOT EXISTS jobs_lifecycle_status AFTER UPDATE OF status ON jobs
+            WHEN OLD.status != NEW.status BEGIN
+                UPDATE jobs SET previous_lifecycle_token = OLD.lifecycle_token,
+                                lifecycle_token = lower(hex(randomblob(16))) WHERE id = NEW.id;
+            END
+        """)
+
+
+_JOB_DONE_TERMINAL = "Работа уже завершена (done). Статус изменить нельзя; для новой доработки начните новую работу."
+
+
+def _m022_job_done_terminal(conn: sqlite3.Connection) -> None:
+    # Protect direct SQL and older writers without rewriting existing jobs.
+    conn.execute("""
+        CREATE TRIGGER IF NOT EXISTS jobs_done_terminal BEFORE UPDATE OF status ON jobs
+        WHEN OLD.status = 'done' AND NEW.status IS NOT 'done' BEGIN
+            SELECT RAISE(ABORT, 'Статус завершённой работы (done) изменить нельзя');
+        END
+    """)
+
+
 _MIGRATIONS: list[tuple[int, object]] = [
     (2, _m002_workspaces),
     (3, _m003_features),
@@ -651,6 +753,12 @@ _MIGRATIONS: list[tuple[int, object]] = [
     (14, _m014_job_numbers),
     (15, _m015_mention_sources),
     (16, _m016_drop_queue),
+    (17, _m017_job_worktree_slot),
+    (18, _m018_job_cleanup_previews),
+    (19, _m019_job_cleanup_reservations),
+    (20, _m020_worktree_removals),
+    (21, _m021_job_lifecycle),
+    (22, _m022_job_done_terminal),
 ]
 
 
@@ -1886,6 +1994,13 @@ class Store:
                  kind: str = "context", pinned: bool = False) -> Note:
         """Заметка по ключу (задача, PR, ветка). ``status`` — одна актуальная: прежняя
         status-заметка того же ключа открепляется, новая закрепляется."""
+        note = self._insert_note(key, text, author, kind=kind, pinned=pinned)
+        self.conn.commit()
+        return note
+
+    def _insert_note(self, key: str, text: str, author: str, *,
+                     kind: str = "context", pinned: bool = False) -> Note:
+        """Записать заметку без коммита; транзакцией владеет вызывающий код."""
         if kind not in NOTE_KINDS:
             raise ValueError(f"Неизвестный вид заметки: {kind!r}. Допустимо: {', '.join(NOTE_KINDS)}")
         text = " ".join(text.split()) if kind == "status" else text.strip()
@@ -1903,7 +2018,8 @@ class Store:
             " VALUES (?, ?, ?, ?, ?, ?, ?)",
             (key, author, text, ts, self.workspace_id, kind, int(pinned)),
         )
-        self.conn.commit()
+        if cur.rowcount != 1:
+            raise sqlite3.IntegrityError("Заметка не добавлена")
         return Note(id=int(cur.lastrowid), key=key, author=author, text=text, ts=ts,
                     kind=kind, pinned=pinned)
 
@@ -2377,12 +2493,13 @@ class Store:
             " feature_id) VALUES (?, ?, 'active', ?, ?, ?, ?)",
             (task_key, title, ts, ts, self.workspace_id, feature_id),
         )
-        self.conn.commit()
         uid = int(cur.lastrowid)
-        num = self.conn.execute("SELECT num FROM jobs WHERE id = ?", (uid,)).fetchone()[0]
+        row = self.conn.execute("SELECT num, lifecycle_token FROM jobs WHERE id = ?", (uid,)).fetchone()
+        self.conn.commit()
         feature = self.get_feature(feature_id) if feature_id else None
-        return Job(id=int(num), uid=uid, task_key=task_key, title=title,
+        return Job(id=int(row["num"]), uid=uid, task_key=task_key, title=title,
                    status="active", created_at=ts, updated_at=ts,
+                   lifecycle_token=row["lifecycle_token"],
                    feature_id=feature_id, feature_key=feature.key if feature else "")
 
     def _touch_job(self, job_id: int) -> None:
@@ -2416,15 +2533,32 @@ class Store:
     def add_job_record(self, job_id: int, text: str, kind: str = "note",
                        status: str | None = None, *, branch: str = "",
                        commit: str = "") -> JobRecord:
+        with self.conn:
+            return self._insert_job_record(job_id, text, kind, status, branch=branch, commit=commit)
+
+    def _insert_job_record(self, job_id: int, text: str, kind: str = "note",
+                           status: str | None = None, *, branch: str = "",
+                           commit: str = "") -> JobRecord:
+        """Write and touch the job without committing the caller's transaction."""
+        from .todo import SESSION_MARK
+
+        # A claim changes the owner epoch. Check it in the writer transaction;
+        # import may already have a pending write in this connection.
+        claim = kind == "note" and text.startswith(SESSION_MARK)
+        if claim and not self.conn.in_transaction:
+            self.conn.execute("BEGIN IMMEDIATE")
         uid = self._require_own_job(job_id)
+        if claim:
+            self._require_job_not_removing(job_id, uid)
         ts = _now()
         cur = self.conn.execute(
             "INSERT INTO job_records (job_id, kind, text, status, ts, branch, commit_sha)"
             " VALUES (?, ?, ?, ?, ?, ?, ?)",
             (uid, kind, text, status, ts, branch or "", commit or ""),
         )
+        if cur.rowcount != 1:
+            raise sqlite3.IntegrityError("Запись журнала работы не добавлена")
         self._touch_job(uid)
-        self.conn.commit()
         return JobRecord(id=int(cur.lastrowid), job_id=job_id, kind=kind,
                          text=text, status=status, ts=ts, branch=branch or "",
                          commit=commit or "")
@@ -2438,42 +2572,414 @@ class Store:
         self._touch_job(uid)
         self.conn.commit()
 
-    def set_job_status(self, job_id: int, status: str) -> None:
-        self.conn.execute(
+    @contextmanager
+    def job_write(self):
+        """Take the writer lock before checking job state; do not hold it over external work."""
+        if self.conn.in_transaction:
+            raise sqlite3.ProgrammingError("Изменение состояния работы требует отдельной транзакции")
+        with self.conn:
+            self.conn.execute("BEGIN IMMEDIATE")
+            yield
+
+    def _require_job_not_removing(self, job_id: int, uid: int) -> None:
+        if self.conn.execute(
+            "SELECT 1 FROM job_cleanup_reservations WHERE workspace_id = ? AND job_uid = ? AND phase = 'removing'",
+            (self.workspace_id, uid),
+        ).fetchone():
+            raise JobWorktreeConflict(f"У работы #{job_id} не завершено удаление рабочей копии. "
+                                      "Дождитесь окончания или сверьте исходный путь и реестр.")
+
+    def _job_transition_row(self, job_id: int) -> sqlite3.Row | None:
+        return self.conn.execute(
+            "SELECT id, status, lifecycle_token, previous_lifecycle_token FROM jobs WHERE num = ? AND workspace_id = ?",
+            (job_id, self.workspace_id),
+        ).fetchone()
+
+    @staticmethod
+    def _job_transition_is_noop(row: sqlite3.Row, target: str, lifecycle_token: str | None) -> bool:
+        """Check under the writer lock. Only the current state or its immediate replay is valid."""
+        if row["status"] == "done" and target != "done":
+            raise ValueError(_JOB_DONE_TERMINAL)
+        if lifecycle_token is None:
+            return row["status"] == "done"
+        if not lifecycle_token:
+            raise ValueError("Нужен lifecycle_token из снимка работы до подтверждения операции.")
+        if lifecycle_token == row["lifecycle_token"]:
+            return row["status"] == target
+        if lifecycle_token == row["previous_lifecycle_token"] and row["status"] == target:
+            return True
+        raise ValueError("Токен состояния работы устарел. Сверьте актуальный статус; для нового действия нужно новое решение.")
+
+    def set_job_status(self, job_id: int, status: str, *, lifecycle_token: str | None = None) -> bool:
+        """Set status; return False when no write is needed."""
+        with self.job_write():
+            row = self._job_transition_row(job_id)
+            if row is None:
+                if lifecycle_token is not None:
+                    raise ValueError(f"Работа #{job_id} не найдена")
+                return False
+            if self._job_transition_is_noop(row, status, lifecycle_token):
+                return False
+            self._require_job_not_removing(job_id, row["id"])
+            return self._update_job_status(job_id, status) == 1
+
+    def reopen_job(self, job_id: int, *, lifecycle_token: str = "") -> str:
+        """Reopen the job and audit the transition in one short transaction."""
+        with self.job_write():
+            row = self._job_transition_row(job_id)
+            if row is None:
+                raise ValueError(f"Работа #{job_id} не найдена")
+            if self._job_transition_is_noop(row, "active", lifecycle_token):
+                return "active"
+            self._require_job_not_removing(job_id, row["id"])
+            if self._update_job_status(job_id, "active") != 1:
+                raise sqlite3.IntegrityError("Статус работы не обновлён")
+            was = row["status"]
+            self._insert_job_record(job_id, f"Работа переоткрыта (была {was})", kind="phase")
+            return was
+
+    def _update_job_status(self, job_id: int, status: str) -> int:
+        return self.conn.execute(
             "UPDATE jobs SET status = ?, updated_at = ? WHERE num = ? AND workspace_id = ?",
             (status, _now(), job_id, self.workspace_id),
-        )
-        self.conn.commit()
+        ).rowcount
 
-    def delete_job(self, job_id: int) -> None:
-        """Удалить работу вместе с записями и связями с PR (в пределах воркспейса)."""
+    def close_job(self, job_id: int, *, summary: str | None = None, save_context: bool = True,
+                  cleanup_preview_token: str = "", session: str = "",
+                  lifecycle_token: str = "") -> tuple[bool, list[str]]:
+        """Close atomically against an observed lifecycle token or an explicit cleanup preview.
+
+        Returns (already closed, keys of new context notes). An already-closed result
+        describes the existing state, not who closed it or what summary was submitted.
+        """
+        from .handoff import Handoff
+
+        if summary is not None:
+            summary = summary.strip()
+            if not summary:
+                raise ValueError("summary обязателен: одна строка простыми словами, что сделано")
+        if lifecycle_token and cleanup_preview_token:
+            raise ValueError("Передайте либо lifecycle_token, либо токен локального превью уборки.")
+        with self.job_write():
+            row = self._job_transition_row(job_id)
+            if row is None:
+                raise ValueError(f"Работа #{job_id} не найдена")
+            if not cleanup_preview_token and self._job_transition_is_noop(row, "done", lifecycle_token):
+                return True, []
+            job = self.get_job(job_id)
+            assert job is not None  # same row under the write lock
+            if cleanup_preview_token:
+                from . import jobcleanup
+
+                plan = jobcleanup.plan_to_close(self, job, cleanup_preview_token, session)
+                if plan is None:
+                    return True, []
+            if summary is not None:
+                job.records.append(self._insert_job_record(job_id, summary, kind="summary"))
+            if self._update_job_status(job_id, "done") != 1:
+                raise sqlite3.IntegrityError("Статус работы не обновлён")
+            job.status = "done"
+            # Не вызывать handoff.collect: чтение планов использует executescript,
+            # который неявно коммитит. Для офлайн-выжимки нужны только работа и её git-состояние.
+            last_git = next((r for r in reversed(job.records) if r.branch or r.commit), None)
+            data = Handoff(job=job, branch=last_git.branch if last_git else "",
+                           commit=last_git.commit if last_git else "")
+            keys = self._insert_handoff_notes(data) if save_context else []
+            if cleanup_preview_token:
+                jobcleanup.seal_close(self, job, cleanup_preview_token, plan)
+        return False, keys
+
+    def save_job_handoff(self, data: Handoff) -> list[str]:
+        """Записать все заметки передачи или ни одной."""
+        if self.conn.in_transaction:
+            raise sqlite3.ProgrammingError("Запись контекста требует отдельной транзакции")
+        with self.conn:
+            return self._insert_handoff_notes(data)
+
+    def _insert_handoff_notes(self, data: Handoff) -> list[str]:
+        from .handoff import summary_note
+
+        job = data.job
+        anchor = job.task_key or job.feature_key
+        keys = ([anchor] if anchor else []) + [pr_note_key(p.project, p.repo, p.pr_id) for p in job.prs]
+        keys = list(dict.fromkeys(keys))
+        text = summary_note(data)
+        for key in keys:
+            self._insert_note(key, text, "jwu")
+        return keys
+
+    def delete_job_without_resources(self, job_id: int, *, expected_uid: int) -> bool:
+        """Delete the confirmed local record only; never run host or Git cleanup."""
+        with self.worktree_write():
+            uid = self.job_uid(job_id)
+            if uid != expected_uid or uid is None:
+                return False
+            if self.conn.execute(
+                "SELECT 1 FROM job_resources WHERE job_id = ? AND removed_at = '' "
+                "UNION ALL SELECT 1 FROM job_worktree_reservations WHERE job_id = ? "
+                "UNION ALL SELECT 1 FROM job_cleanup_reservations WHERE job_uid = ? LIMIT 1", (uid, uid, uid),
+            ).fetchone():
+                return False
+            self._delete_job_rows(uid)
+        return True
+
+    def delete_job(self, job_id: int) -> bool:
+        """Удалить только запись работы без действующих ресурсов и броней (также для TUI)."""
         uid = self.job_uid(job_id)
-        if uid is None:
-            return
+        return uid is not None and self.delete_job_without_resources(job_id, expected_uid=uid)
+
+    def _delete_job_rows(self, uid: int) -> None:
+        self.conn.execute("DELETE FROM job_cleanup_previews WHERE job_uid = ?", (uid,))
         self.conn.execute("DELETE FROM job_records WHERE job_id = ?", (uid,))
         self.conn.execute("DELETE FROM job_prs WHERE job_id = ?", (uid,))
         self.conn.execute("DELETE FROM job_resources WHERE job_id = ?", (uid,))
         self.conn.execute("DELETE FROM jobs WHERE id = ?", (uid,))
-        self.conn.commit()
 
     # --- ресурсы работы ------------------------------------------------- #
 
+    @contextmanager
+    def worktree_write(self):
+        """Serialize registry changes and ownership checks across all workspaces in this DB."""
+        if self.conn.in_transaction:
+            raise sqlite3.ProgrammingError("Операция с рабочей копией требует отдельной транзакции")
+        with self.conn:
+            self.conn.execute("BEGIN IMMEDIATE")
+            yield
+
+    def check_worktree_path(self, ref: str | Path, *, resource_id: int | None = None,
+                            reservation_uid: int | None = None, removal_attempt: str | None = None,
+                            include_paths: bool = False, removals_only: bool = False) -> None:
+        """Check canonical path ownership globally, without selecting a historical duplicate."""
+        rows = self.conn.execute(
+            "SELECT ref, id, kind, NULL AS reservation, NULL AS removal FROM job_resources "
+            "WHERE NOT ? AND (kind IN ('worktree', 'report') OR (? AND kind = 'path')) AND removed_at = '' "
+            "UNION ALL SELECT ref, NULL, NULL, job_id, NULL FROM job_worktree_reservations WHERE NOT ? "
+            "UNION ALL SELECT ref, NULL, NULL, NULL, attempt FROM worktree_removals",
+            (removals_only, include_paths, removals_only),
+        ).fetchall()
+        try:
+            path = resource_paths.canonical(str(Path(ref).resolve()))
+            for row in rows:
+                if (resource_id is not None and row["id"] == resource_id
+                        or reservation_uid is not None and row["reservation"] == reservation_uid
+                        or removal_attempt is not None and row["removal"] == removal_attempt):
+                    continue
+                # Legacy registrations can use aliases. A removal always reserves a
+                # canonical path; refuse an ambiguous reservation rather than follow
+                # a replacement symlink and forget the originally reserved spelling.
+                original = Path(row["ref"])
+                if not original.is_absolute():
+                    raise JobWorktreeConflict("Неоднозначная запись пути в реестре; нужна ручная сверка.")
+                if row["removal"] is not None:
+                    try:
+                        other = resource_paths.canonical(row["ref"])
+                    except resource_paths.PathConflict as exc:
+                        raise JobWorktreeConflict(f"Путь под бронью удаления {original} изменился; нужна ручная сверка.") from exc
+                else:
+                    other = resource_paths.canonical(str(original.resolve()))
+                if not resource_paths.overlaps(path, other):
+                    continue
+                if row["removal"] is not None:
+                    raise JobWorktreeConflict(f"Путь {path} пересекается с бронью удаления {original} "
+                                              f"(операция {row['removal']}); дождитесь итога или сверьте вручную.")
+                if row["reservation"] is not None:
+                    raise JobWorktreeConflict(f"Рабочая копия {path} пересекается с незавершённой резервацией; "
+                                              "нужна ручная сверка.")
+                if row["kind"] in {"path", "report"}:
+                    raise JobWorktreeConflict(f"Путь {path} пересекается с путём, зарегистрированным за работой; "
+                                              "нужна ручная сверка.")
+                raise JobWorktreeConflict(f"Копия зарегистрирована за работой либо её путь пересекается с {path}; "
+                                          "нужна ручная сверка.")
+        except (OSError, RuntimeError, TypeError, ValueError) as exc:
+            if isinstance(exc, JobWorktreeConflict):
+                raise
+            raise JobWorktreeConflict(f"Не удалось проверить принадлежность пути {ref}") from exc
+
+    def reserve_worktree_removal(self, ref: Path, repo: Path, admin: Path, branch: str, head: str) -> str:
+        """Reserve the canonical path globally; no Git or backup inside this transaction."""
+        attempt = uuid4().hex
+        with self.worktree_write():
+            if not ref.is_absolute() or ref.resolve(strict=True) != ref:
+                raise JobWorktreeConflict(f"Канонический путь рабочей копии изменился: {ref}")
+            self._check_not_removing_path(str(ref))
+            self.check_worktree_path(ref, include_paths=True)
+            self.conn.execute("INSERT INTO worktree_removals VALUES (?, ?, ?, ?, ?, ?, ?)",
+                              (str(ref), attempt, str(repo), str(admin), branch, head, _now()))
+        return attempt
+
+    def check_worktree_removal(self, ref: Path, attempt: str) -> None:
+        if not self.conn.execute("SELECT 1 FROM worktree_removals WHERE ref = ? AND attempt = ?",
+                                 (str(ref), attempt)).fetchone():
+            raise JobWorktreeConflict(f"Бронь удаления {ref} изменилась (операция {attempt})")
+        self._check_not_removing_path(str(ref))
+        self.check_worktree_path(ref, removal_attempt=attempt, include_paths=True)
+
+    def finish_worktree_removal(self, ref: Path, attempt: str) -> None:
+        """Release only this attempt; no expiry or automatic retry on an unknown outcome."""
+        with self.worktree_write():
+            result = self.conn.execute("DELETE FROM worktree_removals WHERE ref = ? AND attempt = ?",
+                                       (str(ref), attempt))
+            if result.rowcount != 1:
+                raise JobWorktreeConflict(f"Бронь удаления {ref} изменилась (операция {attempt})")
+
+    def register_job_worktree(self, job_id: int, ref: str, meta: dict | None = None, *,
+                              validate: Callable[[dict | None], dict] | None = None) -> int:
+        """Validate outside SQLite, keeping an unregistered path and job slot reserved until publication."""
+        attempt = None
+        with self.worktree_write():
+            uid = self._require_own_job(job_id)
+            self._require_job_not_removing(job_id, uid)
+            current = self._job_worktree_slot(job_id, uid)
+            if current is not None and current["ref"] != ref:
+                raise JobWorktreeConflict(f"У работы #{job_id} уже есть рабочая копия {current['ref']}")
+            self._check_not_removing_path(ref)
+            if validate is None:
+                return self._record_worktree_registration(job_id, uid, current, ref, meta)
+            if current is None:
+                self.check_worktree_path(ref)
+                # Empty repo distinguishes a read-only manual validation from Git add.
+                attempt = uuid4().hex
+                self.conn.execute("INSERT INTO job_worktree_reservations VALUES (?, ?, '', ?)",
+                                  (uid, ref, attempt))
+
+        try:
+            meta = validate(current)
+            with self.worktree_write():
+                if uid != self._require_own_job(job_id):
+                    raise JobWorktreeConflict(f"Работа #{job_id} изменилась; повтори проверку.")
+                self._require_job_not_removing(job_id, uid)
+                if attempt is not None and not self._release_worktree_registration(uid, ref, attempt):
+                    raise JobWorktreeConflict(f"Резервация рабочей копии #{job_id} изменилась.")
+                # An existing row already prevents other owners/removal. If it was
+                # removed, moved or rebound during validation, never return it as reused.
+                if self._job_worktree_slot(job_id, uid) != current:
+                    raise JobWorktreeConflict("Регистрация рабочей копии изменилась; повтори проверку")
+                self._check_not_removing_path(ref)
+                return self._record_worktree_registration(job_id, uid, current, ref, meta)
+        except BaseException:
+            if attempt is not None:
+                try:
+                    with self.worktree_write():
+                        self._release_worktree_registration(uid, ref, attempt)
+                except sqlite3.Error as exc:
+                    raise JobWorktreeConflict(f"Не удалось снять резервацию регистрации {ref}; нужна ручная сверка.") from exc
+            raise
+
+    def _release_worktree_registration(self, uid: int, ref: str, attempt: str) -> bool:
+        return self.conn.execute(
+            "DELETE FROM job_worktree_reservations WHERE job_id = ? AND ref = ? AND repo = '' AND branch = ?",
+            (uid, ref, attempt),
+        ).rowcount == 1
+
+    def _record_worktree_registration(self, job_id: int, uid: int, current: dict | None, ref: str,
+                                      meta: dict | None) -> int:
+        if current is not None:
+            if meta is None or meta == current["meta"]:
+                return current["id"]
+            raise JobWorktreeConflict(f"У работы #{job_id} уже есть рабочая копия {current['ref']}")
+        if not _worktree_metadata(ref, meta):
+            raise JobWorktreeConflict("Для записи рабочей копии нужны абсолютные пути копии и репозитория и её ветка.")
+        self.check_worktree_path(ref)
+        return self._insert_job_resource(uid, "worktree", ref, meta)
+
     def add_job_resource(self, job_id: int, kind: str, ref: str, meta: dict | None = None) -> int:
         """Запомнить, что создала работа. Повтор того же (kind, ref) — не дублируется."""
-        job_id = self._require_own_job(job_id)
-        row = self.conn.execute(
-            "SELECT id FROM job_resources WHERE job_id = ? AND kind = ? AND ref = ? AND removed_at = ''",
-            (job_id, kind, ref),
-        ).fetchone()
-        if row:
-            return int(row["id"])
+        if kind == "worktree":
+            return self.register_job_worktree(job_id, ref, meta)
+        if kind == "report":
+            raise JobWorktreeConflict("Временный отчёт должен быть создан штатной командой job report-start.")
+
+        with self.worktree_write():
+            uid = self._require_own_job(job_id)
+            self._require_job_not_removing(job_id, uid)
+            if kind == "path":
+                self._check_not_removing_path(ref)
+                self.check_worktree_path(ref, removals_only=True)
+            row = self.conn.execute(
+                "SELECT id FROM job_resources WHERE job_id = ? AND kind = ? AND ref = ? AND removed_at = ''",
+                (uid, kind, ref),
+            ).fetchone()
+            if row:
+                return int(row["id"])
+            return self._insert_job_resource(uid, kind, ref, meta)
+
+    def _check_not_removing_path(self, ref: str) -> None:
+        try:
+            resource_paths.check_removing(self.conn, resource_paths.canonical(ref))
+        except resource_paths.PathConflict as exc:
+            raise JobWorktreeConflict(str(exc)) from exc
+
+    def _insert_job_resource(self, uid: int, kind: str, ref: str, meta: dict | None) -> int:
         cur = self.conn.execute(
             "INSERT INTO job_resources (workspace_id, job_id, kind, ref, meta, created_at)"
             " VALUES (?, ?, ?, ?, ?, ?)",
-            (self.workspace_id, job_id, kind, ref, json.dumps(meta or {}, ensure_ascii=False), _now()),
+            (self.workspace_id, uid, kind, ref, json.dumps(meta or {}, ensure_ascii=False), _now()),
         )
-        self.conn.commit()
         return int(cur.lastrowid)
+
+    def _job_worktree_slot(self, job_id: int, uid: int) -> dict | None:
+        pending = self.conn.execute(
+            "SELECT ref FROM job_worktree_reservations WHERE job_id = ?", (uid,),
+        ).fetchone()
+        if pending is not None:
+            raise JobWorktreeConflict(f"У работы #{job_id} уже зарезервирована рабочая копия {pending['ref']}. "
+                                      "Если создание прервалось, сначала проверь её состояние; новую не создавай.")
+        rows = self.conn.execute(
+            "SELECT * FROM job_resources WHERE job_id = ? AND kind = 'worktree' AND removed_at = '' ORDER BY id",
+            (uid,),
+        ).fetchall()
+        if len(rows) > 1:
+            ids = ", ".join(f"#{row['id']}" for row in rows)
+            raise JobWorktreeConflict(f"У работы #{job_id} несколько записей рабочих копий ({ids}); "
+                                      "нужна ручная сверка, ни одна не выбрана.")
+        if not rows:
+            return None
+        row = rows[0]
+        try:
+            meta = json.loads(row["meta"])
+        except ValueError:
+            meta = None
+        if row["workspace_id"] != self.workspace_id or not _worktree_metadata(row["ref"], meta):
+            raise JobWorktreeConflict(f"Неоднозначная запись рабочей копии #{row['id']}; нужна ручная сверка.")
+        self.check_worktree_path(row["ref"], resource_id=row["id"])
+        return {"id": int(row["id"]), "job_id": job_id, "kind": "worktree", "ref": row["ref"],
+                "meta": meta, "created_at": row["created_at"], "removed_at": row["removed_at"]}
+
+    def job_worktree(self, job_id: int) -> dict | None:
+        """Read the sole registered copy, or explicitly refuse a pending/ambiguous slot."""
+        return self._job_worktree_slot(job_id, self._require_own_job(job_id))
+
+    def reserve_job_worktree(self, job_id: int, uid: int, ref: str, repo: str, branch: str) -> dict | None:
+        """Commit a reservation before Git; an existing completed slot is returned without changes."""
+        with self.worktree_write():
+            if uid != self._require_own_job(job_id):
+                raise JobWorktreeConflict(f"Работа #{job_id} изменилась; повтори проверку.")
+            current = self._job_worktree_slot(job_id, uid)
+            if current is not None:
+                return current
+            if not _worktree_metadata(ref, {"repo": repo, "branch": branch}):
+                raise JobWorktreeConflict("Для резервации рабочей копии нужны абсолютные пути и ветка.")
+            self._check_not_removing_path(ref)
+            self.check_worktree_path(ref)
+            self.conn.execute("INSERT INTO job_worktree_reservations VALUES (?, ?, ?, ?)", (uid, ref, repo, branch))
+        return None
+
+    def finish_job_worktree(self, job_id: int, uid: int, ref: str, repo: str, branch: str, *, note: str) -> int:
+        """Replace the committed reservation, resource and journal atomically; on failure keep the reservation."""
+        with self.worktree_write():
+            if uid != self._require_own_job(job_id):
+                raise JobWorktreeConflict(f"Работа #{job_id} изменилась; повтори проверку.")
+            self._check_not_removing_path(ref)
+            self.check_worktree_path(ref, reservation_uid=uid)
+            removed = self.conn.execute(
+                "DELETE FROM job_worktree_reservations WHERE job_id = ? AND ref = ? AND repo = ? AND branch = ?",
+                (uid, ref, repo, branch),
+            )
+            if removed.rowcount != 1:
+                raise JobWorktreeConflict(f"Резервация рабочей копии #{job_id} изменилась.")
+            rid = self._insert_job_resource(uid, "worktree", ref, {"repo": repo, "branch": branch})
+            self._insert_job_record(job_id, note)
+        return rid
 
     def job_resources(self, job_id: int, *, include_removed: bool = False) -> list[dict]:
         uid = self.job_uid(job_id)
@@ -2487,26 +2993,45 @@ class Store:
                  "meta": json.loads(r["meta"] or "{}"), "created_at": r["created_at"],
                  "removed_at": r["removed_at"]} for r in rows]
 
-    def rebind_job_worktree(self, job_id: int, resource: dict, branch: str) -> bool:
-        """Compare and update one live worktree record of an active job in this workspace."""
-        uid = self._require_own_job(job_id)
-        before = json.dumps(resource["meta"], ensure_ascii=False)
+    def rebind_job_worktree(self, job_id: int, resource: dict, branch: str, *, worktrees: list[dict],
+                            note: str, pr_link: PRRef | None = None,
+                            pr_project: str = "", pr_repo: str = "") -> bool:
+        """Commit the change and note under the caller's short-lived Git guard; never wait for SQLite."""
+        if self.conn.in_transaction:
+            raise sqlite3.ProgrammingError("Перепривязка требует отдельной транзакции")
         after = json.dumps({**resource["meta"], "branch": branch}, ensure_ascii=False)
-        row = self.conn.execute(
-            "SELECT meta FROM job_resources WHERE id = ? AND job_id = ? AND workspace_id = ? "
-            "AND kind = 'worktree' AND ref = ? AND removed_at = ''",
-            (resource["id"], uid, self.workspace_id, resource["ref"]),
-        ).fetchone()
-        if row is None or json.dumps(json.loads(row["meta"]), ensure_ascii=False) != before:
-            return False
-        cur = self.conn.execute(
-            "UPDATE job_resources SET meta = ? WHERE id = ? AND job_id = ? AND workspace_id = ? "
-            "AND kind = 'worktree' AND ref = ? AND removed_at = '' AND meta = ? "
-            "AND EXISTS (SELECT 1 FROM jobs WHERE id = ? AND workspace_id = ? AND status = 'active')",
-            (after, resource["id"], uid, self.workspace_id, resource["ref"], row["meta"], uid, self.workspace_id),
-        )
-        self.conn.commit()
-        return cur.rowcount == 1
+        timeout = int(self.conn.execute("PRAGMA busy_timeout").fetchone()[0])
+        self.conn.execute("PRAGMA busy_timeout = 0")
+        try:
+            with self.worktree_write():
+                row = self.conn.execute(
+                    "SELECT id FROM jobs WHERE num = ? AND workspace_id = ? AND status = 'active'",
+                    (job_id, self.workspace_id),
+                ).fetchone()
+                if row is None or worktrees != [resource] or resource["meta"].get("branch") == branch:
+                    return False
+                uid = row["id"]
+                if self._job_worktree_slot(job_id, uid) != resource:
+                    return False
+                if pr_link is not None:
+                    links = self.conn.execute(
+                        "SELECT project, repo, pr_id FROM job_prs WHERE job_id = ? AND pr_id = ?"
+                        " AND (? = '' OR project = ?) AND (? = '' OR repo = ?)",
+                        (uid, pr_link[2], pr_project, pr_project, pr_repo, pr_repo),
+                    ).fetchall()
+                    if [tuple(link) for link in links] != [pr_link]:
+                        return False
+                cur = self.conn.execute(
+                    "UPDATE job_resources SET meta = ? WHERE id = ? AND job_id = ? AND workspace_id = ? "
+                    "AND kind = 'worktree' AND ref = ? AND removed_at = ''",
+                    (after, resource["id"], uid, self.workspace_id, resource["ref"]),
+                )
+                if cur.rowcount != 1:
+                    raise sqlite3.IntegrityError("Запись рабочей копии не обновлена")
+                self._insert_job_record(job_id, note)
+        finally:
+            self.conn.execute(f"PRAGMA busy_timeout = {timeout}")
+        return True
 
     def mark_job_resource_removed(self, resource_id: int) -> None:
         self.conn.execute("UPDATE job_resources SET removed_at = ? WHERE id = ?", (_now(), resource_id))
@@ -2544,6 +3069,7 @@ class Store:
         keys = row.keys()
         job = Job(id=row["num"], uid=row["id"], task_key=row["task_key"], title=row["title"],
                   status=row["status"], created_at=row["created_at"], updated_at=row["updated_at"],
+                  lifecycle_token=row["lifecycle_token"],
                   feature_id=row["feature_id"] if "feature_id" in keys else None,
                   feature_key=(row["feature_key"] or "") if "feature_key" in keys else "")
         job.prs = self._job_prs(job.uid)
@@ -2553,7 +3079,7 @@ class Store:
 
     _JOB_COLUMNS = (
         "j.id, j.num, j.task_key, j.title, j.status, j.created_at, j.updated_at, j.feature_id,"
-        " f.key AS feature_key"
+        " j.lifecycle_token, f.key AS feature_key"
     )
     _JOB_FEATURE_JOIN = " LEFT JOIN local_features f ON f.id = j.feature_id"
 

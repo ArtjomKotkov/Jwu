@@ -3029,16 +3029,23 @@ def _job_get(job_id: int):
         return store.get_job(job_id)
 
 
-def _job_delete(job_id: int) -> None:
-    """Удалить работу (для кнопки удаления в TUI)."""
-    with _store() as store:
-        store.delete_job(job_id)
+def _job_delete(workspace_id: int, job_id: int, expected_uid: int) -> bool:
+    """Удалить только работу, показанную в подтверждении TUI."""
+    selected = _WORKSPACE_ARG
+    if not selected or expected_uid <= 0:
+        return False
+    with _open_store() as store:
+        ws = store.get_workspace_by_slug(selected)
+        if ws is None or ws.id != workspace_id or _WORKSPACE_ARG != selected:
+            return False
+        store.use_workspace(workspace_id)
+        return store.delete_job_without_resources(job_id, expected_uid=expected_uid)
 
 
-def _job_set_status(job_id: int, status: str) -> None:
-    """Сменить статус работы (для кнопки «закрыть» в TUI)."""
+def _job_set_status(job_id: int, status: str, lifecycle_token: str | None) -> bool:
+    """Сменить статус работы из TUI; вернуть False, если записи не было."""
     with _store() as store:
-        store.set_job_status(job_id, status)
+        return store.set_job_status(job_id, status, lifecycle_token=lifecycle_token)
 
 
 # --- колбэки TUI по воркспейсам и фичам ------------------------------------- #
@@ -4245,6 +4252,11 @@ def job_add(
     json_out: bool = typer.Option(False, "--json", help="Вывести JSON."),
 ) -> None:
     """Добавить запись в работу (фаза/пункт/замечание)."""
+    from ..core.todo import SESSION_MARK
+
+    if kind == "note" and text.startswith(SESSION_MARK):
+        err.print("Метка владельца записывается только при штатном взятии работы.")
+        raise typer.Exit(code=1)
     branch, commit = gitinfo.head_state(Path.cwd()) if git_state else ("", "")
     with _store() as store:
         if store.get_job(job_id) is None:
@@ -4279,14 +4291,20 @@ def job_link(
 def job_status(
     job_id: int = typer.Argument(..., help="ID работы."),
     status: str = typer.Argument(..., help="active | done | paused | cancelled.", click_type=click.Choice(["active", "done", "paused", "cancelled"])),
+    lifecycle_token: str = typer.Option("", "--lifecycle-token", help="Токен из job show ID --json, обязателен для active и done."),
 ) -> None:
-    """Сменить статус работы."""
+    """Сменить статус работы. Статус done изменить нельзя."""
     with _store() as store:
         if store.get_job(job_id) is None:
             err.print(f"[red]Работа #{job_id} не найдена.[/red]")
             raise typer.Exit(code=1)
-        store.set_job_status(job_id, status)
-    console.print(f"[green]Работа #{job_id}[/green] → {status}")
+        try:
+            written = store.set_job_status(job_id, status, lifecycle_token=lifecycle_token if status in {"done", "active"} else None)
+        except ValueError as exc:
+            err.print(str(exc), markup=False, highlight=False)
+            raise typer.Exit(code=1) from exc
+    result = "уже завершена (done)" if status == "done" and not written else f"→ {status}"
+    console.print(f"[green]Работа #{job_id}[/green] {result}")
 
 
 @job_app.command("done")
@@ -4294,31 +4312,34 @@ def job_done(
     job_id: int = typer.Argument(..., help="ID работы."),
     summary: Optional[str] = typer.Option(None, "--summary", "-s",
         help="Итог простыми словами — что сделано (для трекинга времени). Пишется записью summary."),
-    cleanup_opt: bool = typer.Option(False, "--cleanup", help="Сначала убрать всё, что создала работа (стенд, docker, кеш, копии)."),
+    cleanup_opt: bool = typer.Option(False, "--cleanup", help="Больше не поддерживается: уборка выполняется отдельно."),
+    cleanup_preview_token: str = typer.Option("", "--cleanup-preview", help="Токен согласованного превью --after-close."),
     no_note: bool = typer.Option(False, "--no-note", help="Не писать заметку-контекст на задачу и PR."),
+    lifecycle_token: str = typer.Option("", "--lifecycle-token", help="Токен из job show ID --json до согласования; вместо --cleanup-preview."),
 ) -> None:
     """Пометить работу завершённой; выжимка уезжает заметкой-контекстом на задачу и её PR."""
-    from ..core import jobspace
+    from ..core.jobspace import JobSpaceError
 
+    if cleanup_opt:
+        err.print("Закрытие сохраняет ресурсы; уборка выполняется отдельно: job cleanup.")
+        raise typer.Exit(code=1)
+    summary = (summary or "").strip() or None
     with _store() as store:
-        job = store.get_job(job_id)
-        if job is None:
-            err.print(f"[red]Работа #{job_id} не найдена.[/red]")
+        if cleanup_preview_token and (
+            not _WORKSPACE_ARG or store.get_workspace(store.workspace_id).slug != _WORKSPACE_ARG or not summary
+        ):
+            err.print("Для --cleanup-preview нужны точный --workspace SLUG и --summary.")
             raise typer.Exit(code=1)
-        if cleanup_opt:
-            report = jobspace.cleanup(store, job_id)
-            _print_cleanup(report)
-            if report.blocked or report.errors:
-                err.print("[red]Работа не закрыта:[/red] уборка не закончена — разберись с тем, что выше.")
-                raise typer.Exit(code=1)
-        if summary and summary.strip():
-            store.add_job_record(job_id, summary.strip(), kind="summary")
-        store.set_job_status(job_id, "done")
-        keys: list[str] = []
-        if not no_note:
-            job = store.get_job(job_id) or job
-            keys = handoff.save_context_notes(store, handoff.collect(store, job, offline=True))
-    console.print(f"[green]Работа #{job_id}[/green] завершена"
+        try:
+            already_closed, keys = store.close_job(job_id, summary=summary, save_context=not no_note,
+                                                  cleanup_preview_token=cleanup_preview_token,
+                                                  session=os.environ.get("JWU_SESSION_NAME", "").strip(),
+                                                  lifecycle_token=lifecycle_token)
+        except (ValueError, JobSpaceError) as exc:
+            err.print(str(exc), markup=False, highlight=False)
+            raise typer.Exit(code=1) from exc
+    status = "уже завершена" if already_closed else "завершена"
+    console.print(f"[green]Работа #{job_id}[/green] {status}"
                   + (f" · контекст записан: {', '.join(keys)}" if keys else ""))
 
 
@@ -4329,7 +4350,11 @@ def job_cancel(job_id: int = typer.Argument(..., help="ID работы.")) -> No
         if store.get_job(job_id) is None:
             err.print(f"[red]Работа #{job_id} не найдена.[/red]")
             raise typer.Exit(code=1)
-        store.set_job_status(job_id, "cancelled")
+        try:
+            store.set_job_status(job_id, "cancelled")
+        except ValueError as exc:
+            err.print(str(exc), markup=False, highlight=False)
+            raise typer.Exit(code=1) from exc
     console.print(f"[yellow]Работа #{job_id}[/yellow] закрыта (неактуальна)")
 
 
@@ -4337,53 +4362,36 @@ def job_cancel(job_id: int = typer.Argument(..., help="ID работы.")) -> No
 def job_delete(
     job_id: int = typer.Argument(..., help="ID работы."),
     yes: bool = typer.Option(False, "--yes", "-y", help="Без подтверждения."),
-    force: bool = typer.Option(False, "--force", help="Удалить рабочие копии даже с незакоммиченным/незапушенным."),
+    force: bool = typer.Option(False, "--force", hidden=True),
 ) -> None:
-    """Удалить работу полностью: сначала уборка (стенд, docker, кеш, копии), потом записи и связи."""
+    """Удалить только запись работы без зарегистрированных ресурсов. Не запускает уборку."""
     with _store() as store:
-        if store.get_job(job_id) is None:
-            err.print(f"[red]Работа #{job_id} не найдена.[/red]")
+        job = store.get_job(job_id)
+        if job is None or force:
+            err.print("Работа не найдена или запрошено принудительное удаление; ничего не удалено.")
             raise typer.Exit(code=1)
-        if not yes and not typer.confirm(f"Удалить работу #{job_id} безвозвратно?"):
+        if not yes and not typer.confirm(f"Безвозвратно удалить работу #{job_id} и её журнал?"):
             raise typer.Exit(code=1)
-        from ..core import jobspace
-
-        report = jobspace.cleanup(store, job_id, force=force)
-        _print_cleanup(report)
-        if report.blocked or report.errors:
-            err.print("[red]Работа не удалена:[/red] уборка не закончена. --force — удалить копии с потерей правок.")
+        if not store.delete_job_without_resources(job_id, expected_uid=job.uid):
+            err.print("Работа изменилась, есть ресурсы или бронь рабочей копии. Запись сохранена.")
             raise typer.Exit(code=1)
-        store.delete_job(job_id)
-    console.print(f"[red]Работа #{job_id}[/red] удалена")
+    console.print(f"Запись работы #{job_id} удалена. Уборка не запускалась.")
 
 
 @job_app.command("reopen")
-def job_reopen(job_id: int = typer.Argument(..., help="ID работы.")) -> None:
-    """Переоткрыть закрытую работу (статус active). Рабочую копию заводит заново скилл."""
+def job_reopen(
+    job_id: int = typer.Argument(..., help="ID работы."),
+    lifecycle_token: str = typer.Option("", "--lifecycle-token", help="Токен из job show ID --json до согласования."),
+) -> None:
+    """Вернуть cancelled или paused в active. Завершённую (done) переоткрыть нельзя."""
     with _store() as store:
-        job = store.get_job(job_id)
-        if job is None:
-            err.print(f"[red]Работа #{job_id} не найдена.[/red]")
-            raise typer.Exit(code=1)
-        store.set_job_status(job_id, "active")
-        store.add_job_record(job_id, f"Работа переоткрыта (была {job.status})", kind="phase")
-    console.print(f"[green]Работа #{job_id}[/green] снова активна")
-
-
-def _print_cleanup(report) -> None:
-    head = "Будет убрано" if report.dry_run else "Убрано"
-    if report.removed:
-        console.print(f"[green]{head}:[/green]")
-        for line in report.removed:
-            console.print(f"  · {line}", markup=False, highlight=False)
-    if report.kept:
-        err.print("[yellow]Не тронуто:[/yellow]")
-        for line in report.kept:
-            err.print(f"  · {line}", markup=False, highlight=False)
-    for line in report.errors:
-        err.print(f"[red]Ошибка:[/red] {line}", highlight=False)
-    if not (report.removed or report.kept or report.errors):
-        console.print("[dim]Убирать нечего.[/dim]")
+        try:
+            was = store.reopen_job(job_id, lifecycle_token=lifecycle_token)
+        except ValueError as exc:
+            err.print(str(exc), markup=False, highlight=False)
+            raise typer.Exit(code=1) from exc
+    status = "уже активна" if was == "active" else "снова активна"
+    console.print(f"[green]Работа #{job_id}[/green] {status}")
 
 
 @job_app.command("worktree")
@@ -4394,10 +4402,11 @@ def job_worktree(
     base: str = typer.Option("", "--base", help="От чего создавать новую ветку (по умолчанию HEAD репозитория)."),
     low_disk_ok: bool = typer.Option(False, "--low-disk-ok",
                                      help="Создать, даже если места меньше мягкого порога (но больше жёсткого)."),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Пользователь подтвердил точное создание (для политики ask)."),
     as_json: bool = typer.Option(False, "--json", help="Вывести JSON."),
 ) -> None:
-    """Рабочая копия репозитория для работы (git worktree в папке jobs.dir). Есть — вернёт её."""
-    from ..core import jobspace
+    """Не более одной копии на работу. Точный повтор возвращает существующую копию."""
+    from ..core import gitops, jobspace
 
     with _store() as store:
         job = store.get_job(job_id)
@@ -4405,12 +4414,20 @@ def job_worktree(
             err.print(f"[red]Работа #{job_id} не найдена.[/red]")
             raise typer.Exit(code=1)
         try:
-            res = jobspace.add_worktree(store, job, repo, branch=branch, base=base, low_disk_ok=low_disk_ok)
+            res = jobspace.add_worktree(store, job, repo, branch=branch, base=base, low_disk_ok=low_disk_ok,
+                                        user_approved=yes)
+        except gitops.Blocked as exc:
+            blocked = exc.to_dict()
+            if exc.level == "ask":
+                blocked["retry"] = "после «да» повторите тот же вызов с --yes"
+            if as_json:
+                _emit_json(blocked)
+            else:
+                err.print(f"{exc.reason}\n{exc.ask_user}\n{blocked['retry']}", markup=False, highlight=False)
+            raise typer.Exit(code=1) from exc
         except jobspace.JobSpaceError as exc:
             err.print(f"[red]{exc}[/red]")
             raise typer.Exit(code=1)
-        if res.get("created"):
-            store.add_job_record(job_id, jobspace.worktree_note(res), kind="note")
     if as_json:
         _emit_json(res)
         return
@@ -4425,16 +4442,34 @@ def job_worktree_rebind(
     apply: bool = typer.Option(False, "--apply", help="Применить подтверждённое превью."),
     expected_branch: str = typer.Option("", "--expected-branch", help="Старая ветка из превью."),
     expected_head: str = typer.Option("", "--expected-head", help="Полный HEAD из превью."),
+    expected_state: str = typer.Option("", "--expected-state", help="Снимок состояния из превью."),
+    pr_id: Optional[int] = typer.Option(None, "--pr-id", help="Связанный открытый Bitbucket PR (обязателен для грязной копии)."),
+    pr_project: str = typer.Option("", "--pr-project", help="Проект целевого репозитория связанного PR."),
+    pr_repo: str = typer.Option("", "--pr-repo", help="Целевой репозиторий связанного PR."),
 ) -> None:
-    """Обновить ветку копии в журнале Jwu; без --apply только превью."""
+    """Обновить только привязку в Jwu; без --apply только превью."""
+    from contextlib import ExitStack
+
     from ..core import gitops
 
-    with _store() as store:
+    with _store() as store, ExitStack() as services:
+        svc = None
+
+        def pr_client():
+            nonlocal svc
+            ws = store.get_workspace(store.workspace_id)
+            if ws is None or ws.provider != "jira" or not ws.prs_enabled:
+                return None
+            if svc is None:
+                svc = services.enter_context(Service.builds_for_workspace(ws))
+            return svc.bitbucket
+
         try:
-            ctx = gitops.context(store, path)
+            ctx = gitops.context(store, path, register_policy=False)
             result = gitops.rebind_worktree(ctx, job_id, branch, dry_run=not apply,
                                            expected_branch=expected_branch, expected_head=expected_head,
-                                           user_approved=apply)
+                                           expected_state=expected_state, user_approved=apply, pr_id=pr_id,
+                                           pr_project=pr_project, pr_repo=pr_repo, pr_client=pr_client)
         except gitops.Blocked as exc:
             _emit_json(exc.to_dict())
             raise typer.Exit(code=1) from exc
@@ -4451,12 +4486,18 @@ def job_resource(
                              click_type=click.Choice(["container", "volume", "network", "image", "compose", "path", "worktree"])),
     ref: str = typer.Option(..., "--ref", "-r", help="Имя/id ресурса, имя compose-проекта или путь каталога."),
 ) -> None:
-    """Запомнить, что создала работа, — уборка при закрытии снесёт и это."""
+    """Записать ресурс в реестр работы. Закрытие не удаляет ресурсы."""
+    from ..core import jobspace
+
     with _store() as store:
         if store.get_job(job_id) is None:
             err.print(f"[red]Работа #{job_id} не найдена.[/red]")
             raise typer.Exit(code=1)
-        store.add_job_resource(job_id, kind, ref)
+        try:
+            jobspace.register_resource(store, job_id, kind, ref)
+        except jobspace.JobSpaceError as exc:
+            err.print(str(exc), markup=False)
+            raise typer.Exit(code=1) from exc
     console.print(f"Запомнил за работой #{job_id}: {kind} {ref}")
 
 
@@ -4553,28 +4594,126 @@ def job_push(job_id: int = typer.Argument(...), repo: str = typer.Option("", "--
     console.print(f"Запушено: {res['branch']}, {len(res['commits'])} коммит(ов).")
 
 
+def _local_report_command(action, job_id: int, *args) -> None:
+    from ..core import jobspace
+    from ..core.jobremoval import Keep
+    from ..core.store import JobWorktreeConflict
+
+    if not _WORKSPACE_ARG:
+        err.print("Укажите точный контур: jwu --workspace SLUG job report-start (или report-ready)")
+        raise typer.Exit(code=1)
+    try:
+        with _store() as store:
+            if store.get_workspace(store.workspace_id).slug != _WORKSPACE_ARG:
+                raise jobspace.JobSpaceError("Укажите точный slug в --workspace")
+            session = os.environ.get("JWU_SESSION_NAME", "").strip()
+            report = action(store, job_id, session, *args)
+    except (Keep, jobspace.JobSpaceError, JobWorktreeConflict, OSError) as exc:
+        err.print(str(exc), markup=False, highlight=False)
+        raise typer.Exit(code=1) from exc
+    _emit_json(report)
+
+
+@job_app.command("report-start")
+def job_report_start(
+    job_id: int,
+    purpose: str = typer.Option(..., "--kind", click_type=click.Choice(["test", "migration", "review", "stand"])),
+) -> None:
+    """Выделить новый приватный временный файл для отчёта этой работы (JSON)."""
+    from ..core import jobreports
+
+    _local_report_command(jobreports.start, job_id, purpose)
+
+
+@job_app.command("report-ready")
+def job_report_ready(
+    job_id: int,
+    resource_id: int,
+    record_id: list[int] = typer.Option(..., "--record-id", help="ID записи результата или доказательства; повторяется."),
+    finished: bool = typer.Option(False, "--finished", help="Отчёт больше не используется; нужные результаты и доказательства уже в журнале без секретов."),
+) -> None:
+    """Проверить записи работы и зафиксировать отчёт для точного превью уборки (JSON)."""
+    from ..core import jobreports
+
+    if not finished:
+        err.print("Зафиксируйте --finished только после завершения использования и сохранения результата в журнале.")
+        raise typer.Exit(code=1)
+    _local_report_command(jobreports.ready, job_id, resource_id, record_id)
+
+
 @job_app.command("cleanup")
 def job_cleanup(
     job_id: int = typer.Argument(..., help="ID работы."),
-    dry_run: bool = typer.Option(False, "--dry-run", help="Только показать, что будет убрано."),
-    force: bool = typer.Option(False, "--force", help="Удалить копии даже с незакоммиченным/незапушенным."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Предпросмотр (также по умолчанию)."),
+    resource_id: Optional[list[int]] = typer.Option(None, "--resource-id", help="ID ресурса для превью; повторяется."),
+    preview_token: str = typer.Option("", "--apply", help="Применить точное превью по токену."),
+    after_close: bool = typer.Option(False, "--after-close", help="Превью уборки через job done --cleanup-preview TOKEN."),
+    yes: bool = typer.Option(False, "--yes", help="Явное согласие, когда оно требуется политикой или превью."),
+    discard_local_changes: bool = typer.Option(False, "--discard-local-changes",
+        help="Подтвердить только показанный перечень локальных потерь; требует --apply TOKEN --yes."),
+    force: bool = typer.Option(False, "--force", hidden=True),
     as_json: bool = typer.Option(False, "--json", help="Вывести JSON."),
 ) -> None:
-    """Убрать всё, что создала работа: стенд (compose), контейнеры, вольюмы, сети, образы, кеш, копии."""
-    from ..core import jobspace
+    """Превью, удаление точной рабочей копии или отчёта, освобождение резерва порта.
 
-    with _store() as store:
-        if store.get_job(job_id) is None:
-            err.print(f"[red]Работа #{job_id} не найдена.[/red]")
-            raise typer.Exit(code=1)
-        report = jobspace.cleanup(store, job_id, dry_run=dry_run, force=force)
-        if not dry_run and report.removed:
-            store.add_job_record(job_id, "Уборка: " + "; ".join(report.removed)[:900], kind="note")
+    Перед удалением остановите писателей. Jwu повторяет обычные проверки Git,
+    путей и занятости; они не исключают внешнюю запись между проверкой и удалением.
+    """
+    from ..core import jobcleanup, jobspace
+
+    if not _WORKSPACE_ARG:
+        err.print("Укажите точный контур: jwu --workspace SLUG job cleanup ID.")
+        raise typer.Exit(code=1)
+    if (force or (preview_token and (dry_run or resource_id or after_close)) or (yes and not preview_token)
+            or (discard_local_changes and not (preview_token and yes))):
+        err.print("Используйте превью или --apply TOKEN. Для показанных локальных потерь: "
+                  "--apply TOKEN --yes --discard-local-changes. Без --force.")
+        raise typer.Exit(code=1)
+    # A direct invocation already has local OS access to the registry and files.
+    # This value only selects the recorded board role; never forward it from shared MCP.
+    session = os.environ.get("JWU_SESSION_NAME", "").strip()
+    try:
+        with _store() as store:
+            if store.get_workspace(store.workspace_id).slug != _WORKSPACE_ARG:
+                raise jobspace.JobSpaceError("Укажите точный slug в --workspace")
+            if preview_token:
+                report = jobcleanup.apply(store, job_id, session=session, preview_token=preview_token,
+                                          user_approved=yes, discard_local_changes=discard_local_changes)
+            else:
+                report = jobcleanup.preview(store, job_id, session=session, resource_ids=resource_id or None,
+                                            after_close=after_close)
+            report["workspace"] = _WORKSPACE_ARG
+    except jobspace.JobSpaceError as exc:
+        err.print(str(exc), markup=False, highlight=False)
+        raise typer.Exit(code=1) from exc
     if as_json:
-        _emit_json(report.to_dict())
+        _emit_json(report)
     else:
-        _print_cleanup(report)
-    if report.blocked or report.errors:
+        for group, title in (("planned", "Запланировано"), ("removed", "Убрано"),
+                             ("kept", "Оставлено или требует сверки")):
+            for item in report[group]:
+                detail = f": {item['reason']}" if "reason" in item else ""
+                if item.get("action") == "remove":
+                    detail = " (удаление на месте, ветка сохраняется)"
+                console.print(f"{title}: #{item['resource_id']} {item['kind']} {item['ref']}{detail}", markup=False)
+                if item.get("action") == "remove":
+                    identity = item["identity"]
+                    console.print(f"  {identity['repo']} · {identity['branch']} @ {identity['head']}", markup=False)
+                    console.print("  Остановите писателей: внешняя запись после проверки не исключена.", markup=False)
+                if item.get("file") and item.get("records"):
+                    refs = ", ".join(f"#{record}" for record in item["records"])
+                    console.print(f"  Файл {item['file']} и его каталог; результат в журнале: {refs}", markup=False)
+                if item.get("local_losses"):
+                    console.print("Будут потеряны (нужно отдельное согласие):", markup=False)
+                    for loss in item["local_losses"]:
+                        console.print(f"  {loss['path']!r}: {', '.join(loss['types'])}", markup=False)
+                elif item.get("requires_approval"):
+                    console.print("Git-политика требует явного согласия.", markup=False)
+        if report["preview_token"]:
+            console.print(f"Токен превью (10 мин): {report['preview_token']}", markup=False)
+        if not any(report[key] for key in ("planned", "removed", "kept")):
+            console.print("Нет зарегистрированных ресурсов для уборки.")
+    if preview_token and report["blocked"]:
         raise typer.Exit(code=1)
 
 
@@ -4605,7 +4744,7 @@ def disk_cmd(
             console.print(f"  docker {kind}: {size}", highlight=False)
         jobs = sorted({r["job_id"] for r in report.leftovers})
         if jobs:
-            console.print(f"[yellow]Не убрано у закрытых работ:[/yellow] {', '.join(f'#{j}' for j in jobs)} — jwu job cleanup <id>")
+            console.print(f"[yellow]Сохранённые ресурсы закрытых работ:[/yellow] {', '.join(f'#{j}' for j in jobs)}")
     if not report.ok:
         raise typer.Exit(code=3)
 
@@ -4646,7 +4785,7 @@ def workspace_setting(key: Optional[str] = typer.Argument(None, help="Имя н�
 
 
 _SWEEP_TITLES = {"closed_jobs": "Неубранное у закрытых работ", "orphan_docker": "Docker без живой работы",
-                 "orphan_worktrees": "Рабочие копии без живой работы", "temp": "Старые скачанные вложения",
+                 "orphan_worktrees": "Рабочие копии без живой работы", "temp": "Старые скачанные вложения (только отчёт)",
                  "dead_sessions": "Замолчавшие сессии", "dead_workers": "Упавшие воркеры"}
 
 
@@ -4911,7 +5050,7 @@ def git_policy_import(path: Path = typer.Argument(..., help="TOML-файл по�
 @git_policy_app.command("check")
 def git_policy_check(op: str = typer.Argument(..., help="Операция: " + ", ".join(
                          ("commit", "switch", "sync", "stash", "discard", "history", "push", "force_push",
-                          "delete_branch", "tag", "worktree"))),
+                          "delete_branch", "tag", "worktree", "worktree_create"))),
                      branch: str = typer.Option("", "--branch", "-b", help="Ветка (по умолчанию — текущая в папке)."),
                      repo: str = typer.Option("", "--repo", "-r", help="project/repo (по умолчанию — из папки)."),
                      where: str = typer.Option("", "--where", help="job | main (по умолчанию — по папке)."),
@@ -5168,9 +5307,9 @@ def git_hook_status() -> None:
 @app.command("sweep")
 def sweep_cmd(only: Optional[str] = typer.Option(None, "--only", help="Группы через запятую: " + ", ".join(_SWEEP_TITLES)),
               yes: bool = typer.Option(False, "--yes", "-y", help="Убрать без подтверждения."),
-              force: bool = typer.Option(False, "--force", help="Убрать и копии с незакоммиченным/незапушенным."),
+              force: bool = typer.Option(False, "--force", hidden=True),
               json_out: bool = typer.Option(False, "--json", help="Только показать, JSON.")) -> None:
-    """Уборка за всеми сессиями: стенды, копии, docker, вложения, замолчавшие сессии. Открытые работы не трогает."""
+    """Глобальная инвентаризация. Ресурсы, копии и временные каталоги — только отчёт."""
     from ..core import sweep
 
     with _store() as store:
@@ -5193,10 +5332,12 @@ def sweep_cmd(only: Optional[str] = typer.Option(None, "--only", help="Груп�
                 console.print(f"  {what}" + (f" — {extra}" if extra else ""), highlight=False)
         for k in plan["kept"]:
             console.print(f"[yellow]не трогаю[/yellow] {k.get('path') or '#' + str(k.get('job_id'))}: {k.get('why')}", highlight=False)
-        if not total and not (force and plan["kept"]):
+        if not total:
             console.print("Убирать нечего.")
             return
-        if not yes and not typer.confirm("Убрать это?"):
+        actionable = any(plan.get(g) for g in groups if g in sweep.GROUPS and g not in sweep.REPORT_ONLY)
+        prompt = "Освободить замолчавшие сессии и воркеров? Каталоги и ресурсы останутся."
+        if actionable and not yes and not typer.confirm(prompt):
             raise typer.Exit(code=1)
         res = sweep.apply(store, groups, force=force, plan=plan)
     for g, items in res["done"].items():

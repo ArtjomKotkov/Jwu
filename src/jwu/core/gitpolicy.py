@@ -39,12 +39,13 @@ if TYPE_CHECKING:
 
 LEVELS = ("allow", "ask", "grant", "deny")
 OPS = ("commit", "switch", "sync", "stash", "discard", "history",
-       "push", "force_push", "delete_branch", "tag", "worktree")
+       "push", "force_push", "delete_branch", "tag", "worktree", "worktree_create")
 OP_TITLES = {
     "commit": "коммит", "switch": "переключить/создать ветку", "sync": "подтянуть целевую ветку",
     "stash": "stash", "discard": "выкинуть несохранённое", "history": "переписать незапушенную историю",
     "push": "пуш", "force_push": "force-пуш", "delete_branch": "удалить ветку", "tag": "тег",
     "worktree": "убрать рабочую копию (worktree)",
+    "worktree_create": "создать рабочую копию (worktree_create)",
 }
 WHERE = ("any", "job", "main")
 SYNC_MODES = ("merge", "rebase")
@@ -53,7 +54,7 @@ GRANT_VIA = ("telegram", "cli")
 DEFAULT_OPS = {
     "commit": "allow", "switch": "allow", "sync": "allow", "stash": "allow",
     "discard": "ask", "history": "ask", "push": "ask", "force_push": "ask",
-    "delete_branch": "ask", "tag": "grant", "worktree": "ask",
+    "delete_branch": "ask", "tag": "grant", "worktree": "ask", "worktree_create": "ask",
 }
 DEFAULT_SETTINGS = {"guard": True, "sync": "merge", "backup_days": 14,
                     "grant_ttl": 600, "grant_via": ["telegram", "cli"], "grant_bind": "head",
@@ -394,8 +395,13 @@ def _rule_from_row(r) -> Rule:
 
 
 def load(store: "Store", workspace_id: Optional[int] = None) -> Policy:
-    ws = workspace_id or store.workspace_id
     ensure_schema(store.conn)
+    return load_existing(store, workspace_id)
+
+
+def load_existing(store: "Store", workspace_id: Optional[int] = None) -> Policy:
+    """Read migrated policy tables without DDL or an implicit transaction commit."""
+    ws = workspace_id or store.workspace_id
     row = store.conn.execute("SELECT * FROM git_policy WHERE workspace_id = ?", (ws,)).fetchone()
     if row is None:
         return default_policy(store, ws)
@@ -593,11 +599,15 @@ def expire_requests(store: "Store", policy: Optional[Policy] = None) -> int:
 def request_grant(store: "Store", *, remote: str, branch: str, op: str, head: str = "",
                   detail: str = "", job_id: Optional[int] = None) -> dict:
     """Запрос допуска (агент упёрся в ``grant``). Тот же открытый запрос не плодится."""
+    exact = op == "worktree_create"
+    if exact and (not head or not detail or job_id is None):
+        raise PolicyError("Допуск на создание копии требует точную работу, путь и исходный коммит")
     expire_requests(store)
     row = store.conn.execute(
         "SELECT * FROM git_grants WHERE workspace_id = ? AND remote = ? AND branch = ? AND op = ?"
-        " AND head_sha = ? AND status = 'requested' ORDER BY id DESC LIMIT 1",
-        (store.workspace_id, remote, branch, op, head)).fetchone()
+        " AND head_sha = ? AND status = 'requested'"
+        + (" AND detail = ? AND job_id = ?" if exact else "") + " ORDER BY id DESC LIMIT 1",
+        (store.workspace_id, remote, branch, op, head, *((detail, job_id) if exact else ()))).fetchone()
     if row is not None:
         return {**dict(row), "new": False}
     cur = store.conn.execute(
@@ -715,12 +725,14 @@ async def wait_grant(store: "Store", grant_id: int, timeout: int = GRANT_WAIT_MA
 def grant_direct(store: "Store", *, remote: str, branch: str, op: str, head: str = "", via: str = "cli",
                  policy: Optional[Policy] = None) -> dict:
     """Допуск без запроса агента — пользователь выдал заранее (``jwu git grant``)."""
+    if op == "worktree_create":
+        raise PolicyError("Нужен номер запроса на создание конкретной рабочей копии, а не допуск по ветке")
     req = request_grant(store, remote=remote, branch=branch, op=op, head=head, detail="выдан заранее")
     return answer_grant(store, int(req["id"]), allow=True, via=via, policy=policy)
 
 
 def available_grant(store: "Store", *, remote: str, branch: str, op: str, head: str = "",
-                    policy: Optional[Policy] = None) -> Optional[dict]:
+                    policy: Optional[Policy] = None, detail: str = "", job_id: Optional[int] = None) -> Optional[dict]:
     """Найти живой допуск, не расходуя его до проверки остальных веток операции."""
     policy = policy or load(store)
     ensure_schema(store.conn)
@@ -730,6 +742,12 @@ def available_grant(store: "Store", *, remote: str, branch: str, op: str, head: 
         " AND status = 'granted' AND expires_at > ? ORDER BY id DESC",
         (store.workspace_id, remote, branch, op, now)).fetchall()
     for row in rows:
+        if op == "worktree_create":
+            # A creation grant is for one checkout and start commit, not any use of the branch.
+            if (head and detail and job_id is not None
+                    and (row["head_sha"], row["detail"], row["job_id"]) == (head, detail, job_id)):
+                return dict(row)
+            continue
         if policy.grant_bind == "head" and row["head_sha"] and head and row["head_sha"] != head:
             continue
         if policy.grant_bind == "head" and row["head_sha"] and not head:
@@ -739,8 +757,9 @@ def available_grant(store: "Store", *, remote: str, branch: str, op: str, head: 
 
 
 def consume_grant(store: "Store", *, remote: str, branch: str, op: str, head: str = "",
-                  policy: Optional[Policy] = None) -> Optional[dict]:
-    row = available_grant(store, remote=remote, branch=branch, op=op, head=head, policy=policy)
+                  policy: Optional[Policy] = None, detail: str = "", job_id: Optional[int] = None) -> Optional[dict]:
+    row = available_grant(store, remote=remote, branch=branch, op=op, head=head, policy=policy,
+                          detail=detail, job_id=job_id)
     if row is None:
         return None
     now = _iso()

@@ -124,6 +124,25 @@ def test_import_merges_new_records_and_newer_status(tmp_path):
         dst.close()
 
 
+def test_import_does_not_replace_done_with_newer_status(tmp_path, monkeypatch):
+    from jwu.core import store as store_module
+
+    snapshot = tmp_path / "mem"
+    with Store(tmp_path / "src.db") as src, Store(tmp_path / "dst.db") as dst:
+        origin = src.create_job("TEST-1", "tracked")
+        memory.export_memory(src, snapshot)
+        memory.import_memory(dst, snapshot)
+        local, = dst.jobs_for_task("TEST-1")
+        dst.close_job(local.id, summary="finished", lifecycle_token=local.lifecycle_token)
+        before = dst.get_job(local.id)
+        monkeypatch.setattr(store_module, "_now", lambda: "2099-01-01T00:00:00+00:00")
+        src.set_job_status(origin.id, "paused")
+        memory.export_memory(src, snapshot)
+        assert memory.import_memory(dst, snapshot, dry_run=True).skipped["jobs"] == 1
+        assert memory.import_memory(dst, snapshot).skipped["jobs"] == 1
+        assert dst.get_job(local.id) == before
+
+
 def test_import_rejects_non_memory_dir(tmp_path):
     store = Store(tmp_path / "s.db")
     try:

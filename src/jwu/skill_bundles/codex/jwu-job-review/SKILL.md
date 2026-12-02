@@ -7,7 +7,7 @@ description: Use when the user wants to run a code review of current changes ins
 
 **Каждый круг, включая повторный, — весь дифф текущего кандидата против целевой ветки и проверка цели всего PR.** Для локальной работы без PR — весь дифф и все согласованные критерии задачи. Дай ревьюеру полный дифф и цель, последние правки — только дополнительный контекст. Сверь покрытие всех файлов, сведи части в один вердикт. Проверка одного сценария или непроверенный фрагмент не даёт зелёный свет. Риски для цели всего PR отражай в вердикте и перед публикацией, даже если их не внесла последняя правка. Соседние проблемы отдели; полный обзор не разрешает расширять план правок.
 
-> **Сначала правила воркспейса.** Ответа `jwu_workspace_current()` с `rules_md` нет в контексте
+> **Сначала правила воркспейса.** Проверенной привязки проекта и его правил нет в контексте
 > этой сессии (новая сессия, `/clear`, компакт) — сначала пройди **jwu-session-init**. Без правил
 > воркспейса не действуй: запреты (⛔) в них обязательны.
 
@@ -21,13 +21,12 @@ description: Use when the user wants to run a code review of current changes ins
 
 > **MCP-first.** Операции предпочитай MCP-инструментами jwu, bash `jwu …` — фолбэк:
 > `jwu task <KEY> --json` → `jwu_task(key)` · `jwu pr <id> --project <KEY> --repo <slug> --json` → `jwu_pr(pr_id, project, repo)` ·
-> `jwu job add …` → `jwu_job_add(job_id, text, kind, status)`.
+> `jwu job add …` → `jwu_job_add(job_id, text, kind, status, workspace=SLUG)`.
 > **Воркспейс = где лежит код.** jwu работает в контексте *воркспейса*: он определяется
-> автоматически по текущей папке, проверить — `jwu_workspace_current()`
-> (bash: `jwu workspace current --json`).
+> по проверенной папке проекта, а не по cwd общего MCP (см. **jwu-session-init**).
 >
 > **Код проекта лежит ИМЕННО в папках воркспейса.** Их список с тегами приходит сразу
-> в `jwu_workspace_current()` и в ответе `jwu_job_start()` (поля `paths` и `known_tags`),
+> в `jwu workspace current --json` в папке проекта и в ответе `jwu_job_start(workspace=SLUG)` (поля `paths` и `known_tags`),
 > отдельный вызов нужен только чтобы отфильтровать по тегу — `jwu_workspace_paths(tag=…)`
 > (bash: `jwu workspace paths`). Ищи и правь только в этих папках;
 > остальное на диске к задаче отношения не имеет. У папок есть **теги** («legacy-бэкенд»,
@@ -38,8 +37,8 @@ description: Use when the user wants to run a code review of current changes ins
 > **У воркспейса есть ПРАВИЛА** — то, что знает о проекте человек, но не знает код:
 > запреты (⛔ `constraint`), инструкции (`howto` — как поднять стенд, прогнать тесты),
 > соглашения (`convention` — ветки, формат коммита), грабли (`gotcha`), справка (`info`).
-> Правила приходят готовым текстом в поле `rules_md` — оно есть и в `jwu_workspace_current()`,
-> и в ответе `jwu_job_start()`. Общие правила там целиком, у правил конкретных
+> Правила приходят готовым текстом в поле `rules_md` — оно есть и в `jwu workspace current --json` в папке проекта,
+> и в ответе `jwu_job_start(workspace=SLUG)`. Общие правила там целиком, у правил конкретных
 > репозиториев — только заголовки. Как только понял, в какой папке правишь, возьми её
 > правила целиком: `jwu_rules(tag="legacy-бэкенд")` (bash: `jwu rules --tag legacy-бэкенд`).
 > **Записи `⛔ ЗАПРЕТ` обязательны к исполнению** и важнее твоего удобства: если правило
@@ -49,7 +48,7 @@ description: Use when the user wants to run a code review of current changes ins
 > `jwu_rule_add(title, text, kind, tag, user_approved=True)`
 > (bash: `jwu rule add "…" --kind constraint`).
 >
-> **Провайдер контура** (`provider` в ответе `jwu_workspace_current()`) говорит, откуда
+> **Провайдер контура** (`provider` в ответе `jwu workspace current --json` в папке проекта) говорит, откуда
 > берутся задачи и PR: `jira` (Jira + Bitbucket + Jenkins), `github` (Issues + PR + Actions)
 > или `local`. Инструменты одни и те же — меняется только формат ключа задачи: `PROJ-123`
 > у Jira, `dndeck#42` у GitHub. Если `provider=local` — инструменты задач **не вызывай**:
@@ -75,7 +74,7 @@ description: Use when the user wants to run a code review of current changes ins
 
 ## Правила воркспейса — часть контракта ревью
 
-Перед запуском субагента собери правила контура: общие уже в `jwu_workspace_current()`,
+Перед запуском субагента собери правила контура: общие уже в `jwu workspace current --json` в папке проекта,
 правила репозитория — `jwu_rules(tag="<тег папки>")`. **Передай их субагенту в промпте**
 отдельным блоком и попроси проверить диф на соответствие: нарушенный `constraint` — это
 блокер, расхождение с `convention` — замечание. Без этого ревьювер честно не увидит
@@ -187,7 +186,7 @@ description: Use when the user wants to run a code review of current changes ins
    шага нет.
 
 7. **Залогируй ревью в работу — это ОБЯЗАТЕЛЬНЫЙ шаг, не пропускать.**
-   Шапку `review` пиши через `jwu_job_add(job_id, text, kind="review", cwd=<рабочая копия>)`:
+   Шапку `review` пиши через `jwu_job_add(job_id, text, kind="review", cwd=<рабочая копия>, workspace=SLUG)`:
    с `cwd` к записи прикладывается коммит, и история ревью PR сверяет наш круг с внешним
    на том же коде. Все записи делаются через `jwu job add <JOB_ID> --kind <тип> "<текст>"` (см. также
    журнал работы, раздел «Журнал работы» в **jwu-start-job**).

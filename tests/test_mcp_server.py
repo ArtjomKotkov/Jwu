@@ -321,7 +321,7 @@ def test_job_start_carries_project_context(fresh_server, tmp_path, monkeypatch):
     """
     folder = _ws_with_rules(fresh_server, tmp_path, monkeypatch)
 
-    payload = _run(srv.jwu_job_start(title="правки"))
+    payload = _run(srv.jwu_job_start(title="правки", workspace=_run(srv.jwu_workspace_current())["slug"]))
     assert "Не пушить в develop" in payload["rules_md"]
     assert "[#legacy-бэкенд]" in payload["rules_md"]
     # структура: где лежит код и под каким тегом
@@ -345,7 +345,7 @@ def test_workspace_context_is_identical_everywhere(fresh_server, tmp_path, monke
     keys = ("paths", "known_tags", "rules_md")
 
     current = _run(srv.jwu_workspace_current())
-    job = _run(srv.jwu_job_start(title="правки"))
+    job = _run(srv.jwu_job_start(title="правки", workspace=_run(srv.jwu_workspace_current())["slug"]))
     monkeypatch.setattr(cli, "_WORKSPACE_ARG", None)
     monkeypatch.chdir(folder)
     from jwu.core.store import Store as _Store

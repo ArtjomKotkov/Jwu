@@ -7,7 +7,7 @@ description: Use when the user wants to understand why a CI build failed for a P
 
 Диагностика сборки не разрешает исправление. Если пользователь просит исправление, перейди к разделу «От анализа до первой правки» в **jwu-start-job**: согласуй объём работ и проверки до первой правки. Диагностика не разрешает sync, коммит или пуш; допуски git проверяй отдельно по этому же скиллу.
 
-> **Сначала правила воркспейса.** Ответа `jwu_workspace_current()` с `rules_md` нет в контексте
+> **Сначала правила воркспейса.** Проверенной привязки проекта и его правил нет в контексте
 > этой сессии (новая сессия, `/clear`, компакт) — сначала пройди **jwu-session-init**. Без правил
 > воркспейса не действуй: запреты (⛔) в них обязательны.
 
@@ -25,11 +25,10 @@ description: Use when the user wants to understand why a CI build failed for a P
 > вместо `jwu build …`. Команды `jwu builds/build … --json` в bash — **фолбэк**, если
 > MCP-сервер jwu не подключён.
 > **Воркспейс = где лежит код.** jwu работает в контексте *воркспейса*: он определяется
-> автоматически по текущей папке, проверить — `jwu_workspace_current()`
-> (bash: `jwu workspace current --json`).
+> по проверенной папке проекта, а не по cwd общего MCP (см. **jwu-session-init**).
 >
 > **Код проекта лежит ИМЕННО в папках воркспейса.** Их список с тегами приходит сразу
-> в `jwu_workspace_current()` и в ответе `jwu_job_start()` (поля `paths` и `known_tags`),
+> в `jwu workspace current --json` в папке проекта и в ответе `jwu_job_start(workspace=SLUG)` (поля `paths` и `known_tags`),
 > отдельный вызов нужен только чтобы отфильтровать по тегу — `jwu_workspace_paths(tag=…)`
 > (bash: `jwu workspace paths`). Ищи и правь только в этих папках;
 > остальное на диске к задаче отношения не имеет. У папок есть **теги** («legacy-бэкенд»,
@@ -40,8 +39,8 @@ description: Use when the user wants to understand why a CI build failed for a P
 > **У воркспейса есть ПРАВИЛА** — то, что знает о проекте человек, но не знает код:
 > запреты (⛔ `constraint`), инструкции (`howto` — как поднять стенд, прогнать тесты),
 > соглашения (`convention` — ветки, формат коммита), грабли (`gotcha`), справка (`info`).
-> Правила приходят готовым текстом в поле `rules_md` — оно есть и в `jwu_workspace_current()`,
-> и в ответе `jwu_job_start()`. Общие правила там целиком, у правил конкретных
+> Правила приходят готовым текстом в поле `rules_md` — оно есть и в `jwu workspace current --json` в папке проекта,
+> и в ответе `jwu_job_start(workspace=SLUG)`. Общие правила там целиком, у правил конкретных
 > репозиториев — только заголовки. Как только понял, в какой папке правишь, возьми её
 > правила целиком: `jwu_rules(tag="legacy-бэкенд")` (bash: `jwu rules --tag legacy-бэкенд`).
 > **Записи `⛔ ЗАПРЕТ` обязательны к исполнению** и важнее твоего удобства: если правило
@@ -51,7 +50,7 @@ description: Use when the user wants to understand why a CI build failed for a P
 > `jwu_rule_add(title, text, kind, tag, user_approved=True)`
 > (bash: `jwu rule add "…" --kind constraint`).
 >
-> **Провайдер контура** (`provider` в ответе `jwu_workspace_current()`) говорит, откуда
+> **Провайдер контура** (`provider` в ответе `jwu workspace current --json` в папке проекта) говорит, откуда
 > берутся задачи и PR: `jira` (Jira + Bitbucket + Jenkins), `github` (Issues + PR + Actions)
 > или `local`. Инструменты одни и те же — меняется только формат ключа задачи: `PROJ-123`
 > у Jira, `dndeck#42` у GitHub. Если `provider=local` — инструменты задач **не вызывай**:

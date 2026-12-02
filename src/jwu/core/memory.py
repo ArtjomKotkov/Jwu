@@ -369,7 +369,8 @@ def _import_jobs(store: "Store", jobs: list[dict], report: ImportReport) -> None
             changed = True
             if not report.dry_run:
                 store.link_job_pr(cur.id, int(link.get("pr_id", 0)), link.get("project", ""), link.get("repo", ""))
-        if raw.get("status") and raw["status"] != cur.status and raw.get("updated_at", "") > (cur.updated_at or ""):
+        if (cur.status != "done" and raw.get("status") and raw["status"] != cur.status
+                and raw.get("updated_at", "") > (cur.updated_at or "")):
             changed = True
             if not report.dry_run:
                 store.set_job_status(cur.id, raw["status"])

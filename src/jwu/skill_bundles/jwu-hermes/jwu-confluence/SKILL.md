@@ -5,7 +5,7 @@ description: "Поиск, чтение, создание и правка стр�
 
 # jwu: страницы Confluence
 
-Загрузи `skill_view(name="jwu-hermes/jwu-session-init")`; без проверенной привязки и правил пройди его. Требуй `source="cwd"`, непустой `slug` и совпадающий `cwd` из `jwu workspace current --json` с явным `terminal.workdir` проекта. Соблюдай ⛔ и правила тега. Ниже CLI-команды идут после `jwu --workspace <slug>` с тем же `workdir`. MCP необязателен: только если `jwu_workspace_current` подтверждает тот же `source`, `slug`, `cwd`; передавай `workspace=<slug>` в поддерживаемые вызовы. Если чтения не хватает, уточни через `clarify`, если доступен, иначе спроси в чате.
+Загрузи `skill_view(name="jwu-hermes/jwu-session-init")`; без проверенной привязки и правил пройди его. Требуй `source="cwd"`, непустой `slug` и совпадающий `cwd` из `jwu workspace current --json` с явным `terminal.workdir` проекта. Соблюдай ⛔ и правила тега. Ниже CLI-команды идут после `jwu --workspace <slug>` с тем же `workdir`. Для scoped-операций MCP используй проверенную привязку проекта из `jwu-session-init` и явный `workspace=<slug>`. Если чтения не хватает, уточни через `clarify`, если доступен, иначе спроси в чате.
 
 Читай без подтверждения; не меняй Confluence или локальную настройку молча. Удаления страниц в jwu нет — не ищи обхода, предложи правку или ручную работу в вебе.
 

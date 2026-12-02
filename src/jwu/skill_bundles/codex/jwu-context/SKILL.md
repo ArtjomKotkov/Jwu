@@ -5,7 +5,7 @@ description: Use when the user wants to know what is already known about a task,
 
 # jwu: контекст задачи / PR / ветки без разбора работ
 
-> **Сначала правила воркспейса.** Ответа `jwu_workspace_current()` с `rules_md` нет в контексте
+> **Сначала правила воркспейса.** Проверенной привязки проекта и его правил нет в контексте
 > этой сессии (новая сессия, `/clear`, компакт) — сначала пройди **jwu-session-init**. Без правил
 > воркспейса не действуй: запреты (⛔) в них обязательны.
 
@@ -50,8 +50,8 @@ description: Use when the user wants to know what is already known about a task,
 - Решение / грабли / todo → соответствующий kind, текст на 1–2 предложения, с причиной.
 - Что-то по ходу текущей работы → это журнал работы (`jwu job add`, раздел «Журнал работы» в jwu-start-job), не заметка: журнал
   работы и контекст сущности — разные вещи, не дублируй.
-- В конце сессии по работе — `jwu_job_handoff(job_id, save=True)` либо просто
-  `jwu_job_status(job_id, "done")`: выжимка уедет в контекст сама.
+- В конце сессии по работе — `jwu_job_handoff(job_id, save=True, workspace=SLUG)` либо просто
+  `jwu_job_status(job_id, "done", workspace=SLUG, lifecycle_token=TOKEN)` (TOKEN из `jwu_jobs` до согласия): выжимка уедет в контекст сама.
 
 ## Частые ошибки
 

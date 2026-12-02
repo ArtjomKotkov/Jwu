@@ -1,4 +1,5 @@
 import json
+import sqlite3
 
 from typer.testing import CliRunner
 
@@ -52,9 +53,58 @@ def test_job_lifecycle_cli(monkeypatch, tmp_path):
     res = runner.invoke(cli.app, ["jobs", "--task", "PROJ-399", "--json"])
     assert json.loads(res.stdout)[0]["id"] == job_id
 
-    assert runner.invoke(cli.app, ["job", "done", str(job_id)]).exit_code == 0
+    assert runner.invoke(cli.app, ["job", "done", str(job_id), "--lifecycle-token", payload["lifecycle_token"]]).exit_code == 0
     res = runner.invoke(cli.app, ["jobs", "--status", "active", "--json"])
     assert json.loads(res.stdout) == []
+
+
+def test_job_done_cli_rolls_back_and_retry_is_a_noop(monkeypatch, tmp_path):
+    _patch_store(monkeypatch, tmp_path)
+    with Store(tmp_path / "state.db") as store:
+        job = store.create_job("PROJ-399", "test close")
+        store.link_job_pr(job.id, 334, project="PROJ", repo="repo")
+        store.add_job_record(job.id, "implemented", kind="phase", status="done", branch="topic", commit="abc")
+        store.add_job_resource(job.id, "network", "test-only-network")
+        before = store.get_job(job.id)
+        resources = store.job_resources(job.id)
+        keys = ("PROJ-399", "PROJ/repo#334")
+        store.conn.execute("CREATE TRIGGER fail_close_pr_note AFTER INSERT ON notes WHEN NEW.key = 'PROJ/repo#334' "
+                           "BEGIN SELECT RAISE(FAIL, 'forced note failure'); END")
+
+        args = ["job", "done", str(job.id), "--summary", "  finished  ", "--lifecycle-token", job.lifecycle_token]
+        failed = runner.invoke(cli.app, args)
+        assert isinstance(failed.exception, sqlite3.IntegrityError)
+        assert store.get_job(job.id) == before
+        assert all(not store.get_notes(key) for key in keys)
+        assert store.job_resources(job.id) == resources
+
+        store.conn.execute("DROP TRIGGER fail_close_pr_note")
+        closed = runner.invoke(cli.app, args)
+        assert closed.exit_code == 0, closed.exception
+        after = store.get_job(job.id)
+        assert after.status == "done"
+        assert [r.text for r in after.records if r.kind == "summary"] == ["finished"]
+        notes = [store.get_notes(key) for key in keys]
+        for group in notes:
+            note, = group
+            assert "git: topic@abc" in note.text and "сделано: implemented" in note.text
+
+        repeated = runner.invoke(cli.app, args)
+        assert repeated.exit_code == 0 and "уже завершена" in repeated.stdout
+        assert store.get_job(job.id) == after
+        assert [store.get_notes(key) for key in keys] == notes
+        assert store.job_resources(job.id) == resources
+
+
+def test_job_done_cli_keeps_no_note_and_optional_summary(monkeypatch, tmp_path):
+    _patch_store(monkeypatch, tmp_path)
+    with Store(tmp_path / "state.db") as store:
+        job = store.create_job("PROJ-399")
+        result = runner.invoke(cli.app, ["job", "done", str(job.id), "--summary", "  ", "--no-note",
+                                         "--lifecycle-token", job.lifecycle_token])
+        assert result.exit_code == 0, result.exception
+        assert store.get_job(job.id).status == "done"
+        assert not store.get_job(job.id).records and not store.get_notes(job.task_key)
 
 
 def test_job_add_bug_kinds(monkeypatch, tmp_path):
@@ -140,17 +190,45 @@ def test_job_add_missing_exits_nonzero(monkeypatch, tmp_path):
 
 
 def test_job_cancel_and_delete_cli(monkeypatch, tmp_path):
+    from jwu.core import jobspace, sweep
+
+    def unexpected_cleanup(*args, **kwargs):
+        raise AssertionError("job delete must not run cleanup")
+
     _patch_store(monkeypatch, tmp_path)
+    monkeypatch.setattr(jobspace, "cleanup", unexpected_cleanup)
+    monkeypatch.setattr(sweep, "scan", unexpected_cleanup)
+    monkeypatch.setattr(sweep, "apply", unexpected_cleanup)
     jid = json.loads(runner.invoke(
         cli.app, ["job", "start", "WM-1", "--title", "dev", "--json"]).stdout)["id"]
+    untouched = tmp_path / "unregistered-file"
+    untouched.write_text("must remain")
+    with Store(tmp_path / "state.db") as store:
+        uid = store.job_uid(jid)
+        store.add_job_record(jid, "journal")
+        store.link_job_pr(jid, 42, project="P", repo="r")
+        peer = store.create_workspace("peer")
+        store.use_workspace(peer.id)
+        assert store.create_job("PEER-1").id == jid
 
     # закрыть как неактуальную → выпадает из active
     assert runner.invoke(cli.app, ["job", "cancel", str(jid)]).exit_code == 0
     assert json.loads(runner.invoke(cli.app, ["jobs", "--status", "active", "--json"]).stdout) == []
 
-    # удалить совсем
-    assert runner.invoke(cli.app, ["job", "delete", str(jid), "--yes"]).exit_code == 0
+    refused = runner.invoke(cli.app, ["job", "delete", str(jid)], input="n\n")
+    assert refused.exit_code == 1
+    assert runner.invoke(cli.app, ["job", "delete", str(jid), "--force", "--yes"]).exit_code == 1
+    assert runner.invoke(cli.app, ["job", "show", str(jid), "--json"]).exit_code == 0
+
+    deleted = runner.invoke(cli.app, ["job", "delete", str(jid), "--yes"])
+    assert deleted.exit_code == 0 and "Уборка не запускалась" in deleted.stdout
     assert runner.invoke(cli.app, ["job", "show", str(jid), "--json"]).exit_code == 1
+    assert untouched.read_text() == "must remain"
+    with Store(tmp_path / "state.db") as store:
+        assert not store.conn.execute("SELECT 1 FROM job_records WHERE job_id = ?", (uid,)).fetchone()
+        assert not store.jobs_for_pr(42)
+        store.use_workspace(peer.id)
+        assert store.get_job(jid).task_key == "PEER-1"
 
 
 def test_job_delete_missing_exits_nonzero(monkeypatch, tmp_path):
@@ -1256,3 +1334,26 @@ def test_workspace_setting_known_keys_only(tmp_path, monkeypatch):
     assert run("todo.build.required", "--unset").exit_code == 0
     assert "по умолчанию" in run("todo.build.required").output
     assert run("push.protected", "x").exit_code == 2          # теперь это политика git: jwu git policy
+
+
+def test_delete_refuses_job_with_registered_resource_or_pending_copy(monkeypatch, tmp_path):
+    _patch_store(monkeypatch, tmp_path)
+    with Store(tmp_path / "state.db") as store:
+        first = store.create_job("", "resource")
+        second = store.create_job("", "reservation")
+        third = store.create_job("", "cleanup in progress")
+        store.add_job_resource(first.id, "path", str(tmp_path / "retained"))
+        store.reserve_job_worktree(second.id, second.uid, str(tmp_path / "copy"), str(tmp_path / "repo"), "topic")
+        with store.conn:
+            store.conn.execute("INSERT INTO job_cleanup_reservations VALUES (?, ?, ?, ?, ?, ?, 'removing', ?)",
+                               (111, store.workspace_id, third.uid, "attempt", 1, 0, "{}"))
+    for job in (first, second, third):
+        assert runner.invoke(cli.app, ["job", "delete", str(job.id), "--yes"]).exit_code == 1
+    with Store(tmp_path / "state.db") as store:
+        # The TUI's Store entrypoint must not erase records and hide ownership either.
+        for job in (first, second, third):
+            store.delete_job(job.id)
+            assert store.get_job(job.id)
+        assert store.job_resources(first.id)
+        assert store.conn.execute("SELECT 1 FROM job_worktree_reservations WHERE job_id = ?", (second.uid,)).fetchone()
+        assert store.conn.execute("SELECT 1 FROM job_cleanup_reservations WHERE job_uid = ?", (third.uid,)).fetchone()

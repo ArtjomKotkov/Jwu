@@ -1135,6 +1135,7 @@ class Job(BaseModel):
     task_key: str = ""          # ключ Jira; пусто — работа без задачи Jira
     title: str = ""
     status: str = "active"      # active | done | paused
+    lifecycle_token: str = ""   # opaque version of this job's observed status
     created_at: str = ""
     updated_at: str = ""
     # Локальная фича как якорь работы (воркспейс без Jira). Взаимоисключимо с task_key.

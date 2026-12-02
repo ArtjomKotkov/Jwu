@@ -215,7 +215,7 @@ def test_worker_domain_skills_use_handoff_instead_of_requesting_archive():
 def test_worker_final_report_is_not_a_progress_message():
     handoff = (ENTRY / "references/hermes-worker-handoff.md").read_text()
     entry = (ENTRY / "SKILL.md").read_text()
-    assert 'До подтверждённого закрытия и уборки не отправляй `kind=report`' in handoff
+    assert 'До подтверждённого закрытия не отправляй `kind=report`' in handoff
     assert '`kind="text"`' in handoff.split('## Отчёт и архивирование')[1]
     assert 'не `report`' in entry
 
@@ -223,7 +223,7 @@ def test_worker_final_report_is_not_a_progress_message():
 def test_delegated_close_requires_user_decision_after_publication():
     close = (HERMES_SKILLS / "jwu-close-job/SKILL.md").read_text()
     queue = (HERMES_SKILLS / "jwu-review-queue/SKILL.md").read_text()
-    assert 'Закрыть работу №…, убрать её ресурсы и отправить итог оркестратору?' in close
+    assert 'Закрыть работу №… и отправить итог оркестратору?' in close
     assert 'отдельный вопрос о стандартном закрытии или уборке не нужен' not in close
     assert 'стандартное закрытие и безопасная уборка не требуют' not in queue
 

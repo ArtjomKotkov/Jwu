@@ -1,14 +1,12 @@
 """Рабочее место работы: свои git-копии, свой стенд, уборка и контроль свободного места.
 
-Работа, которая правит код, получает **рабочую копию** (git worktree) на каждый
-репозиторий — в общей папке воркспейса (настройка ``jobs.dir``), с номером работы в имени:
+Работа, которая правит код, получает не более одной **рабочей копии** (git worktree)
+суммарно — в общей папке воркспейса (настройка ``jobs.dir``), с номером работы в имени:
 ``<папка>/backend-job442-PROJ-1160``. Чистый анализ копию не заводит.
 
 Всё, что работа создаёт, запоминается в ``job_resources``: копии, docker-ресурсы, каталоги
-кеша. Docker-ресурсы стенда дополнительно помечаются ``jwu.job=<id>`` (а compose-проект
-называется ``jwu-job<id>``) — по метке уборка найдёт и то, что забыли записать, и не тронет
-чужое. Перед закрытием работы ``cleanup`` сносит стенд, контейнеры, вольюмы, сети, образы,
-кеш и копии. Копию с незакоммиченным или незапушенным — не трогает без ``force``.
+кеша. Docker-ресурсы стенда дополнительно помечаются jwu.job=<id>. Метка помогает инвентаризации,
+но не даёт права на удаление. Закрытие сохраняет ресурсы; точная уборка — в jobcleanup.
 
 Место на диске проверяется перед созданием копии и подъёмом стенда (``check_space``):
 docker и агент виснут на полном диске. Два порога: мягкий ``disk.min_free_gb`` (20 ГБ) —
@@ -19,12 +17,17 @@ docker и агент виснут на полном диске. Два поро�
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
+import sqlite3
 import subprocess
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Optional
+
+from . import linked_worktree, resource_paths
+from .store import JobWorktreeConflict
 
 if TYPE_CHECKING:
     from .models import Job
@@ -225,46 +228,182 @@ def _repo_root(path: str, runner: Runner) -> Path:
     code, out = runner(["git", "-C", str(Path(path).expanduser()), "rev-parse", "--show-toplevel"])
     if code != 0:
         raise JobSpaceError(f"не git-репозиторий: {path}")
-    return Path(out.splitlines()[-1].strip())
+    return Path(out).resolve()
+
+
+def _checked_worktree(path: Path, source: Path, branch: str, runner: Runner) -> linked_worktree.Identity:
+    try:
+        identity = linked_worktree.identify(runner, path, source=source)
+    except linked_worktree.WorktreeIdentityError as exc:
+        raise JobSpaceError(str(exc)) from exc
+    if identity.branch != branch:
+        raise JobSpaceError(f"Рабочая копия {path} не совпадает с зарегистрированными репозиторием и веткой")
+    return identity
+
+
+def _registered_copy(store: "Store", job_id: int) -> dict | None:
+    try:
+        return store.job_worktree(job_id)
+    except JobWorktreeConflict as exc:
+        raise JobSpaceError(str(exc)) from exc
+
+
+def _reuse_worktree(store: "Store", res: dict, path: Path, repo_root: Path, branch: str, runner: Runner) -> dict:
+    source, bound_branch = res["meta"]["repo"], res["meta"]["branch"]
+    if Path(res["ref"]).resolve() != path.resolve() or Path(source).resolve() != repo_root or bound_branch != branch:
+        raise JobSpaceError(f"У работы #{res['job_id']} уже есть другая рабочая копия: {res['ref']} ({source}, {bound_branch})")
+
+    def validate(current: dict | None) -> dict:
+        if current != res:
+            raise JobSpaceError("Регистрация рабочей копии изменилась; повтори проверку")
+        _checked_worktree(Path(res["ref"]), repo_root, branch, runner)
+        return res["meta"]
+
+    try:
+        store.register_job_worktree(res["job_id"], res["ref"], validate=validate)
+    except (JobWorktreeConflict, sqlite3.Error) as exc:
+        raise JobSpaceError(f"Не удалось подтвердить регистрацию рабочей копии: {exc}") from exc
+    return {**res, "created": False}
+
+
+def _require_workspace_repo(store: "Store", repo: Path) -> None:
+    for entry in store.workspace_paths(store.workspace_id):
+        try:
+            if resource_paths.canonical(entry.path) == repo:
+                return
+        except resource_paths.PathConflict:
+            continue
+    raise JobSpaceError("Исходный репозиторий рабочей копии не зарегистрирован в текущем воркспейсе")
+
+
+def register_resource(store: "Store", job_id: int, kind: str, ref: str, *, shared_mcp: bool = False,
+                      runner: Runner = _run) -> int:
+    try:
+        if kind != "worktree":
+            return store.add_job_resource(job_id, kind, ref)
+        # A shared MCP process cannot interpret a client's cwd or home directory.
+        path = resource_paths.canonical(ref) if shared_mcp else Path(ref).expanduser().absolute()
+        canonical_ref = str(path.resolve())
+    except (resource_paths.PathConflict, JobWorktreeConflict, sqlite3.Error, OSError, RuntimeError) as exc:
+        raise JobSpaceError(str(exc)) from exc
+
+    def validate(current: dict | None) -> dict:
+        if current is None:
+            identity = linked_worktree.identify(runner, path)
+            if str(identity.root) != canonical_ref:
+                raise JobSpaceError("Путь рабочей копии изменился; повтори проверку")
+            if shared_mcp:
+                _require_workspace_repo(store, identity.main)
+            return {"repo": str(identity.main), "branch": identity.branch}
+        registered, meta = current["ref"], current["meta"]
+        if path.is_symlink() or Path(registered).resolve() != path.resolve():
+            raise JobSpaceError(f"У работы #{job_id} уже есть рабочая копия {registered}")
+        identity = _checked_worktree(Path(registered), Path(meta["repo"]), meta["branch"], runner)
+        if shared_mcp:
+            _require_workspace_repo(store, identity.main)
+            if Path(meta["repo"]) != identity.main:
+                raise JobSpaceError("Реестр не подтверждает точный исходный репозиторий рабочей копии")
+        return meta
+
+    try:
+        return store.register_job_worktree(job_id, canonical_ref, validate=validate)
+    except (JobWorktreeConflict, linked_worktree.WorktreeIdentityError, sqlite3.Error) as exc:
+        raise JobSpaceError(str(exc)) from exc
 
 
 def add_worktree(store: "Store", job: "Job", repo: str, *, branch: str = "", base: str = "",
-                 low_disk_ok: bool = False, runner: Runner = _run) -> dict:
-    """Рабочая копия репозитория для работы. Уже есть — вернуть её.
+                 low_disk_ok: bool = False, user_approved: bool = False, shared_mcp: bool = False,
+                 runner: Runner = _run, notify: Callable[["Store", dict], bool] | None = None) -> dict:
+    """Единственная рабочая копия работы. Точное совпадение — вернуть её.
 
     ``branch`` — ветка копии: есть — берётся она, нет — создаётся от ``base``
     (по умолчанию HEAD основного репозитория). Пусто — ``job<id>-<якорь>``.
     ``low_disk_ok`` — пользователь разрешил создать копию ниже мягкого порога места;
     тогда в ответе ``low_disk`` — сколько было свободно.
     """
+    from . import gitops
+
+    current = _registered_copy(store, job.id)
     root_dir = jobs_dir(store, store.workspace_id)
     if root_dir is None:
         raise JobSpaceError("Папка для рабочих копий не задана: jwu workspace jobs-dir <путь>")
+    if shared_mcp:
+        try:
+            _require_workspace_repo(store, resource_paths.canonical(repo))
+        except resource_paths.PathConflict as exc:
+            raise JobSpaceError(str(exc)) from exc
     repo_root = _repo_root(repo, runner)
-    for res in store.job_resources(job.id):
-        if res["kind"] == "worktree" and res["meta"].get("repo") == str(repo_root) and Path(res["ref"]).exists():
-            return {**res, "created": False}
-    space = require_space(store, store.workspace_id, str(root_dir), low_disk_ok=low_disk_ok, runner=runner)
-    path = root_dir / worktree_name(repo_root, job)
+    if shared_mcp and repo_root != Path(repo):
+        raise JobSpaceError("Укажите канонический абсолютный корень исходного репозитория")
+    path = root_dir.resolve() / worktree_name(repo_root, job)
     branch = branch or _slug(f"job{job.id}" + (f"-{job.task_key or job.feature_key}" if (job.task_key or job.feature_key) else ""))
-    exists = runner(["git", "-C", str(repo_root), "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"])[0] == 0
-    if exists:
-        cmd = ["git", "-C", str(repo_root), "worktree", "add", str(path), branch]
+    if current is not None:
+        return _reuse_worktree(store, current, path, repo_root, branch, runner)
+    if path.exists() or path.is_symlink():
+        current = _registered_copy(store, job.id)
+        if current is not None:
+            return _reuse_worktree(store, current, path, repo_root, branch, runner)
+        try:
+            store.check_worktree_path(path)
+        except JobWorktreeConflict as exc:
+            raise JobSpaceError(str(exc)) from exc
+        raise JobSpaceError(f"Путь {path} уже занят, но рабочая копия не зарегистрирована; нужна ручная сверка.")
+    code, out = runner(["git", "-C", str(repo_root), "check-ref-format", "--branch", branch])
+    if code or out != branch:
+        raise JobSpaceError(f"Некорректная ветка рабочей копии: {branch}")
+    space = require_space(store, store.workspace_id, str(root_dir), low_disk_ok=low_disk_ok, runner=runner)
+    git = ["git", "-C", str(repo_root)]
+    local_ref, remote_ref = f"refs/heads/{branch}", f"refs/remotes/origin/{branch}"
+    code, start_head = runner([*git, "rev-parse", "--verify", "--quiet", local_ref])
+    if code == 0:
+        source_ref = local_ref
+        cmd = [*git, "worktree", "add", "--", str(path), branch]
     else:
-        remote = runner(["git", "-C", str(repo_root), "rev-parse", "--verify", "--quiet",
-                         f"refs/remotes/origin/{branch}"])[0] == 0
-        if remote:
-            cmd = ["git", "-C", str(repo_root), "worktree", "add", "--track", "-b", branch, str(path), f"origin/{branch}"]
+        code, start_head = runner([*git, "rev-parse", "--verify", "--quiet", remote_ref])
+        if code == 0:
+            source_ref = remote_ref
+            cmd = [*git, "worktree", "add", "--track", "-b", branch, "--", str(path), remote_ref]
         else:
-            cmd = ["git", "-C", str(repo_root), "worktree", "add", "-b", branch, str(path)] + ([base] if base else [])
+            source_ref = base or "HEAD"
+            code, start_head = runner([*git, "rev-parse", "--verify", "--end-of-options", f"{source_ref}^{{commit}}"])
+            if code:
+                raise JobSpaceError(f"Не найдена база рабочей копии: {source_ref}")
+            cmd = [*git, "worktree", "add", "-b", branch, "--", str(path), start_head]
+    if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", start_head):
+        raise JobSpaceError(f"Не удалось однозначно прочитать исходный коммит рабочей копии: {source_ref}")
+    try:
+        ctx = gitops.context(store, str(repo_root), runner=runner, notify=notify, register_policy=False)
+        ctx.head = start_head
+        ctx.job_id = job.id
+        detail = (f"работа #{job.id}: создать {str(path)!r} из {str(repo_root)!r}, "
+                  f"ветка {branch!r}, исходный ref {source_ref!r} ({start_head})")
+        gitops.gate(ctx, "worktree_create", branch=branch, user_approved=user_approved, detail=detail)
+    except (gitops.GitOpError, sqlite3.Error) as exc:
+        raise JobSpaceError(str(exc)) from exc
+    try:
+        current = store.reserve_job_worktree(job.id, job.uid, str(path), str(repo_root), branch)
+    except (JobWorktreeConflict, sqlite3.Error) as exc:
+        raise JobSpaceError(str(exc)) from exc
+    if current is not None:
+        return _reuse_worktree(store, current, path, repo_root, branch, runner)
+
+    # Once Git may have run, only a successful finalization releases the reservation.
+    # A failing hook, timeout or process/DB failure can leave a real checkout behind.
+    if os.path.lexists(path):
+        raise JobSpaceError(f"После резервации путь {path} оказался занят; резервация сохранена до ручной сверки.")
     code, out = runner(cmd)
     if code != 0:
-        raise JobSpaceError(f"git worktree add не вышел: {out[-400:]}")
-    rid = store.add_job_resource(job.id, "worktree", str(path), {"repo": str(repo_root), "branch": branch})
-    res = {"id": rid, "kind": "worktree", "ref": str(path),
+        raise JobSpaceError(f"git worktree add не вышел: {out[-400:]}. Резервация {path} сохранена до ручной сверки.")
+    res = {"kind": "worktree", "ref": str(path),
            "meta": {"repo": str(repo_root), "branch": branch}, "created": True}
     if space is not None and not space.ok:
         res["low_disk"] = space.summary()
+    try:
+        if _checked_worktree(path, repo_root, branch, runner).head != start_head:
+            raise JobSpaceError("Исходная ветка сдвинулась во время создания; нужна ручная сверка.")
+        res["id"] = store.finish_job_worktree(job.id, job.uid, str(path), str(repo_root), branch, note=worktree_note(res))
+    except (JobSpaceError, JobWorktreeConflict, sqlite3.Error) as exc:
+        raise JobSpaceError(f"Не удалось подтвердить или записать копию {path}; резервация сохранена: {exc}") from exc
     return res
 
 
@@ -292,18 +431,13 @@ def worktree_state(path: str, runner: Runner = _run) -> dict:
 # --------------------------------------------------------------------------- #
 
 def _job_worktree(store: "Store", job: "Job", repo: str = "") -> dict:
-    trees = [r for r in store.job_resources(job.id) if r["kind"] == "worktree"]
-    if repo:
-        want = repo.rstrip("/")
-        trees = [r for r in trees if want in (r["ref"].rstrip("/"), r["meta"].get("repo", "").rstrip("/"),
-                                              Path(r["meta"].get("repo", "")).name, Path(r["ref"]).name)]
-    if not trees:
+    tree = _registered_copy(store, job.id)
+    source = (tree["meta"].get("repo") or "") if tree else ""
+    if tree is None or (repo and repo.rstrip("/") not in (tree["ref"].rstrip("/"), source.rstrip("/"),
+                                                        Path(source).name, Path(tree["ref"]).name)):
         raise JobSpaceError(f"У работы #{job.id} нет рабочей копии" + (f" репозитория {repo}" if repo else "")
                             + " — пушит jwu только из копии работы (jwu_job_worktree)")
-    if len(trees) > 1:
-        names = ", ".join(Path(r["meta"].get("repo", r["ref"])).name for r in trees)
-        raise JobSpaceError(f"У работы несколько копий ({names}) — укажи repo")
-    return trees[0]
+    return tree
 
 
 def push_worktree(store: "Store", job: "Job", repo: str = "", *, dry_run: bool = False,
@@ -445,104 +579,17 @@ def _docker_ids(kind: str, job_id: int, runner: Runner) -> list[str]:
     return list(dict.fromkeys(ids))
 
 
-_DOCKER_RM = {"container": ["docker", "rm", "-f"], "volume": ["docker", "volume", "rm", "-f"],
-              "network": ["docker", "network", "rm"], "image": ["docker", "rmi", "-f"]}
-
-
-def cleanup(store: "Store", job_id: int, *, dry_run: bool = False, force: bool = False,
+def cleanup(store: "Store", job_id: int, *, dry_run: bool = True, force: bool = False,
             runner: Runner = _run, uid: Optional[int] = None) -> CleanupReport:
-    """Снести всё, что создала работа: стенд, контейнеры, вольюмы, сети, образы, кеш, копии.
-
-    Порядок: контейнеры → сети → вольюмы → образы (иначе занятое не удалится), потом
-    каталоги и рабочие копии. Копию с незакоммиченным/незапушенным не трогает без ``force``
-    — она попадает в ``kept`` с причиной. ``dry_run`` — только показать, что будет удалено.
-    """
-    report = CleanupReport(dry_run=dry_run)
-    # uid без номера — docker работы, которой уже нет (sweep: orphan_docker)
-    uid = uid if uid is not None else (store.job_uid(job_id) or 0)
-    resources = store.job_resources(job_id) if job_id else []
-    docker_ok = runner(["docker", "info", "--format", "{{.ServerVersion}}"])[0] == 0
-
-    def done(res_id: Optional[int], text: str) -> None:
-        report.removed.append(text)
-        if res_id is not None and not dry_run:
-            store.mark_job_resource_removed(res_id)
-
-    for res in [r for r in resources if r["kind"] == "compose"]:
-        if not docker_ok:
-            report.errors.append(f"compose {res['ref']}: docker недоступен")
-            continue
-        cmd = ["docker", "compose", "-p", res["ref"], "down", "-v", "--remove-orphans", "--rmi", "local"]
-        if dry_run:
-            done(None, f"compose {res['ref']}: down -v")
-            continue
-        code, out = runner(cmd)
-        if code == 0:
-            done(res["id"], f"compose {res['ref']}: остановлен и удалён")
-        else:
-            report.errors.append(f"compose {res['ref']}: {out[-200:]}")
-
-    if docker_ok:
+    """Legacy inventory for sweep; cannot apply implicit job- or label-wide cleanup."""
+    if not dry_run or force:
+        raise JobSpaceError("Массовая уборка ресурсов работы отключена; используйте точное превью job cleanup")
+    report = CleanupReport(dry_run=True)
+    for res in store.job_resources(job_id) if job_id else []:
+        report.kept.append(f"{res['kind']} {res['ref']}: запись #{res['id']}; sweep только показывает")
+    uid = uid if uid is not None else store.job_uid(job_id)
+    if not job_id and uid:
         for kind in ("container", "network", "volume", "image"):
-            ids = set(_docker_ids(kind, uid, runner)) if uid else set()
-            named = {r["ref"]: r for r in resources if r["kind"] == kind}
-            for ref in list(ids) + [n for n in named if n not in ids]:
-                if dry_run:
-                    done(None, f"{kind} {ref}")
-                    continue
-                code, out = runner(_DOCKER_RM[kind] + [ref])
-                gone = code == 0 or "No such" in out or "not found" in out.lower()
-                if gone:
-                    done(named[ref]["id"] if ref in named else None, f"{kind} {ref}")
-                else:
-                    report.errors.append(f"{kind} {ref}: {out[-200:]}")
-    elif any(r["kind"] in ("container", "volume", "network", "image") for r in resources):
-        report.errors.append("docker недоступен — docker-ресурсы не убраны")
-
-    for res in [r for r in resources if r["kind"] == "port"]:
-        done(res["id"], f"порт {res['ref']} ({res['meta'].get('name', '')})")
-
-    for res in [r for r in resources if r["kind"] == "path"]:
-        path = Path(res["ref"])
-        if dry_run:
-            done(None, f"каталог {path}")
-            continue
-        try:
-            if path.exists():
-                shutil.rmtree(path)
-            done(res["id"], f"каталог {path}")
-        except OSError as exc:
-            report.errors.append(f"каталог {path}: {exc}")
-
-    for res in [r for r in resources if r["kind"] == "worktree"]:
-        path, repo = res["ref"], res["meta"].get("repo", "")
-        state = worktree_state(path, runner)
-        if not state["exists"]:
-            done(res["id"], f"копия {path} (её уже нет)")
-            continue
-        reasons = []
-        if state["dirty"]:
-            reasons.append(f"незакоммичено файлов: {len(state['dirty'])}")
-        if state["unpushed"]:
-            reasons.append(f"незапушенных коммитов: {state['unpushed']}")
-        if reasons and not force:
-            report.kept.append(f"копия {path}: {', '.join(reasons)}")
-            continue
-        if dry_run:
-            done(None, f"копия {path}" + (f" (с потерей: {', '.join(reasons)})" if reasons else ""))
-            continue
-        from . import gitops
-
-        try:
-            gitops.release_claude_lock(repo or path, path, runner)
-        except gitops.GitOpError as exc:
-            report.errors.append(f"копия {exc}")
-            continue
-        cmd = ["git", "-C", repo or path, "worktree", "remove"] + (["--force"] if force else []) + [path]
-        code, out = runner(cmd)
-        if code == 0:
-            runner(["git", "-C", repo or path, "worktree", "prune"])
-            done(res["id"], f"копия {path}")
-        else:
-            report.errors.append(f"копия {path}: {out[-200:]}")
+            for ref in _docker_ids(kind, uid, runner):
+                report.kept.append(f"{kind} {ref}: метка работы не доказывает принадлежность; сохранён")
     return report

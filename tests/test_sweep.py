@@ -1,4 +1,4 @@
-"""Уборка за всеми сессиями: находит оставшееся, открытое не трогает, несохранённое — только с force."""
+"""Sweep reports resources without taking action on worktrees or Docker."""
 
 import json
 import os
@@ -6,7 +6,9 @@ import subprocess
 import time
 
 import pytest
+from typer.testing import CliRunner
 
+from jwu.cli import main as cli
 from jwu.core import jobspace, sweep, todo
 from jwu.core.store import Store
 
@@ -67,12 +69,61 @@ def test_scan_finds_orphans_and_keeps_open_and_unsaved(env):
     assert [i["path"] for i in plan["temp"]] == [str(old)]
 
     res = sweep.apply(store, sweep.GROUPS, runner=no_docker, plan=plan)
-    assert not res["errors"]
-    assert not (jobs / f"repo-job{closed.uid}-APP-2").exists() and not old.exists()
+    assert res["errors"] == ["orphan_worktrees: только отчёт, ресурсы сохранены", "temp: только отчёт, ресурсы сохранены"]
+    assert (jobs / f"repo-job{closed.uid}-APP-2").exists() and old.is_dir()
+    assert not res["done"]["temp"]
     assert (jobs / f"repo-job{open_job.uid}-APP-1").exists() and (jobs / "repo-job999-APP-9").exists()
 
     res = sweep.apply(store, ["orphan_worktrees"], force=True, runner=no_docker)
-    assert not (jobs / "repo-job999-APP-9").exists()
+    assert res["errors"] and (jobs / "repo-job999-APP-9").exists()
+
+
+def test_temp_plan_cannot_delete_resources_or_paths_registered_after_scan(env):
+    store, repo, tmp = env
+    root = sweep.temp_root().resolve()
+    root.mkdir()
+    paths = [root / name for name in ("path", "ancestor", "worktree", "reservation", "stale")]
+    plain, ancestor, copy, reserved, stale = paths
+    for path in (plain, ancestor, reserved, stale):
+        path.mkdir()
+    _tree(repo, copy, "temp-copy")
+    for path in paths:
+        (path / "keep").write_text("keep")
+        os.utime(path, (time.time() - 3 * 86400,) * 2)
+    jobs = [store.create_job(f"APP-{n}") for n in range(1, 6)]
+    store.add_job_resource(jobs[0].id, "path", str(plain))
+    store.add_job_resource(jobs[1].id, "path", str(ancestor / "nested"))
+    jobspace.register_resource(store, jobs[2].id, "worktree", str(copy))
+    store.reserve_job_worktree(jobs[3].id, jobs[3].uid, str(reserved), str(repo.resolve()), "pending")
+
+    plan = sweep.scan(store, runner=no_docker)
+    assert {item["path"] for item in plan["temp"]} == {str(p) for p in paths}
+    store.add_job_resource(jobs[4].id, "path", str(stale))
+    # Even a forged plan pointing above the temp root is only a report.
+    plan["temp"].append({"path": str(tmp)})
+    res = sweep.apply(store, ["temp"], force=True, runner=no_docker, plan=plan)
+    assert res == {"done": {"temp": []}, "errors": ["temp: только отчёт, ресурсы сохранены"]}
+    assert all((path / "keep").read_text() == "keep" for path in paths)
+    assert store.job_worktree(jobs[2].id)["ref"] == str(copy)
+    assert store.conn.execute("SELECT ref FROM job_worktree_reservations").fetchone()["ref"] == str(reserved)
+
+
+def test_temp_cli_reports_without_prompting_or_following_pr_symlink(env, monkeypatch):
+    store, _, tmp = env
+    root = sweep.temp_root()
+    old, external = root / "old", tmp / "outside" / "old-pr"
+    for path in (old, external):
+        path.mkdir(parents=True)
+        os.utime(path, (time.time() - 3 * 86400,) * 2)
+    (root / "pr").symlink_to(external.parent, target_is_directory=True)
+    plan = sweep.scan(store, runner=no_docker)
+    assert [item["path"] for item in plan["temp"]] == [str(old)]
+
+    monkeypatch.setattr(sweep, "scan", lambda _: plan)
+    monkeypatch.setattr(cli, "_store", lambda: Store(store.path, store.workspace_id))
+    result = CliRunner().invoke(cli.app, ["sweep", "--only", "temp"])
+    assert result.exit_code == 0 and "только отчёт" in result.output
+    assert old.is_dir() and external.is_dir()
 
 
 def test_dead_session_released_only_after_long_silence(env):

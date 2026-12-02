@@ -2,6 +2,9 @@
 
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Event
 
 import pytest
 
@@ -66,8 +69,8 @@ def test_remove_agent_tree_with_staged_changes(env):
         go.worktree_remove(store, str(path))
     assert e.value.level == "ask" and path.exists()
     res = go.worktree_remove(store, str(path), user_approved=True)
-    assert res["ok"] and not path.exists() and res["branch"] == "worktree-agent-abc" and res["branch_deleted"]
-    assert "worktree-agent-abc" not in sh(repo, "branch", "--list")
+    assert res["ok"] and not path.exists() and res["branch"] == "worktree-agent-abc" and not res["branch_deleted"]
+    assert res["branch_kept"] and "worktree-agent-abc" in sh(repo, "branch", "--list")
     assert "agent-abc" not in sh(repo, "worktree", "list")
     b = res["backup"]
     assert b["files"] == 3 and b["ref"].startswith(go.BACKUP_PREFIX) and "-worktree-agent-abc" in b["ref"]
@@ -103,7 +106,7 @@ def test_refuses_outside_allowed_places_and_non_worktrees(env):
         go.worktree_remove(store, str(plain), user_approved=True)
 
 
-def test_job_branch_needs_its_own_decision(env):
+def test_job_branch_is_left_for_a_separate_operation(env):
     from jwu.core import jobspace
 
     store, repo, tmp = env
@@ -113,19 +116,50 @@ def test_job_branch_needs_its_own_decision(env):
     pol = gp.ensure(store)
     pol.ops["worktree"] = "allow"
     gp.save(store, pol)
-    res = go.worktree_remove(store, str(path))                 # копия — allow, ветка задачи — ask
+    res = go.worktree_remove(store, str(path))
     assert res["ok"] and not path.exists() and not res["branch_deleted"]
-    assert res["branch_blocked"]["blocked"] == "ask" and "PROJ-7-fix" in sh(repo, "branch", "--list")
+    assert res["branch_kept"] and "PROJ-7-fix" in sh(repo, "branch", "--list")
 
 
-def test_prune_from_repo_root(env):
+def test_prune_from_repo_root_only_reports_and_does_not_lock_unrelated_writes(env):
     import shutil
 
     store, repo, _ = env
     path = agent_tree(repo, "agent-gone")
     shutil.rmtree(path)
-    res = go.worktree_remove(store, str(repo), user_approved=True)
-    assert res["ok"] and any("agent-gone" in p for p in res["pruned"])
+    before = sh(repo, "worktree", "list", "--porcelain")
+    assert str(path) in before
+    other = store.create_workspace("other", name="Other")
+    policy = gp.load(store)
+    policy.ops["worktree"] = "grant"
+    gp.save(store, policy)
+    entered, resume = Event(), Event()
+
+    def report():
+        with Store(store.path, store.workspace_id) as reader:
+            def runner(cmd):
+                assert not reader.conn.in_transaction
+                assert cmd[3:5] == ["worktree", "list"]
+                entered.set()
+                assert resume.wait(10)
+                return go._run(cmd)
+
+            return go.worktree_remove(reader, str(repo), runner=runner)
+
+    with ThreadPoolExecutor(max_workers=1) as pool, Store(store.path, other.id) as writer:
+        pending = pool.submit(report)
+        assert entered.wait(10)
+        try:
+            writer.conn.execute("PRAGMA busy_timeout=0")
+            assert writer.create_job("OTHER-1").id == 1
+        finally:
+            resume.set()
+        res = pending.result(timeout=10)
+
+    assert res["ok"] and res["report_only"] and res["prunable"] == [str(path)]
+    assert res["pruned"] == [] and res["removed"] is None
+    assert sh(repo, "worktree", "list", "--porcelain") == before
+    assert gp.pending_grants(store) == []
 
 
 def test_branch_delete_explains_busy_branch(env):
@@ -142,6 +176,12 @@ def test_hook_sends_worktree_to_tool(env, cmd):
     store, repo, tmp = env
     v = gg.check(cmd, str(repo), store, [str(tmp / "s.db")])
     assert not v.allow and "jwu_git_worktree_remove" in v.reason
+
+
+def test_hook_sends_plain_worktree_add_to_protected_create(env):
+    store, repo, tmp = env
+    verdict = gg.check("git worktree add -b topic copy", str(repo), store, [str(tmp / "s.db")])
+    assert not verdict.allow and "jwu_job_worktree" in verdict.reason
 
 
 def test_hook_lets_list_and_ignores_heredoc_data(env):
@@ -169,7 +209,7 @@ def test_hook_ignores_non_bash_tools(env, monkeypatch, capsys):
     assert capsys.readouterr().out == ""
 
 
-def test_sweep_finds_idle_agent_trees_and_removes_with_backup(env):
+def test_sweep_finds_idle_agent_trees_but_does_not_remove_them(env):
     store, repo, tmp = env
     path = agent_tree(repo, "agent-old")
     fresh = agent_tree(repo, "agent-fresh")
@@ -182,8 +222,8 @@ def test_sweep_finds_idle_agent_trees_and_removes_with_backup(env):
     assert not [i for i in plan_now["orphan_worktrees"] if i.get("kind") == "agent"]   # сейчас — живые
     plan["orphan_worktrees"] = [i for i in plan["orphan_worktrees"] if i["path"] == str(path)]
     res = sweep.apply(store, ["orphan_worktrees"], runner=runner, plan=plan)
-    assert not path.exists() and fresh.exists() and res["done"]["orphan_worktrees"][0].startswith(str(path))
-    assert any("-worktree-agent-old" in r for r in sh(repo, "for-each-ref", "refs/jwu/backup/").splitlines())
+    assert path.exists() and fresh.exists() and not res["done"]["orphan_worktrees"]
+    assert res["errors"] and not sh(repo, "for-each-ref", "refs/jwu/backup/")
 
 
 def test_cli_rule_with_worktree_op(env, monkeypatch):
@@ -238,7 +278,7 @@ def test_foreign_lock_refused_before_backup(env):
     assert not sh(repo, "for-each-ref", "refs/jwu/backup/")
 
 
-def test_job_cleanup_unlocks_claude_lock_only(env):
+def test_legacy_job_cleanup_never_unlocks_a_registered_worktree(env):
     from jwu.core import jobspace
 
     store, repo, tmp = env
@@ -251,8 +291,160 @@ def test_job_cleanup_unlocks_claude_lock_only(env):
     sh(repo, "worktree", "lock", "--reason", "claude agent agent-y (pid 1 start x)", str(ours))
     sh(repo, "worktree", "lock", "--reason", "держу", str(held))
     runner = lambda cmd: (1, "") if cmd[0] == "docker" else go._run(cmd)  # noqa: E731
-    rep = jobspace.cleanup(store, jobs[ours], force=True, runner=runner)
-    assert not ours.exists() and not rep.errors
-    rep = jobspace.cleanup(store, jobs[held], force=True, runner=runner)
-    assert held.exists() and go.tree_lock(str(repo), str(held)) == "держу"
-    assert any("не Claude Code" in e and "держу" in e for e in rep.errors)
+    for path in (ours, held):
+        with pytest.raises(go.GitOpError, match="Копия зарегистрирована"):
+            go.worktree_remove(store, str(path), user_approved=True, runner=runner)
+        rep = jobspace.cleanup(store, jobs[path], dry_run=True, runner=runner)
+        assert rep.kept and not rep.removed and path.exists()
+        with pytest.raises(jobspace.JobSpaceError, match="Массовая уборка"):
+            jobspace.cleanup(store, jobs[path], dry_run=False, force=True, runner=runner)
+    assert go.tree_lock(str(repo), str(held)) == "держу"
+    assert go.tree_lock(str(repo), str(ours)).startswith("claude agent")
+
+
+def test_exact_removal_allows_peer_writes_but_blocks_registration_of_the_same_path(env):
+    from jwu.core import jobspace
+
+    store, repo, tmp = env
+    path = agent_tree(repo)
+    unrelated = agent_tree(repo, "agent-peer")
+    alias = tmp / "alias"
+    alias.symlink_to(path.parent, target_is_directory=True)
+    workspace = store.create_workspace("peer")
+    checks = []
+
+    with Store(store.path, workspace.id) as peer:
+        peer.conn.execute("PRAGMA busy_timeout = 0")
+
+        def runner(cmd):
+            assert not store.conn.in_transaction, cmd
+            if cmd[3:] == ["add", "-A"]:
+                rows = peer.conn.execute("SELECT ref FROM worktree_removals").fetchall()
+                assert [row["ref"] for row in rows] == [str(path.resolve())]
+                job = peer.create_job("PEER-1")
+                with pytest.raises(jobspace.JobSpaceError, match="бронью удаления"):
+                    jobspace.register_resource(peer, job.id, "worktree", str(alias / path.name))
+                with pytest.raises(jobspace.JobSpaceError, match="бронью удаления"):
+                    jobspace.register_resource(peer, job.id, "path", str(path.resolve()))
+                rid = jobspace.register_resource(peer, job.id, "worktree", str(unrelated))
+                checks.append((job.id, rid))
+            return go._run(cmd)
+
+        assert go.worktree_remove(store, str(alias / path.name), user_approved=True, runner=runner)["ok"]
+        [(jid, rid)] = checks
+        assert peer.job_worktree(jid)["id"] == rid and unrelated.exists()
+        assert not path.exists() and not peer.conn.execute("SELECT 1 FROM worktree_removals").fetchone()
+
+
+@pytest.mark.parametrize("reported_success", [True, False])
+def test_exact_removal_keeps_reservation_when_git_and_disk_do_not_agree(env, reported_success):
+    store, repo, _ = env
+    path = agent_tree(repo)
+    remove = ["worktree", "remove", "--force", str(path.resolve())]
+
+    def runner(cmd):
+        if cmd[3:] == remove:
+            if reported_success:
+                return 0, ""  # no removal despite success
+            assert go._run(cmd)[0] == 0
+            return 124, "unknown result"  # removal took effect but was not confirmed
+        return go._run(cmd)
+
+    with pytest.raises(go.GitOpError, match="Не удалось подтвердить исход операции.*Не повторяйте"):
+        go.worktree_remove(store, str(path), user_approved=True, runner=runner)
+    assert path.exists() == reported_success
+    assert "worktree-agent-abc" in sh(repo, "branch", "--list")
+    assert sh(repo, "for-each-ref", "refs/jwu/backup/")
+    with Store(store.path, store.workspace_id) as observer:
+        row = observer.conn.execute("SELECT * FROM worktree_removals").fetchone()
+        assert row["ref"] == str(path.resolve()) and row["branch"] == "worktree-agent-abc" and row["head"]
+        with pytest.raises(go.GitOpError, match="бронью удаления"):
+            go.worktree_remove(observer, str(path), user_approved=True)
+        with pytest.raises(go.GitOpError, match="бронью удаления|резервация удаления"):
+            go.worktree_remove(observer, str(repo), user_approved=True)
+
+
+def test_exact_removal_releases_reservation_after_read_only_recheck_fails(env, monkeypatch):
+    store, repo, tmp = env
+    path = agent_tree(repo)
+    real_allowed_place = go.allowed_place
+
+    def allowed_place(*args):
+        # Simulate the workspace setting changing after the first check.
+        return not store.conn.execute("SELECT 1 FROM worktree_removals").fetchone() and real_allowed_place(*args)
+
+    monkeypatch.setattr(go, "allowed_place", allowed_place)
+    with pytest.raises(go.GitOpError, match="удаление не выполнено"):
+        go.worktree_remove(store, str(path), user_approved=True)
+    assert path.exists() and not (tmp / "backups").exists()
+    assert not store.conn.execute("SELECT 1 FROM worktree_removals").fetchone()
+
+
+def test_exact_removal_respects_a_path_owned_by_another_workspace(env):
+    store, repo, tmp = env
+    path = agent_tree(repo)
+    workspace = store.create_workspace("peer")
+    with Store(store.path, workspace.id) as peer:
+        job = peer.create_job("PEER-1")
+        peer.add_job_resource(job.id, "path", str(path.resolve()))
+        with pytest.raises(go.GitOpError, match="путём, зарегистрированным за работой"):
+            go.worktree_remove(store, str(path), user_approved=True)
+        assert path.exists() and not (tmp / "backups").exists()
+        assert not store.conn.execute("SELECT 1 FROM worktree_removals").fetchone()
+
+
+def test_exact_removal_detects_foreign_path_below_an_aliased_parent(env, monkeypatch):
+    store, repo, tmp = env
+    path = agent_tree(repo).resolve()
+    alias = tmp.resolve() / "alias-mount"
+    alias.mkdir()
+    # Simulate a bind mount without requiring Linux, privileges, or a real mount.
+    # Only the parent identity is shared: the other resource need not exist yet.
+    lstat = Path.lstat
+    parent_info = lstat(path.parent)
+    monkeypatch.setattr(Path, "lstat", lambda node: parent_info if node == alias else lstat(node))
+
+    workspace = store.create_workspace("peer")
+    with Store(store.path, workspace.id) as peer:
+        job = peer.create_job("PEER-1")
+        peer.add_job_resource(job.id, "path", str(alias / path.name / "protected"))
+        with pytest.raises(go.GitOpError, match="путём, зарегистрированным за работой"):
+            go.worktree_remove(store, str(path), user_approved=True)
+        assert path.exists() and not (tmp / "backups").exists()
+        assert not store.conn.execute("SELECT 1 FROM worktree_removals").fetchone()
+
+
+@pytest.mark.parametrize("branch", ["worktree-agent-abc", "PROJ-7-fix"])
+def test_exact_removal_keeps_ref_advanced_after_backup(env, branch):
+    store, repo, tmp = env
+    ref = f"refs/heads/{branch}"
+    path = (repo / ".claude" / "worktrees" / "advance").resolve()
+    sh(repo, "worktree", "add", "-b", branch, str(path))
+    old = sh(path, "rev-parse", "HEAD")
+    (path / "a.txt").write_text("needs backup\n")
+    new = sh(repo, "commit-tree", "-p", old, "-m", "advanced by another writer", "HEAD^{tree}")
+
+    def runner(cmd):
+        if cmd[3:] == ["worktree", "remove", "--force", str(path)]:
+            # The caller already checked checkout identity and prepared its backup.
+            sh(repo, "update-ref", ref, new, old)
+        return go._run(cmd)
+
+    res = go.worktree_remove(store, str(path), user_approved=True, runner=runner)
+    assert not path.exists() and res["backup"]["patch"] and (tmp / "backups").is_dir()
+    assert not res["branch_deleted"]
+    assert sh(repo, "rev-parse", ref) == new
+    assert res["branch_kept"]
+
+
+def test_exact_removal_never_runs_after_a_backup_error(env):
+    store, repo, _ = env
+    path = agent_tree(repo)
+
+    def runner(cmd):
+        assert cmd[3:5] != ["worktree", "remove"]
+        return (1, "index not saved") if cmd[3:] == ["add", "-A"] else go._run(cmd)
+
+    with pytest.raises(go.GitOpError, match="Не удалось подтвердить.*index not saved"):
+        go.worktree_remove(store, str(path), user_approved=True, runner=runner)
+    assert path.exists() and store.conn.execute("SELECT 1 FROM worktree_removals").fetchone()

@@ -5,7 +5,7 @@ description: Use when the user wants to actually LOG/track spent time into Jira'
 
 # jwu: трекинг времени в Jira (worklog)
 
-> **Сначала правила воркспейса.** Ответа `jwu_workspace_current()` с `rules_md` нет в контексте
+> **Сначала правила воркспейса.** Проверенной привязки проекта и его правил нет в контексте
 > этой сессии (новая сессия, `/clear`, компакт) — сначала пройди **jwu-session-init**. Без правил
 > воркспейса не действуй: запреты (⛔) в них обязательны.
 
@@ -26,11 +26,10 @@ description: Use when the user wants to actually LOG/track spent time into Jira'
 > запись — только после явного «да»). Сбор списка ревью (`jwu prs --mine-reviews --on`) и
 > проверка двойного трека (`jwu worklogs --on`) MCP-инструментов не имеют — остаются на bash.
 > **Воркспейс = где лежит код.** jwu работает в контексте *воркспейса*: он определяется
-> автоматически по текущей папке, проверить — `jwu_workspace_current()`
-> (bash: `jwu workspace current --json`).
+> по проверенной папке проекта, а не по cwd общего MCP (см. **jwu-session-init**).
 >
 > **Код проекта лежит ИМЕННО в папках воркспейса.** Их список с тегами приходит сразу
-> в `jwu_workspace_current()` и в ответе `jwu_job_start()` (поля `paths` и `known_tags`),
+> в `jwu workspace current --json` в папке проекта и в ответе `jwu_job_start(workspace=SLUG)` (поля `paths` и `known_tags`),
 > отдельный вызов нужен только чтобы отфильтровать по тегу — `jwu_workspace_paths(tag=…)`
 > (bash: `jwu workspace paths`). Ищи и правь только в этих папках;
 > остальное на диске к задаче отношения не имеет. У папок есть **теги** («legacy-бэкенд»,
@@ -41,8 +40,8 @@ description: Use when the user wants to actually LOG/track spent time into Jira'
 > **У воркспейса есть ПРАВИЛА** — то, что знает о проекте человек, но не знает код:
 > запреты (⛔ `constraint`), инструкции (`howto` — как поднять стенд, прогнать тесты),
 > соглашения (`convention` — ветки, формат коммита), грабли (`gotcha`), справка (`info`).
-> Правила приходят готовым текстом в поле `rules_md` — оно есть и в `jwu_workspace_current()`,
-> и в ответе `jwu_job_start()`. Общие правила там целиком, у правил конкретных
+> Правила приходят готовым текстом в поле `rules_md` — оно есть и в `jwu workspace current --json` в папке проекта,
+> и в ответе `jwu_job_start(workspace=SLUG)`. Общие правила там целиком, у правил конкретных
 > репозиториев — только заголовки. Как только понял, в какой папке правишь, возьми её
 > правила целиком: `jwu_rules(tag="legacy-бэкенд")` (bash: `jwu rules --tag legacy-бэкенд`).
 > **Записи `⛔ ЗАПРЕТ` обязательны к исполнению** и важнее твоего удобства: если правило
@@ -52,7 +51,7 @@ description: Use when the user wants to actually LOG/track spent time into Jira'
 > `jwu_rule_add(title, text, kind, tag, user_approved=True)`
 > (bash: `jwu rule add "…" --kind constraint`).
 >
-> **Провайдер контура** (`provider` в ответе `jwu_workspace_current()`) говорит, откуда
+> **Провайдер контура** (`provider` в ответе `jwu workspace current --json` в папке проекта) говорит, откуда
 > берутся задачи и PR: `jira` (Jira + Bitbucket + Jenkins), `github` (Issues + PR + Actions)
 > или `local`. Инструменты одни и те же — меняется только формат ключа задачи: `PROJ-123`
 > у Jira, `dndeck#42` у GitHub. Если `provider=local` — инструменты задач **не вызывай**:
@@ -75,7 +74,7 @@ description: Use when the user wants to actually LOG/track spent time into Jira'
    комментарий worklog. Дату можно передать аргументом (`/jwu-track-time 2026-05-21`), иначе
    сегодня. Источник — локальная БД jwu, без сети:
 
-   MCP: `jwu_jobs(on="2026-05-21")` (или `on="today"`); bash:
+   MCP: `jwu_jobs(on="2026-05-21", workspace=SLUG)` (или `on="today"`); bash:
 
    ```bash
    jwu jobs --on "${1:-today}" --json

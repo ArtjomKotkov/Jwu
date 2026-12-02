@@ -28,9 +28,9 @@ Jira/Support всё так же выполняется один раз на во
 сам (см. JiraClient._send), а сменившиеся креды подхватываются только через
 `jwu_auth_refresh` — после 401 зови его и повторяй вызов.
 
-Транспорт — stdio (запуск как подпроцесс Claude Code). Инструменты объявлены async,
-чтобы все обращения к клиентам и SQLite-хранилищу шли из одного потока event-loop
-(sqlite-соединение Store привязано к своему потоку — check_same_thread).
+Транспорт — stdio (запуск как подпроцесс Claude Code). Инструменты объявлены async:
+общие клиенты и SQLite-соединения используются только в потоке event-loop.
+Перепривязка выполняется в отдельном потоке со своими Store и клиентом Bitbucket.
 """
 
 from __future__ import annotations
@@ -40,6 +40,7 @@ import atexit
 import functools
 import json
 import os
+import subprocess
 import time
 from pathlib import Path
 from typing import Literal, Optional
@@ -191,6 +192,16 @@ def _store_only(workspace: Optional[str] = None) -> Store:
         except Exception:  # noqa: BLE001
             pass
     return store
+
+
+def _job_write_store(workspace: Optional[str]) -> Store:
+    """Shared MCP processes cannot infer the caller's workspace from their cwd."""
+    if not workspace or not workspace.strip():
+        raise ValueError("Для записи работы нужен явный workspace (slug)")
+    ws = _resolve(workspace)
+    if ws.slug != workspace:
+        raise ValueError("Укажите точный slug в workspace")
+    return _store_only(workspace)
 
 
 def _version() -> str:
@@ -1248,10 +1259,13 @@ async def jwu_git_worktree_remove(path: str, delete_branch: bool = True, user_ap
     или в каталоге работ jwu, иначе отказ. Несохранённое в копии — норма (субагент оставляет
     правки в индексе): перед удалением всё уходит в бэкап — патч (staged + unstaged +
     неотслеживаемое) в каталоге данных jwu и backup-ссылка refs/jwu/backup/…-worktree-<имя>,
-    хранятся backup_days. Потом worktree remove --force, prune и удаление ветки копии
-    (delete_branch): служебная worktree-* — вместе с копией, другая (ветка работы) — по своему
-    решению политики delete_branch. path = корень репозитория — только prune.
-    Под политикой, операция worktree (по умолчанию ask: user_approved после «да»). Ответ: что
+    хранятся backup_days. Резервация или регистрация за работой исключает это удаление;
+    для её копии используется отдельное превью job cleanup. Удаление отдельной допустимой
+    копии не запускает prune всего репозитория. Ветка сохраняется. Если передан delete_branch
+    и у копии была ветка, причина сохранения возвращается в branch_kept. Удаление папки не
+    разрешает менять историю PR. path = корень репозитория — только отчёт: report_only=True,
+    prunable (кандидаты по данным Git), pruned=[]; никакого удаления или допуска для чтения.
+    Удаление отдельной копии — политика worktree (по умолчанию ask: user_approved после «да»). Ответ: что
     удалено, ветка, backup {ref, patch, files, restore}; отказ — {blocked, ask_user, retry}."""
     import os
 
@@ -1328,15 +1342,11 @@ async def jwu_git_policy(path: str = "", workspace: Optional[str] = None) -> dic
 @mcp.tool()
 async def jwu_sweep(apply: bool = False, groups: Optional[list[str]] = None, force: bool = False,
                     user_approved: bool = False, workspace: Optional[str] = None) -> dict:
-    """Уборка за всеми сессиями (все воркспейсы). Без apply — только список по группам:
-    closed_jobs (неубранное у закрытых работ), orphan_docker (docker с меткой работы, а работы
-    нет или закрыта), orphan_worktrees (копии в каталоге работ без живой работы и копии субагентов .claude/worktrees/agent-* без изменений > 2 ч — их несохранённое уходит в бэкап), temp (скачанные
-    вложения старше суток), dead_sessions (сессии молчат > 2 ч: их работы — в паузу), dead_workers
-    (воркеры оркестратора, чей процесс умер без «готово»: работы — в паузу); kept —
-    что не тронется (незакоммиченное/незапушенное) и почему. Открытые работы не трогаются.
+    """Инвентаризация по всем контурам. closed_jobs, orphan_docker, orphan_worktrees и temp — только отчёт.
 
-    apply=True — убрать выбранные groups, только после «да» (user_approved=True). force=True —
-    убрать и копии из kept: несохранённое ПРОПАДЁТ — отдельное явное «да» на этот список."""
+    Уборка одной работы — jwu_job_cleanup. sweep может применить только административные
+    группы dead_sessions/dead_workers после отдельного согласия на них.
+    """
     from .core import sweep
 
     store = _store_only(workspace)
@@ -1977,6 +1987,7 @@ async def jwu_jobs(
     По умолчанию кратко: без журнала, с числом записей (records_count), последней записью
     (last) и итогом (summary). Журнал одной работы — jwu_job_handoff(id); full=True — журналы
     всех найденных (дорого: на работу бывает по 5–10 тыс. символов).
+    lifecycle_token — версия конкретной работы для закрытия или возобновления, сохраняйте до подтверждения. Done не переоткрывается.
 
     feature — id или ключ локальной фичи (HOMEJWU-1); нужен там, где Jira не подключена.
     on — YYYY-MM-DD («today» — сегодня): работы с записями за этот день по МЕСТНОМУ времени
@@ -2658,7 +2669,7 @@ async def jwu_job_start(
     Якорь: ключ задачи Jira (task_key) ЛИБО локальная фича (feature — id или ключ).
     Без обоих работа заводится без якоря — тогда обязателен title. step — шаг плана
     («PLAN-3/4а»), который делает эта работа: работа привяжется к нему (plan_step в ответе)."""
-    store = _store_only(workspace)
+    store = _job_write_store(workspace)
     if step:
         from .core import plans as plans_mod
 
@@ -2695,6 +2706,56 @@ async def jwu_job_start(
     return _with_version(_stamp(payload, _resolve(workspace)))
 
 
+def _journal_git(cmd: list[str]) -> tuple[int, str]:
+    from .core import bounded_process
+
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env.update(GIT_OPTIONAL_LOCKS="0", GIT_NO_LAZY_FETCH="1", GIT_NO_REPLACE_OBJECTS="1",
+               GIT_TERMINAL_PROMPT="0")
+    try:
+        code, stdout, stderr = bounded_process.run(cmd, env=env)
+    except (OSError, subprocess.TimeoutExpired):
+        return 2, ""
+    return (2 if stderr else code), os.fsdecode(stdout)
+
+
+def _journal_rebase_branch(admin: Path, branch: str) -> bool:
+    """During a real rebase, Git records the named branch in its per-copy state."""
+    states = [p for p in (admin / "rebase-merge", admin / "rebase-apply") if p.exists() or p.is_symlink()]
+    if len(states) != 1:
+        return False
+    state = states[0]
+    files = [state / name for name in ("head-name", "onto", "orig-head")]
+    if (state.is_symlink() or not state.is_dir()
+            or any(p.is_symlink() or not p.is_file() for p in files)
+            or (state.name == "rebase-apply" and not (state / "rebasing").is_file())):
+        return False
+    expected = os.fsencode(f"refs/heads/{branch}\n")
+    try:
+        with files[0].open("rb") as fd:
+            return fd.read(len(expected) + 1) == expected
+    except OSError:
+        return False
+
+
+def _journal_checkout_state(path: Path, copy: dict) -> tuple[str, str]:
+    from .core import linked_worktree
+
+    registered = Path(copy["ref"])
+    if path.is_symlink() or path.resolve() != registered.resolve():
+        raise ValueError("cwd не является корнем зарегистрированной рабочей копии этой работы")
+    source, expected_branch = Path(copy["meta"]["repo"]), copy["meta"]["branch"]
+    identity = linked_worktree.identify(_journal_git, registered, source=source, detached=True)
+    if identity.main != source.resolve():
+        raise ValueError("cwd не связан с основным репозиторием этой работы")
+    if identity.branch != expected_branch and (
+        identity.branch or not _journal_rebase_branch(identity.admin, expected_branch)
+    ):
+        raise ValueError("cwd не подтверждает зарегистрированную ветку этой работы")
+    # Do not present a rebase's detached HEAD as an attached branch.
+    return identity.branch, identity.head[:12]
+
+
 @mcp.tool()
 async def jwu_job_add(
     job_id: int,
@@ -2711,20 +2772,44 @@ async def jwu_job_add(
     summary — одна строка простыми словами, что сделано за шаг («перенёс правку в 10.8,
     починил тесты»): без хешей, путей и номеров сборок. Её показывает сводка дня в Telegram
     и берёт трекинг времени — ставь в конце каждого законченного куска работы.
-    К записи прикладываются ветка и коммит HEAD репозитория в cwd (по умолчанию —
-    папка процесса; передай cwd, если правишь в другой папке воркспейса). Читается из
-    .git, в git ничего не пишется.
+    К записи прикладываются ветка и коммит HEAD только при явно переданном cwd.
+    Для выделенной копии проверяются связь с основным репозиторием и ветка. При rebase этой
+    ветки с detached HEAD записывается только коммит. В Git ничего не пишется.
 
-    workspace — воркспейс jwu; по умолчанию определяется по рабочей папке (текущий
-    можно узнать через jwu_workspace_current).
+    workspace — явно проверенный slug работы, не рабочая папка MCP-сервера.
     """
+    from .core.todo import SESSION_MARK
+
+    if kind == "note" and text.startswith(SESSION_MARK):
+        raise ValueError("Метка владельца записывается только при штатном взятии работы")
     if kind not in JOB_RECORD_KINDS:
         raise ValueError(f"Недопустимый kind {kind!r}. Допустимо: {', '.join(JOB_RECORD_KINDS)}")
-    store = _store_only(workspace)
-    if store.get_job(job_id) is None:
+    store = _job_write_store(workspace)
+    uid = store.job_uid(job_id)
+    if uid is None:
         raise ValueError(f"Работа #{job_id} не найдена")
-    branch, commit = gitinfo.head_state(cwd or Path.cwd())
-    rec = store.add_job_record(job_id, text, kind=kind, status=status, branch=branch, commit=commit)
+    branch, commit = "", ""
+    copy = None
+    if cwd is not None:
+        path = Path(cwd)
+        if not path.is_absolute() or not path.is_dir():
+            raise ValueError("cwd должен быть существующим абсолютным путём")
+        # Only a genuinely empty slot may fall back to workspace roots.
+        # Pending or ambiguous slots raise before reading Git.
+        copy = store.job_worktree(job_id)
+        if copy is not None:
+            branch, commit = _journal_checkout_state(path, copy)
+        else:
+            root = path.resolve()
+            allowed = store.workspace_paths(store.workspace_id)
+            if root not in {Path(p.path).resolve() for p in allowed} or gitinfo.find_repo_root(root) != root:
+                raise ValueError("cwd не является подтверждённым корнем репозитория этой работы")
+            branch, commit = gitinfo.head_state(root)
+    # Do not hold the writer lock over Git; recheck the job and slot before inserting.
+    with store.job_write():
+        if store.job_uid(job_id) != uid or (cwd is not None and store.job_worktree(job_id) != copy):
+            raise ValueError(f"Работа #{job_id} или её рабочая копия изменилась; повторите проверку")
+        rec = store._insert_job_record(job_id, text, kind=kind, status=status, branch=branch, commit=commit)
     return _stamp(rec.model_dump(), _resolve(workspace))
 
 
@@ -2757,21 +2842,21 @@ async def jwu_job_handoff(
         except Exception:  # noqa: BLE001 — нет доступов: соберём из памяти
             svc = None
     data = handoff.collect(store, job, svc=svc, offline=offline or svc is None)
-    saved = handoff.save_context_notes(store, data) if save else []
-    return _stamp({
+    payload = _stamp({
         "job_id": job.id, "anchor": job.anchor, "branch": data.branch, "commit": data.commit,
-        "context_notes": saved,
         "issue_source": data.issue_source,
         "open_tasks": [t.model_dump() for p in data.prs for t in p.open_tasks],
         "markdown": handoff.render(data),
     }, _resolve(workspace))
+    payload["context_notes"] = store.save_job_handoff(data) if save else []
+    return payload
 
 
 @mcp.tool()
 async def jwu_job_link(job_id: int, pr: int, project: str = "", repo: str = "",
                        workspace: Optional[str] = None) -> dict:
     """Привязать PR к работе (project — ключ проекта Bitbucket, repo — slug)."""
-    store = _store_only(workspace)
+    store = _job_write_store(workspace)
     if store.get_job(job_id) is None:
         raise ValueError(f"Работа #{job_id} не найдена")
     store.link_job_pr(job_id, pr, project=project, repo=repo)
@@ -2780,128 +2865,181 @@ async def jwu_job_link(job_id: int, pr: int, project: str = "", repo: str = "",
 
 
 @mcp.tool()
-async def jwu_job_status(job_id: int, status: str, workspace: Optional[str] = None) -> dict:
-    """Сменить статус работы: active | done | paused | cancelled."""
+async def jwu_job_status(job_id: int, status: str, workspace: Optional[str] = None,
+                         lifecycle_token: str = "") -> dict:
+    """Сменить статус работы: active | done | paused | cancelled. Done — конечный статус. Для active и done нужен исходный lifecycle_token из jwu_jobs."""
     if status not in _JOB_STATUSES:
         raise ValueError(f"Недопустимый статус {status!r}. Допустимо: {', '.join(_JOB_STATUSES)}")
-    store = _store_only(workspace)
-    if store.get_job(job_id) is None:
-        raise ValueError(f"Работа #{job_id} не найдена")
-    store.set_job_status(job_id, status)
+    store = _job_write_store(workspace)
     keys: list[str] = []
+    already_closed = False
     if status == "done":
-        # выжимка работы уезжает заметкой-контекстом на задачу и её PR
-        job = store.get_job(job_id)
-        keys = handoff.save_context_notes(store, handoff.collect(store, job, offline=True))
-    return _stamp({"ok": True, "job_id": job_id, "status": status, "context_notes": keys},
-                  _resolve(workspace))
+        already_closed, keys = store.close_job(job_id, lifecycle_token=lifecycle_token)
+    elif status == "active":
+        store.set_job_status(job_id, status, lifecycle_token=lifecycle_token)
+    else:
+        if store.get_job(job_id) is None:
+            raise ValueError(f"Работа #{job_id} не найдена")
+        store.set_job_status(job_id, status)
+    payload = {"ok": True, "job_id": job_id, "status": status, "context_notes": keys}
+    if already_closed:
+        payload["already_closed"] = True
+    return _stamp(payload, _resolve(workspace))
 
 
 
 @mcp.tool()
-async def jwu_job_close(job_id: int, summary: str, cleanup: bool = True,
-                        workspace: Optional[str] = None) -> dict:
-    """Закрыть работу: уборка → итог summary → статус done (+ выжимка заметкой на задачу и PR).
+async def jwu_job_close(job_id: int, summary: str, cleanup: bool = False,
+                        workspace: Optional[str] = None, cleanup_preview_token: str = "",
+                        lifecycle_token: str = "") -> dict:
+    """Закрыть работу в явно указанном workspace, сохранив ресурсы. Уборка — только по отдельному выбору.
 
-    summary — ОБЯЗАТЕЛЕН: одна строка простыми словами, что сделано («перенёс правку в
-    10.8 и починил тесты») — её берёт трекинг времени. cleanup=True — сначала убрать всё,
-    что создала работа (стенд, контейнеры, вольюмы, сети, образы, кеш, рабочие копии).
-    Копия с незакоммиченным/незапушенным не удаляется: тогда работа НЕ закрывается, в ответе
-    blocked=True и что мешает — разберись с пользователем (закоммить/запушь/подтверди потерю
-    → jwu_job_cleanup(force=True)) и вызови снова.
+    summary — одна строка для трекинга. cleanup=True для активной работы отклоняется:
+    точная уборка выполняется отдельно в доверенном локальном CLI.
+    Для обычного закрытия передайте lifecycle_token из снимка jwu_jobs до согласования.
+    При потере ответа повторите исходный запрос с тем же токеном. already_closed сообщает
+    только о существующем статусе done: итог, журнал и заметки этим вызовом не менялись.
+    cleanup_preview_token в MCP отклоняется: клиент не аутентифицирован как владелец.
+    Закрытие с локальным превью --after-close поддерживается только в локальном CLI.
     """
-    from .core import jobspace
+    from .core.jobspace import JobSpaceError
 
     if not summary.strip():
         raise ValueError("summary обязателен: одна строка простыми словами, что сделано")
-    store = _store_only(workspace)
-    if store.get_job(job_id) is None:
-        raise ValueError(f"Работа #{job_id} не найдена")
-    report = jobspace.cleanup(store, job_id) if cleanup else None
-    if report is not None and (report.blocked or report.errors):
-        return _stamp({"ok": False, "job_id": job_id, "closed": False, "cleanup": report.to_dict()},
-                      _resolve(workspace))
-    if report is not None and report.removed:
-        store.add_job_record(job_id, "Уборка: " + "; ".join(report.removed)[:900], kind="note")
-    store.add_job_record(job_id, summary.strip(), kind="summary")
-    store.set_job_status(job_id, "done")
-    job = store.get_job(job_id)
-    keys = handoff.save_context_notes(store, handoff.collect(store, job, offline=True))
-    return _stamp({"ok": True, "job_id": job_id, "closed": True, "context_notes": keys,
-                   "cleanup": report.to_dict() if report else None}, _resolve(workspace))
+    if cleanup_preview_token:
+        raise ValueError(_MCP_CLEANUP_OWNER_REQUIRED)
+    store = _job_write_store(workspace)
+    if cleanup:
+        job = store.get_job(job_id)
+        if job is None:
+            raise ValueError(f"Работа #{job_id} не найдена")
+        if job.status != "done":
+            raise ValueError("Закрытие сохраняет ресурсы; jwu_job_cleanup показывает инвентарь, уборка — в локальном CLI")
+        already_closed, keys = True, []
+    else:
+        try:
+            already_closed, keys = store.close_job(job_id, summary=summary, lifecycle_token=lifecycle_token)
+        except JobSpaceError as exc:
+            raise ValueError(str(exc)) from exc
+    payload = {"ok": True, "job_id": job_id, "closed": True, "context_notes": keys, "cleanup": None}
+    if already_closed:
+        payload["already_closed"] = True
+    return _stamp(payload, _resolve(workspace))
 
 
 @mcp.tool()
-async def jwu_job_reopen(job_id: int, workspace: Optional[str] = None) -> dict:
-    """Переоткрыть закрытую работу (done/cancelled/paused → active)."""
-    store = _store_only(workspace)
-    job = store.get_job(job_id)
-    if job is None:
-        raise ValueError(f"Работа #{job_id} не найдена")
-    store.set_job_status(job_id, "active")
-    store.add_job_record(job_id, f"Работа переоткрыта (была {job.status})", kind="phase")
-    return _stamp({"ok": True, "job_id": job_id, "was": job.status}, _resolve(workspace))
+async def jwu_job_reopen(job_id: int, workspace: Optional[str] = None, lifecycle_token: str = "") -> dict:
+    """Вернуть cancelled или paused в active с исходным lifecycle_token из jwu_jobs. Done переоткрыть нельзя. Повтор с тем же токеном не дописывает журнал."""
+    store = _job_write_store(workspace)
+    was = store.reopen_job(job_id, lifecycle_token=lifecycle_token)
+    return _stamp({"ok": True, "job_id": job_id, "was": was}, _resolve(workspace))
 
 
 @mcp.tool()
 async def jwu_job_worktree(job_id: int, repo: str, branch: str = "", base: str = "",
-                           low_disk_ok: bool = False, workspace: Optional[str] = None) -> dict:
+                           low_disk_ok: bool = False, workspace: Optional[str] = None,
+                           user_approved: bool = False) -> dict:
     """Рабочая копия (git worktree) репозитория для работы — ТОЛЬКО когда будут правки кода.
 
     Копия ложится в общую папку воркспейса (jobs.dir) с номером работы в имени
-    (<repo>-job<id>-<ключ>). Уже есть — вернёт её (created=False). Перед созданием
+    (<repo>-job<id>-<ключ>). На работу не более одной копии по всем репозиториям.
+    Точный повтор вернёт проверенную копию (created=False); другая — отказ. Перед созданием
     проверяется свободное место; мало — ошибка с подсказкой, что убрать. branch — ветка
     копии: есть — берётся, нет — создаётся от base (по умолчанию HEAD репозитория).
     Места меньше мягкого порога (disk.min_free_gb), но больше жёсткого
     (disk.hard_min_free_gb) — копию можно создать с разрешения: спроси пользователя меню
     («создать при малом месте» / «сначала убрать» / «подождать»), после «да» повтори с
     low_disk_ok=True. Ниже жёсткого порога — отказ всегда, обхода нет.
+    Укажи точный workspace (slug) и канонический абсолютный корень зарегистрированного
+    репозитория. Новая копия — операция политики worktree_create на ветке копии.
+    При blocked=ask покажи ask_user и повтори точный вызов с user_approved=True только
+    после «да». Grant выдаёт владелец; user_approved и low_disk_ok его не заменяют.
     Дальше ВСЯ работа с кодом — в возвращённом пути ref, не в основной папке.
     """
-    from .core import jobspace
+    from .core import gitops, jobspace
 
-    store = _store_only(workspace)
+    store = _job_write_store(workspace)
     job = store.get_job(job_id)
     if job is None:
         raise ValueError(f"Работа #{job_id} не найдена")
     try:
-        res = jobspace.add_worktree(store, job, repo, branch=branch, base=base, low_disk_ok=low_disk_ok)
+        res = jobspace.add_worktree(store, job, repo, branch=branch, base=base, low_disk_ok=low_disk_ok,
+                                    user_approved=user_approved, shared_mcp=True, notify=_grant_notify)
+    except gitops.Blocked as exc:
+        return _stamp(exc.to_dict(), _resolve(workspace))
     except jobspace.JobSpaceError as exc:
         raise ValueError(str(exc)) from exc
-    if res.get("created"):
-        store.add_job_record(job_id, jobspace.worktree_note(res), kind="note")
     return _stamp({**res, "docker": jobspace.docker_names(job)}, _resolve(workspace))
 
 
 @mcp.tool()
 async def jwu_job_worktree_rebind(job_id: int, path: str, branch: str, workspace: str, dry_run: bool = True,
                                   expected_branch: str = "", expected_head: str = "",
-                                  user_approved: bool = False) -> dict:
-    """Перепривязать существующую чистую копию активной работы к уже открытой ветке.
+                                  user_approved: bool = False, expected_state: str = "",
+                                  pr_id: Optional[int] = None, pr_project: str = "", pr_repo: str = "") -> dict:
+    """Перепривязать существующую копию активной работы к уже открытой ветке.
 
-    Только запись Jwu, без переключения ветки, удаления копии и пуша. Укажи корень
-    копии и контур. Сначала dry_run; затем передай old_branch и head из превью
-    как expected_branch и expected_head, с user_approved после подтверждения.
-    Действует Git-политика worktree; разрешение на пуш проверяется отдельно.
+    Только запись Jwu: не меняет Git refs, индекс и файлы, не пушит. Укажи абсолютный
+    корень копии и контур. Для грязной копии нужен связанный открытый Bitbucket PR
+    (pr_id, при неоднозначности также pr_project и pr_repo); его исходные ветка и
+    репозиторий должны совпадать с копией. Без конфликтов или начатых операций Git.
+    Сначала dry_run, затем передай old_branch как expected_branch, полный head как
+    expected_head и expected_state из превью, те же параметры PR и user_approved
+    после подтверждения. Действует Git-политика worktree; пуш проверяется отдельно.
     """
-    from .core import gitops
-
     if not workspace.strip() or not path.strip():
         raise ValueError("Явно укажи path и workspace")
-    return _git_call(path, workspace, lambda ctx: gitops.rebind_worktree(
-        ctx, job_id, branch, dry_run=dry_run, expected_branch=expected_branch,
-        expected_head=expected_head, user_approved=user_approved))
+
+    def run() -> dict:
+        from contextlib import ExitStack
+
+        from .core import gitops
+        from .core.bitbucket import BitbucketClient
+        from .core.config import bitbucket_token
+
+        db = db_path()
+        ensure_db_available(db)
+        with ExitStack() as owned:
+            store = owned.enter_context(Store(db))
+            ws = store.get_workspace_by_slug(workspace)
+            if ws is None:
+                raise ValueError("Укажите точный slug в workspace")
+            store.use_workspace(ws.id)
+            ws_mod.migrate_legacy_config(store)
+            bb = None
+
+            def pr_client():
+                nonlocal bb
+                if bb is None and ws.provider == "jira" and ws.prs_enabled:
+                    cfg = ws_mod.config_for_workspace(store, ws)
+                    bb = owned.enter_context(BitbucketClient(cfg.bitbucket.base_url, bitbucket_token(cfg)))
+                return bb
+
+            try:
+                ctx = gitops.context(store, path, notify=_grant_notify, register_policy=False)
+                result = gitops.rebind_worktree(
+                    ctx, job_id, branch, dry_run=dry_run, expected_branch=expected_branch,
+                    expected_head=expected_head, expected_state=expected_state, user_approved=user_approved,
+                    pr_id=pr_id, pr_project=pr_project, pr_repo=pr_repo, pr_client=pr_client)
+            except gitops.Blocked as exc:
+                result = exc.to_dict()
+            except gitops.GitOpError as exc:
+                raise ValueError(str(exc)) from exc
+            return _stamp(result, ws)
+
+    return await asyncio.to_thread(run)
 
 
 @mcp.tool()
 async def jwu_job_resource(job_id: int, kind: str, ref: str, workspace: Optional[str] = None) -> dict:
-    """Запомнить, что создала работа, чтобы уборка снесла и это.
+    """Записать ресурс в реестр работы; закрытие его не удаляет.
 
-    kind: container | volume | network | image | compose | path | worktree. Docker-ресурсы
+    kind: container | volume | network | image | compose | path | worktree. Для path/worktree
+    ref — канонический абсолютный путь. Для worktree принимается только существующая связанная
+    копия исходного репозитория, зарегистрированного в этом воркспейсе. Действует общий лимит работы. Docker-ресурсы
     ВСЕГДА создавай с меткой ``label`` (compose: ``-p <compose_project>``) из ответа
     jwu_job_start / jwu_job_resources — строки бери как есть, из номера работы их не собирай
-    (они по внутреннему id). С меткой уборка найдёт и без записи; записывай то, что метку не
-    несёт (образ, собранный без --label, каталог кеша).
+    (они по внутреннему id). Метка помогает опознать Docker-ресурсы, но не разрешает удаление.
     """
     from .core import jobspace
 
@@ -2911,13 +3049,16 @@ async def jwu_job_resource(job_id: int, kind: str, ref: str, workspace: Optional
     job = store.get_job(job_id)
     if job is None:
         raise ValueError(f"Работа #{job_id} не найдена")
-    rid = store.add_job_resource(job_id, kind, ref)
+    try:
+        rid = jobspace.register_resource(store, job_id, kind, ref, shared_mcp=True)
+    except jobspace.JobSpaceError as exc:
+        raise ValueError(str(exc)) from exc
     return _stamp({"ok": True, "id": rid, **jobspace.docker_names(job)}, _resolve(workspace))
 
 
 @mcp.tool()
 async def jwu_job_resources(job_id: int, workspace: Optional[str] = None) -> dict:
-    """Что создала работа и ещё не убрано, плюс её docker-метка и имя compose-проекта."""
+    """Сохранённые записи о ресурсах работы, её Docker-метка и имя compose-проекта."""
     from .core import jobspace
 
     store = _store_only(workspace)
@@ -2932,8 +3073,8 @@ async def jwu_job_resources(job_id: int, workspace: Optional[str] = None) -> dic
 async def jwu_job_ports(job_id: int, names: list[str], workspace: Optional[str] = None) -> dict:
     """Свободные порты для стенда работы: names — роли («db», «redis», «web», «kafka») → порт.
 
-    Повторный вызов отдаёт те же порты. Выданное записано за работой и освобождается при
-    закрытии — два стенда параллельных работ не столкнутся. Используй ВМЕСТО портов по
+    Повторный вызов отдаёт те же порты. Резервы сохраняются при закрытии; проверенный резерв
+    можно освободить отдельно через локальный CLI. Используй ВМЕСТО портов по
     умолчанию из compose/инструкции (через переменные окружения или override-файл).
     """
     from .core import jobspace
@@ -2949,29 +3090,44 @@ async def jwu_job_ports(job_id: int, names: list[str], workspace: Optional[str] 
     return _stamp({"ports": ports, "docker": jobspace.docker_names(job)}, _resolve(workspace))
 
 
+_MCP_CLEANUP_OWNER_REQUIRED = (
+    "MCP не подтверждает владельца клиента; для операции с токеном нужен доверенный локальный CLI владельца"
+)
+
+
 @mcp.tool()
 async def jwu_job_cleanup(job_id: int, dry_run: bool = True, force: bool = False,
-                          workspace: Optional[str] = None) -> dict:
-    """Убрать всё, что создала работа: стенд, контейнеры, вольюмы, сети, образы, кеш, копии.
+                          workspace: Optional[str] = None, resource_ids: Optional[list[int]] = None,
+                          preview_token: str = "", user_approved: bool = False, after_close: bool = False) -> dict:
+    """Инвентаризация ресурсов одной работы с явным workspace; kept объясняет отказ.
 
-    По умолчанию dry_run=True — только показать список. Копии с незакоммиченным или
-    незапушенным попадают в kept и не удаляются; force=True — удалить с потерей, ТОЛЬКО после
-    явного «да» пользователя.
+    MCP не подтверждает владельца клиента: инвентаризация не выдаёт токен. Точное
+    превью удаления на месте и согласие на локальные потери доступны только в
+    доверенном локальном CLI владельца. Применение и force здесь отклоняются.
     """
-    from .core import jobspace
+    from .core import jobcleanup, jobspace
 
-    store = _store_only(workspace)
-    if store.get_job(job_id) is None:
-        raise ValueError(f"Работа #{job_id} не найдена")
-    report = jobspace.cleanup(store, job_id, dry_run=dry_run, force=force)
-    if not dry_run and report.removed:
-        store.add_job_record(job_id, "Уборка: " + "; ".join(report.removed)[:900], kind="note")
-    return _stamp(report.to_dict(), _resolve(workspace))
+    # FastMCP here has no authenticated per-client binding to a Jwu board claim.
+    # Process env, caller arguments, MCP session IDs and initialize metadata are not proof.
+    if not dry_run:
+        raise ValueError(_MCP_CLEANUP_OWNER_REQUIRED)
+    if force or preview_token or user_approved:
+        raise ValueError("В MCP доступна только инвентаризация без force, preview_token и user_approved")
+    scoped = _job_write_store(workspace)
+    ws = _resolve(workspace)
+    db, ws_id = scoped.path, scoped.workspace_id
+
+    def run() -> dict:
+        try:
+            with Store(db, ws_id) as store:
+                return jobcleanup.preview(store, job_id, session="", resource_ids=resource_ids, after_close=after_close)
+        except jobspace.JobSpaceError as exc:
+            raise ValueError(str(exc)) from exc
+
+    return _stamp(await asyncio.to_thread(run), ws)
 
 
-
-# Имя этой сессии Claude Code для доски: у каждой сессии свой процесс MCP-сервера, поэтому
-# имя живёт здесь и одно на всю сессию — агенту не нужно ни спрашивать, ни помнить его.
+# Имя для доски и статистики живёт в процессе. В общем MCP оно не идентифицирует клиента.
 _SESSION_NAME = ""
 
 

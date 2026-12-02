@@ -13,21 +13,21 @@
 * ``orphan_worktrees`` — папки в каталоге работ с ``-job<N>`` в имени, у которых работы нет
   или она закрыта и копия за ней не записана; и копии субагентов Claude Code
   (``<репо>/.claude/worktrees/agent-*``), не менявшиеся дольше ``AGENT_TREE_IDLE_HOURS`` —
-  их убирает ``gitops.worktree_remove`` под политикой, несохранённое уходит в бэкап;
-* ``temp`` — скачанные вложения во временной папке jwu старше суток;
+  только отчёт, файлы и Git-метаданные сохраняются;
+* ``temp`` — скачанные вложения во временной папке jwu старше суток, только отчёт;
 * ``dead_sessions`` — замолчавшие сессии: их активные работы уходят в паузу (снова свободны
   на доске), запись о сессии удаляется;
 * ``dead_workers`` — воркеры оркестратора, чей процесс завершился без «готово»: запись
   убирается, их открытые работы — в паузу (продолжит новый воркер или сессия).
 
-Открытые (активные, на паузе) работы и их ресурсы не трогаются никогда. Копия с
-незакоммиченным или незапушенным попадает в ``kept`` — убрать её можно только с ``force``.
+Открытые (активные, на паузе) работы и их ресурсы не трогаются никогда. Закрытые ресурсы,
+найденный Docker, рабочие копии и временные каталоги — только отчёт.
 """
 
 from __future__ import annotations
 
 import re
-import shutil
+import stat
 import tempfile
 import time
 from pathlib import Path
@@ -40,6 +40,7 @@ if TYPE_CHECKING:
 
 GROUPS = ("closed_jobs", "orphan_docker", "orphan_worktrees", "temp", "dead_sessions", "dead_workers")
 CLOSED = ("done", "cancelled")
+REPORT_ONLY = ("closed_jobs", "orphan_docker", "orphan_worktrees", "temp")
 TEMP_MAX_AGE_HOURS = 24
 _JOB_IN_NAME = re.compile(r"-job(\d+)(?:-|$)")
 _COMPOSE_JOB = re.compile(r"^jwu-job(\d+)$")
@@ -126,13 +127,21 @@ def _agent_trees(store: "Store", ws, now: float) -> list[dict]:
             idle = _agent_tree_idle_hours(path, now)
             if idle >= AGENT_TREE_IDLE_HOURS:
                 out.append({"path": str(path), "kind": "agent", "workspace": ws.slug, "idle_hours": int(idle),
-                            "note": "несохранённое уйдёт в бэкап (патч + backup-ссылка)"})
+                            "note": "только отчёт, копия сохранена"})
     return out
 
 
 def _registered_trees(store: "Store") -> set[str]:
     rows = store.conn.execute("SELECT ref FROM job_resources WHERE kind = 'worktree' AND removed_at = ''").fetchall()
     return {str(Path(r["ref"]).resolve()) for r in rows}
+
+
+def _dir_mtime(path: Path) -> float | None:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    return info.st_mtime if stat.S_ISDIR(info.st_mode) else None
 
 
 def scan(store: "Store", *, runner: jobspace.Runner = jobspace._run, now: Optional[float] = None) -> dict:
@@ -184,19 +193,23 @@ def scan(store: "Store", *, runner: jobspace.Runner = jobspace._run, now: Option
         for jid in sorted(_docker_job_ids(runner)):
             if status.get(jid) in (None, *CLOSED) and jid not in in_closed:
                 rep = jobspace.cleanup(store, 0, dry_run=True, runner=runner, uid=jid)
-                if rep.removed:
+                if rep.kept:
                     out["orphan_docker"].append({"job_id": nums.get(jid), "uid": jid,
                                                  "job": status.get(jid, "нет такой работы"),
-                                                 "items": rep.removed})
+                                                 "items": rep.kept})
 
     # 4. старые скачанные вложения
     root = temp_root()
-    for path in sorted(root.iterdir()) if root.is_dir() else []:
-        targets = sorted(path.iterdir()) if path.name == "pr" and path.is_dir() else [path]
+    for path in sorted(root.iterdir()) if _dir_mtime(root) is not None else []:
+        targets = sorted(path.iterdir()) if path.name == "pr" and _dir_mtime(path) is not None else [path]
         for target in targets:
-            age_h = (now - target.stat().st_mtime) / 3600
-            if target.is_dir() and age_h >= TEMP_MAX_AGE_HOURS:
-                out["temp"].append({"path": str(target), "age_hours": int(age_h)})
+            mtime = _dir_mtime(target)
+            if mtime is None:
+                continue
+            age_h = (now - mtime) / 3600
+            if age_h >= TEMP_MAX_AGE_HOURS:
+                out["temp"].append({"path": str(target), "age_hours": int(age_h),
+                                    "note": "только отчёт, удаление отключено"})
 
     # 5. замолчавшие сессии и их активные работы во всех воркспейсах
     # «Мёртвая» по процессу ещё не значит замолчавшая: процесс, записавший отметку, мог смениться.
@@ -226,82 +239,15 @@ def scan(store: "Store", *, runner: jobspace.Runner = jobspace._run, now: Option
 
 def apply(store: "Store", groups: Iterable[str], *, force: bool = False,
           runner: jobspace.Runner = jobspace._run, plan: Optional[dict] = None) -> dict:
-    """Убрать выбранные группы. ``force`` — убрать и копии с несохранённым (из ``kept``)."""
+    """Apply session/worker maintenance; no filesystem cleanup from a sweep plan."""
     groups = [g for g in groups if g in GROUPS]
     plan = plan or scan(store, runner=runner)
     done: dict = {g: [] for g in groups}
     errors: list[str] = []
     original_ws = store.workspace_id
-    try:
-        for job in plan["closed_jobs"] if "closed_jobs" in groups else []:
-            ws = store.get_workspace_by_slug(job["workspace"])
-            store.use_workspace(ws.id)
-            rep = jobspace.cleanup(store, job["job_id"], force=force, runner=runner)
-            done["closed_jobs"] += [f"#{job['job_id']}: {x}" for x in rep.removed]
-            errors += [f"#{job['job_id']}: {e}" for e in rep.errors]
-    finally:
-        store.use_workspace(original_ws)
-
-    for job in plan["orphan_docker"] if "orphan_docker" in groups else []:
-        rep = jobspace.cleanup(store, 0, runner=runner, uid=job["uid"])
-        name = jobspace.compose_project(job["uid"])
-        done["orphan_docker"] += [f"{name}: {x}" for x in rep.removed]
-        errors += [f"{name}: {e}" for e in rep.errors]
-
-    if "orphan_worktrees" in groups:
-        trees = list(plan["orphan_worktrees"])
-        if force:
-            trees += [k for k in plan["kept"] if k.get("group") == "orphan_worktrees"]
-        for item in trees:
-            path = item["path"]
-            if item.get("kind") == "agent":
-                # через политику и с бэкапом несохранённого; «да» на уборку уже получено
-                from . import gitops
-
-                ws = store.get_workspace_by_slug(item["workspace"])
-                try:
-                    if ws:
-                        store.use_workspace(ws.id)
-                    res = gitops.worktree_remove(store, path, user_approved=True)
-                except gitops.Blocked as b:
-                    errors.append(f"{path}: {b.reason}")
-                    continue
-                except gitops.GitOpError as exc:
-                    errors.append(f"{path}: {exc}")
-                    continue
-                finally:
-                    store.use_workspace(original_ws)
-                if not res.get("ok", False):
-                    errors.append(f"{path}: {res.get('reason', 'не убрана')}")
-                    continue
-                done["orphan_worktrees"].append(path + (f" (бэкап {res['backup']['ref']})"
-                                                        if res["backup"]["ref"] else ""))
-                continue
-            code, common = runner(["git", "-C", path, "rev-parse", "--path-format=absolute", "--git-common-dir"])
-            if code == 0 and common.strip():
-                main_repo = str(Path(common.strip().splitlines()[-1]).parent)
-                from . import gitops
-
-                try:
-                    gitops.release_claude_lock(main_repo, path, runner)
-                except gitops.GitOpError as exc:
-                    errors.append(str(exc))
-                    continue
-                code, out = runner(["git", "-C", main_repo, "worktree", "remove"] + (["--force"] if force else []) + [path])
-                runner(["git", "-C", main_repo, "worktree", "prune"])
-                if code != 0:
-                    errors.append(f"{path}: {out[-200:]}")
-                    continue
-            elif force:
-                shutil.rmtree(path, ignore_errors=True)
-            else:
-                errors.append(f"{path}: не git-копия — без force не удаляю")
-                continue
-            done["orphan_worktrees"].append(path)
-
-    for item in plan["temp"] if "temp" in groups else []:
-        shutil.rmtree(item["path"], ignore_errors=True)
-        done["temp"].append(item["path"])
+    for group in REPORT_ONLY:
+        if group in groups and (plan.get(group) or any(k.get("group") == group for k in plan.get("kept", []))):
+            errors.append(f"{group}: только отчёт, ресурсы сохранены")
 
     try:
         for item in plan["dead_sessions"] if "dead_sessions" in groups else []:

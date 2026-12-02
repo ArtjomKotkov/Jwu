@@ -43,7 +43,7 @@ def _commit(path, name):
 def test_push_new_branch_then_nothing(env, monkeypatch):
     store, job, repo, remote = env
     monkeypatch.setattr(jobspace, "require_space", lambda *a, **k: None)
-    tree = jobspace.add_worktree(store, job, str(repo), branch="APP-1-fix", base="develop")
+    tree = jobspace.add_worktree(store, job, str(repo), branch="APP-1-fix", base="develop", user_approved=True)
     from pathlib import Path
     wt = Path(tree["ref"])
     _commit(wt, "b.txt")
@@ -67,7 +67,7 @@ def test_refuses_protected_and_diverged(env, monkeypatch, tmp_path):
     store, job, repo, remote = env
     monkeypatch.setattr(jobspace, "require_space", lambda *a, **k: None)
     from pathlib import Path
-    tree = jobspace.add_worktree(store, job, str(repo), branch="APP-1-fix", base="develop")
+    tree = jobspace.add_worktree(store, job, str(repo), branch="APP-1-fix", base="develop", user_approved=True)
     wt = Path(tree["ref"])
     _commit(wt, "b.txt")
     jobspace.push_worktree(store, job, user_approved=True)
@@ -110,7 +110,7 @@ def test_mcp_job_push_returns_refusal_not_empty_error(env, monkeypatch):
 
     store, job, repo, remote = env
     monkeypatch.setattr(jobspace, "require_space", lambda *a, **k: None)
-    tree = jobspace.add_worktree(store, job, str(repo), branch="APP-1-mcp", base="develop")
+    tree = jobspace.add_worktree(store, job, str(repo), branch="APP-1-mcp", base="develop", user_approved=True)
     _commit(Path(tree["ref"]), "m.txt")
     monkeypatch.setattr(mcp_server, "_store_only", lambda ws=None: store)
     monkeypatch.setattr(mcp_server, "_stamp", lambda res, ws: res)

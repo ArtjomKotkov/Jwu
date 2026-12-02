@@ -275,8 +275,9 @@ _INSTEAD = {
     "clean": "jwu_git_discard (untracked=True)", "stash": "jwu_git_stash", "branch": "jwu_git_switch / "
     "jwu_git_branch_delete", "tag": "jwu_git_tag", "cherry-pick": "попроси пользователя",
     "revert": "попроси пользователя", "am": "попроси пользователя",
-    "worktree": "jwu_git_worktree_remove(path=<копия>) — убрать копию с бэкапом и её веткой; "
-                "path=<корень репо> — prune. Копии субагентов harness создаёт сам",
+    "worktree": "jwu_job_worktree — создать копию для работы; jwu_git_worktree_remove(path=<копия>) "
+                "— убрать допустимую копию с бэкапом, без удаления ветки; корень репо — только отчёт. "
+                "Копии субагентов harness создаёт сам",
 }
 
 

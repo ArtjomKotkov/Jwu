@@ -938,6 +938,7 @@ class IssueDetailScreen(Screen):
         pr_detail_fn: Optional[Callable[[str, str, int], PRDetail]] = None,
         jobs: Optional[list] = None,
         job_get_fn: Optional[Callable[[int], Optional[Job]]] = None,
+        workspace_id: Optional[int] = None,
         issue_get_fn: Optional[Callable[[str], Issue]] = None,
         refresh_interval: float = 0.0,
         loading: bool = False,
@@ -951,6 +952,7 @@ class IssueDetailScreen(Screen):
         self._pr_detail_fn = pr_detail_fn
         self.jobs = jobs or []
         self._job_get_fn = job_get_fn
+        self._workspace_id = workspace_id
         self._issue_get_fn = issue_get_fn
         self._refresh_interval = refresh_interval
         # loading → задача открыта по ключу (поиск), данные ещё тянутся из сети
@@ -1190,7 +1192,11 @@ class IssueDetailScreen(Screen):
             pr, detail_fn=self._pr_detail_fn, refresh_interval=self._refresh_interval))
 
     def action_open_job(self, job_id: int) -> None:
-        self.app.push_screen(JobDetailScreen(job_id, get_fn=self._job_get_fn))
+        job = next((j for j in self.jobs if j.id == job_id), None)
+        if job is not None:
+            self.app.push_screen(JobDetailScreen(
+                job, get_fn=self._job_get_fn, workspace_id=self._workspace_id,
+                jira_base=self.jira_base, owner=self.owner))
 
     def action_open_attachment(self, idx: int) -> None:
         """Клик по вложению → открыть его в браузере (скачивание идёт через jwu attachments)."""
@@ -1354,15 +1360,18 @@ class JobDetailScreen(Screen):
 
     def __init__(
         self,
-        job_id: int,
+        job: Job,
         *,
         get_fn: Optional[Callable[[int], Optional[Job]]],
+        workspace_id: Optional[int],
         jira_base: str = "",
         owner: str = "",
         refresh_interval: float = 0.0,
     ) -> None:
         super().__init__()
-        self.job_id = job_id
+        self.job_id = job.id
+        self._job_uid = job.uid
+        self._workspace_id = workspace_id
         self._get_fn = get_fn
         self.jira_base = jira_base.rstrip("/")
         self.owner = owner
@@ -1371,17 +1380,33 @@ class JobDetailScreen(Screen):
         self._job: Optional[Job] = None
 
     def action_close_job(self) -> None:
+        if self._job is None:
+            return
         fn = getattr(self.app, "_job_status_fn", None)
         if fn is not None:
-            fn(self.job_id, "cancelled")
+            try:
+                fn(self.job_id, "cancelled", None)
+            except ValueError as exc:
+                self.app.notify(str(exc), severity="warning")
+                return
             getattr(self.app, "_run_memory_refresh", lambda: None)()
         self.app.pop_screen()
 
     def action_finish_job(self) -> None:
+        if self._job is None:
+            return
+        token = self._job.lifecycle_token
+
         def do() -> None:
             fn = getattr(self.app, "_job_status_fn", None)
             if fn is not None:
-                fn(self.job_id, "done")
+                try:
+                    written = fn(self.job_id, "done", token)
+                except ValueError as exc:
+                    self.app.notify(str(exc), severity="warning")
+                    return
+                if not written:
+                    self.app.notify(f"Работа #{self.job_id} уже завершена (done)")
                 getattr(self.app, "_run_memory_refresh", lambda: None)()
             self.app.pop_screen()
 
@@ -1389,14 +1414,8 @@ class JobDetailScreen(Screen):
             f"Завершить работу #{self.job_id} «{self._title}» (done)?", do))
 
     def action_delete_job(self) -> None:
-        def do() -> None:
-            fn = getattr(self.app, "_job_delete_fn", None)
-            if fn is not None:
-                fn(self.job_id)
-                getattr(self.app, "_run_memory_refresh", lambda: None)()
-            self.app.pop_screen()
-        self.app.push_screen(ConfirmScreen(
-            f"Удалить работу #{self.job_id} «{self._title}» безвозвратно?", do))
+        if self._job is not None and isinstance(self.app, JwuDashboard):
+            self.app._confirm_job_delete(self._job, self._workspace_id, detail=self)
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -1421,10 +1440,13 @@ class JobDetailScreen(Screen):
         open_copy_modal(self, copy_items_for_job(self._job, self.jira_base, self.owner))
 
     def _reload(self) -> None:
-        job = self._get_fn(self.job_id) if self._get_fn else None
+        same_workspace = (isinstance(self.app, JwuDashboard)
+                          and self.app._workspace_id == self._workspace_id)
+        job = self._get_fn(self.job_id) if same_workspace and self._get_fn else None
         body = self.query_one("#job-body", Static)
-        if job is None:
+        if job is None or job.uid != self._job_uid:
             self._job = None
+            self.sub_title = ""
             body.update("[dim]работа не найдена[/dim]")
             return
         self._job = job
@@ -1556,8 +1578,8 @@ class JwuDashboard(App):
         pr_detail_fn: Optional[Callable[[str, str, int], PRDetail]] = None,
         issue_get_fn: Optional[Callable[[str], Issue]] = None,
         job_get_fn: Optional[Callable[[int], Optional[Job]]] = None,
-        job_delete_fn: Optional[Callable[[int], None]] = None,
-        job_status_fn: Optional[Callable[[int, str], None]] = None,
+        job_delete_fn: Optional[Callable[[int, int, int], bool]] = None,
+        job_status_fn: Optional[Callable[[int, str, Optional[str]], bool]] = None,
         ack_changes_fn: Optional[Callable[[], DashboardData]] = None,
         clear_changes_fn: Optional[Callable[[list[tuple[str, str]]], DashboardData]] = None,
         mentions_seen_fn: Optional[Callable[[Optional[list[int]]], DashboardData]] = None,
@@ -1635,6 +1657,7 @@ class JwuDashboard(App):
         self._git_index: dict[str, list] = {}
         self._tree_roots: list[str] = []   # корни дерева структуры (папки воркспейса)
         self._loading_workspace = False    # идёт смена контура (показываем маркер)
+        self._workspace_epoch = 0          # старые подтверждения не переживают переключение
         self._rows: dict[str, list] = {}        # table id -> объекты (Issue|PR) по строкам
         self._last_row: dict[str, int | None] = {}  # где был курсор — чтобы знать сторону движения
         self._sort: dict[str, tuple[int, bool]] = {}  # table id -> (колонка, reverse)
@@ -2584,6 +2607,7 @@ class JwuDashboard(App):
                 owner=self.data.owner,
                 pr_detail_fn=self._pr_detail_fn,
                 jobs=jobs, job_get_fn=self._job_get_fn,
+                workspace_id=self._workspace_id,
                 issue_get_fn=self._issue_get_fn, refresh_interval=detail_iv,
             ))
         elif isinstance(obj, Mention):
@@ -2599,7 +2623,7 @@ class JwuDashboard(App):
                 obj, detail_fn=self._pr_detail_fn, refresh_interval=detail_iv))
         elif isinstance(obj, Job):
             self.push_screen(JobDetailScreen(
-                obj.id, get_fn=self._job_get_fn, jira_base=self._task_base(),
+                obj, get_fn=self._job_get_fn, workspace_id=self._workspace_id, jira_base=self._task_base(),
                 owner=self.data.owner,
                 refresh_interval=local_iv))
         elif isinstance(obj, Workspace):
@@ -2708,6 +2732,7 @@ class JwuDashboard(App):
             Issue(key=key), jira_base=self._task_base(), user=self.data.user,
             owner=self.data.owner,
             pr_detail_fn=self._pr_detail_fn, jobs=jobs, job_get_fn=self._job_get_fn,
+            workspace_id=self._workspace_id,
             issue_get_fn=self._issue_get_fn, refresh_interval=detail_iv, loading=True,
         ))
 
@@ -2951,6 +2976,7 @@ class JwuDashboard(App):
         """
         if self._workspace_switch_fn is None:
             return
+        self._workspace_epoch += 1
         self._loading_workspace = True
         self._update_status()
         self._load_workspace(workspace_id)
@@ -3137,7 +3163,11 @@ class JwuDashboard(App):
         job = self._selected_obj()
         if not isinstance(job, Job) or self._job_status_fn is None:
             return
-        self._job_status_fn(job.id, "cancelled")
+        try:
+            self._job_status_fn(job.id, "cancelled", None)
+        except ValueError as exc:
+            self.notify(str(exc), severity="warning")
+            return
         self._run_memory_refresh()
         self.query_one("#status", Static).update(f"работа #{job.id} закрыта (неактуальна)")
 
@@ -3145,27 +3175,67 @@ class JwuDashboard(App):
         job = self._selected_obj()
         if not isinstance(job, Job) or self._job_status_fn is None:
             return
+        token = job.lifecycle_token
 
         def do() -> None:
-            self._job_status_fn(job.id, "done")  # type: ignore[misc]
+            try:
+                written = self._job_status_fn(job.id, "done", token)  # type: ignore[misc]
+            except ValueError as exc:
+                self.notify(str(exc), severity="warning")
+                return
             self._run_memory_refresh()
-            self.query_one("#status", Static).update(f"работа #{job.id} завершена (done)")
+            result = "завершена" if written else "уже завершена"
+            self.query_one("#status", Static).update(f"работа #{job.id} {result} (done)")
 
         self.push_screen(ConfirmScreen(
             f"Завершить работу #{job.id} «{job.title or ''}» (done)?", do))
 
     def action_delete_job(self) -> None:
         job = self._selected_obj()
-        if not isinstance(job, Job) or self._job_delete_fn is None:
+        if isinstance(job, Job):
+            self._confirm_job_delete(job, self._workspace_id)
+
+    @property
+    def _workspace_id(self) -> Optional[int]:
+        return self.data.workspace.id if self.data.workspace else None
+
+    def _confirm_job_delete(self, job: Job, workspace_id: Optional[int], *,
+                            detail: Optional[JobDetailScreen] = None) -> None:
+        delete = self._job_delete_fn
+        if delete is None:
             return
+        workspace = self.data.workspace
+        if self._loading_workspace or workspace is None or workspace_id != workspace.id or not job.uid:
+            self.notify("Удаление недоступно: откройте работу в её воркспейсе", severity="warning")
+            return
+        # Freeze the displayed job and scope, not a later lookup by public number.
+        workspace_id = workspace.id
+        job_id, uid = job.id, job.uid
+        epoch = self._workspace_epoch
 
         def do() -> None:
-            self._job_delete_fn(job.id)  # type: ignore[misc]
-            self._run_memory_refresh()
-            self.query_one("#status", Static).update(f"работа #{job.id} удалена")
+            deleted = False
+            if self._loading_workspace or workspace_id != self._workspace_id or epoch != self._workspace_epoch:
+                message = f"Работа #{job_id} не удалена: воркспейс сменился"
+            else:
+                deleted = delete(workspace_id, job_id, uid)
+                if deleted:
+                    message = f"Работа #{job_id} удалена"
+                else:
+                    message = (f"Работа #{job_id} не удалена: запись изменилась, уже удалена "
+                               "или остались ресурсы либо бронь")
+                self._run_memory_refresh()
+            self.screen_stack[0].query_one("#status", Static).update(message)
+            self.notify(message, severity="information" if deleted else "warning")
+            if detail is not None:
+                if deleted:
+                    self.pop_screen()
+                else:
+                    detail._reload()
 
         self.push_screen(ConfirmScreen(
-            f"Удалить работу #{job.id} «{job.title or ''}» безвозвратно?", do))
+            f"Удалить работу #{job_id} «{escape(job.title or '')}» "
+            f"в воркспейсе «{escape(workspace.slug)}» безвозвратно?", do))
 
     def _begin_sync(self, kind: str) -> None:
         self._sync_running[kind] = monotonic()
@@ -3226,6 +3296,8 @@ class JwuDashboard(App):
         self.call_from_thread(self._apply_data, data)
 
     def _apply_data(self, data: DashboardData, *, new_workspace: bool = False) -> None:
+        if self._workspace_id != (data.workspace.id if data.workspace else None):
+            self._workspace_epoch += 1
         self.data = data
         if new_workspace:
             # У нового контура своя личность (или её нет вовсе). Оставить прежнюю —

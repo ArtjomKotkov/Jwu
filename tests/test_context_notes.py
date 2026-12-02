@@ -64,11 +64,12 @@ def test_job_done_writes_context_note_to_task_and_pr(monkeypatch, tmp_path):
     db = tmp_path / "s.db"
     monkeypatch.setattr(cli, "_store", lambda: _scoped(db))
     res = runner.invoke(cli.app, ["job", "start", "PROJ-1", "--title", "фикс", "--json"])
-    job_id = json.loads(res.stdout)["id"]
+    job = json.loads(res.stdout)
+    job_id = job["id"]
     runner.invoke(cli.app, ["job", "add", str(job_id), "разбор", "--kind", "phase", "--status", "done", "--no-git"])
     runner.invoke(cli.app, ["job", "add", str(job_id), "тесты", "--kind", "phase", "--no-git"])
     runner.invoke(cli.app, ["job", "link", str(job_id), "--pr", "42", "--project", "PROJ", "--repo", "repo"])
-    res = runner.invoke(cli.app, ["job", "done", str(job_id)])
+    res = runner.invoke(cli.app, ["job", "done", str(job_id), "--lifecycle-token", job["lifecycle_token"]])
     assert res.exit_code == 0 and "PROJ-1, PROJ/repo#42" in res.output
     store = _scoped(db)
     try:
@@ -81,8 +82,10 @@ def test_job_done_writes_context_note_to_task_and_pr(monkeypatch, tmp_path):
         store.close()
     # --no-note — без заметки
     res = runner.invoke(cli.app, ["job", "start", "PROJ-2", "--title", "тихо", "--json"])
-    jid = json.loads(res.stdout)["id"]
-    runner.invoke(cli.app, ["job", "done", str(jid), "--no-note"])
+    quiet = json.loads(res.stdout)
+    closed = runner.invoke(cli.app, ["job", "done", str(quiet["id"]), "--no-note",
+                                    "--lifecycle-token", quiet["lifecycle_token"]])
+    assert closed.exit_code == 0, closed.output
     store = _scoped(db)
     try:
         assert store.get_notes("PROJ-2") == []
@@ -139,7 +142,7 @@ def test_mcp_context_and_note(tmp_path, monkeypatch):
         assert tctx["status"] == "" and [n["kind"] for n in tctx["notes"]] == ["decision"]
         assert tctx["last_job"]["prs"][0]["pr_id"] == 42
         # закрытие через MCP тоже пишет контекст
-        done = asyncio.run(srv.jwu_job_status(job.id, "done", workspace="work"))
+        done = asyncio.run(srv.jwu_job_status(job.id, "done", workspace="work", lifecycle_token=job.lifecycle_token))
         assert done["context_notes"] == ["PROJ-1", "PROJ/repo#42"]
         assert len(asyncio.run(srv.jwu_notes("PROJ-1", workspace="work"))) == 2
     finally:

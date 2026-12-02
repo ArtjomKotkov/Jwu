@@ -46,7 +46,7 @@ description: Use to connect a project/repository to jwu — creating or joining 
 2. **Посмотри предложение jwu** (ничего не меняет):
 
    ```bash
-   jwu init --json          # MCP: jwu_workspace_suggest()
+   jwu init --json          # MCP: jwu_workspace_suggest(path=PROJECT)
    ```
 
    Вернёт: `already_initialized` (тогда стоп — проект уже подключён), либо
@@ -88,7 +88,7 @@ description: Use to connect a project/repository to jwu — creating or joining 
 ## Зачем это агенту
 
 Папки воркспейса — ответ на вопрос «где лежит код проекта». Любой jwu-скилл сначала
-спрашивает `jwu_workspace_current()` и `jwu_workspace_paths()` и работает только в этих
+подтверждает папку по **jwu-session-init** и читает `jwu_workspace_paths(workspace=SLUG)` и работает только в этих
 папках. Без привязки агент будет искать по всему диску и писать записи в чужой контур.
 
 ## Чего не делать
@@ -130,4 +130,4 @@ description: Use to connect a project/repository to jwu — creating or joining 
 
 ## Связанные скиллы
 
-**jwu-start-job** — начать работу в контуре (журнал ведётся по ходу). **jwu-continue-job** — продолжить или переоткрыть. **jwu-close-job** — закрыть с итогом и уборкой.
+**jwu-start-job** — начать работу в контуре (журнал ведётся по ходу). **jwu-continue-job** — продолжить или переоткрыть. **jwu-close-job** — закрыть с итогом и проверить ресурсы.

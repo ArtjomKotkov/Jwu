@@ -224,9 +224,9 @@ def test_mcp_job_handoff(tmp_path, monkeypatch):
     store.close()
     monkeypatch.chdir(folder)
     try:
-        rec = asyncio.run(srv.jwu_job_add(job.id, "шаг", kind="phase"))
+        rec = asyncio.run(srv.jwu_job_add(job.id, "шаг", kind="phase", workspace=home.slug))
         assert rec["workspace"] == "home" and rec["branch"] == ""   # папка не репозиторий
-        payload = asyncio.run(srv.jwu_job_handoff(job.id, offline=True))
+        payload = asyncio.run(srv.jwu_job_handoff(job.id, offline=True, workspace=home.slug))
         assert payload["anchor"] == f"#{job.id}" and "шаг" in payload["markdown"]
     finally:
         for s in list(srv._stores.values()):

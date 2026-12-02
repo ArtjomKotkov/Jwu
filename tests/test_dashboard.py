@@ -549,19 +549,24 @@ def test_user_identity_survives_memory_refresh():
     asyncio.run(run())
 
 
-def test_tui_job_close_and_delete():
+def test_tui_job_close_and_delete(monkeypatch):
+    from textual.widgets import Static
+
     from jwu.cli.dashboard import ConfirmScreen
-    from jwu.core.models import Job
+    from jwu.core.models import Job, Workspace
 
     data = _dash_data()
-    data.jobs = [Job(id=7, task_key="A-1", status="active", title="dev")]
+    data.workspace = Workspace(id=12, slug="dev")
+    data.jobs = [Job(id=7, uid=40, task_key="A-1", status="active", title="dev", lifecycle_token="before-confirm")]
     calls: dict = {}
     app = JwuDashboard(
         data, memory_fn=lambda: data,
-        job_delete_fn=lambda i: calls.__setitem__("del", i),
-        job_status_fn=lambda i, s: calls.__setitem__("status", (i, s)),
+        job_delete_fn=lambda *target: (calls.__setitem__("del", target), True)[1],
+        job_status_fn=lambda i, s, token: (calls.__setitem__("status", (i, s, token)), True)[1],
         jira_base="https://jira.test",
     )
+    # The status clock must not overwrite action feedback before the assertion.
+    monkeypatch.setattr(app, "_update_status", lambda: None)
 
     async def run() -> None:
         async with app.run_test() as pilot:
@@ -570,26 +575,181 @@ def test_tui_job_close_and_delete():
             app.query_one("#t-jobs", DataTable).focus()
             await pilot.pause()
             app.action_close_job()                       # x — закрыть
-            assert calls["status"] == (7, "cancelled")
+            assert calls["status"] == (7, "cancelled", None)
             app.action_finish_job()                      # отказ в диалоге — статус не меняется
             await pilot.pause()
             await pilot.press("n")
             await pilot.pause()
-            assert calls["status"] == (7, "cancelled")
+            assert calls["status"] == (7, "cancelled", None)
             app.action_finish_job()                      # d — завершить (с подтверждением)
             await pilot.pause()
             assert isinstance(app.screen, ConfirmScreen)
+            data.jobs[0].lifecycle_token = "after-status-change"
             await pilot.press("y")
             await pilot.pause()
-            assert calls["status"] == (7, "done")
+            assert calls["status"] == (7, "done", "before-confirm")
             app.action_delete_job()                      # D — удалить (с подтверждением)
             await pilot.pause()
             assert isinstance(app.screen, ConfirmScreen)
             await pilot.press("y")
             await pilot.pause()
-            assert calls["del"] == 7
+            assert calls["del"] == (12, 7, 40)
+            app._job_delete_fn = lambda *_: False
+            app.action_delete_job()
+            await pilot.pause()
+            await pilot.press("y")
+            await pilot.pause()
+            assert "не удалена" in str(app.query_one("#status", Static).render())
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("detail", [False, True])
+def test_tui_cannot_cancel_or_claim_second_finish_from_stale_snapshot(tmp_path, monkeypatch, detail):
+    from textual.widgets import Static
+
+    from jwu.cli import main as cli
+    from jwu.cli.dashboard import JobDetailScreen
+
+    db = tmp_path / "dashboard.db"
+    with Store(db) as writer:
+        job = writer.create_job("A-1", "will close elsewhere")
+        data = dashboard_from_memory(writer)
+    monkeypatch.setattr(cli, "_store", lambda: Store(db))
+
+    def get(job_id):
+        with Store(db) as reader:
+            return reader.get_job(job_id)
+
+    app = JwuDashboard(data, job_get_fn=get, job_status_fn=cli._job_set_status)
+    monkeypatch.setattr(app, "_update_status", lambda: None)
+    notices = []
+    monkeypatch.setattr(app, "notify", lambda message, **_: notices.append(message))
+
+    async def run():
+        async with app.run_test() as pilot:
+            app._tabs.active = "tab-jobs"
+            await pilot.pause()
+            app.query_one("#t-jobs", DataTable).focus()
+            target = app
+            if detail:
+                app._open_detail(job)
+                await pilot.pause()
+                target = app.screen
+                assert isinstance(target, JobDetailScreen)
+            with Store(db) as writer:
+                writer.close_job(job.id, summary="closed elsewhere", lifecycle_token=job.lifecycle_token)
+                closed = writer.get_job(job.id)
+                notes = writer.get_notes(job.task_key)
+                target.action_close_job()
+                assert any("Статус изменить нельзя" in msg for msg in notices)
+                if detail:
+                    assert app.screen is target
+                target.action_finish_job()
+                await pilot.pause()
+                await pilot.press("y")
+                await pilot.pause()
+                message = notices[-1] if detail else str(app.query_one("#status", Static).render())
+                assert "уже завершена (done)" in message
+                assert writer.get_job(job.id) == closed and writer.get_notes(job.task_key) == notes
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("detail", [False, True])
+@pytest.mark.parametrize("change", ["none", "workspace", "workspace-back", "scope-only", "removed", "replaced", "resource"])
+def test_tui_confirm_delete_does_not_retarget_job(tmp_path, monkeypatch, detail, change):
+    from textual.widgets import Static
+
+    from jwu.cli import main as cli
+    from jwu.cli.dashboard import ConfirmScreen, JobDetailScreen
+
+    db = tmp_path / "dashboard.db"
+    with Store(db) as registry:
+        original_ws = registry.get_workspace_by_slug("work")
+        other_ws = registry.create_workspace("other")
+        registry.use_workspace(original_ws.id)
+        original = registry.create_job("A-1", "original")
+        original_data = dashboard_from_memory(registry)
+        registry.use_workspace(other_ws.id)
+        other = registry.create_job("A-2", "other")
+        other_data = dashboard_from_memory(registry)
+    assert original.id == other.id and original.uid != other.uid
+    monkeypatch.setattr(cli, "_open_store", lambda: Store(db))
+    monkeypatch.setattr(cli, "_WORKSPACE_ARG", original_ws.slug)
+    calls = []
+    notices = []
+
+    def delete(*target):
+        calls.append(target)
+        return cli._job_delete(*target)
+
+    def get(job_id):
+        with Store(db) as store:
+            store.use_workspace(store.get_workspace_by_slug(cli._WORKSPACE_ARG).id)
+            return store.get_job(job_id)
+
+    app = JwuDashboard(original_data, job_get_fn=get, job_delete_fn=delete)
+    monkeypatch.setattr(app, "notify", lambda message, **_: notices.append(message))
+    replacement = None
+
+    async def run():
+        nonlocal replacement
+        async with app.run_test() as pilot:
+            app._tabs.active = "tab-jobs"
+            await pilot.pause()
+            app.query_one("#t-jobs", DataTable).focus()
+            if detail:
+                app._open_detail(original)
+                await pilot.pause()
+                assert isinstance(app.screen, JobDetailScreen)
+                app.screen.action_delete_job()
+            else:
+                app.action_delete_job()
+            await pilot.pause()
+            assert isinstance(app.screen, ConfirmScreen)
+            assert "original" in app.screen._question and f"«{original_ws.slug}»" in app.screen._question
+
+            with Store(db, original_ws.id) as writer:
+                if change.startswith("workspace"):
+                    # The backing callback and visible data can switch while a modal is open.
+                    monkeypatch.setattr(cli, "_WORKSPACE_ARG", other_ws.slug)
+                    app._apply_data(other_data, new_workspace=True)
+                    if change == "workspace-back":
+                        monkeypatch.setattr(cli, "_WORKSPACE_ARG", original_ws.slug)
+                        app._apply_data(original_data, new_workspace=True)
+                elif change == "scope-only":
+                    monkeypatch.setattr(cli, "_WORKSPACE_ARG", other_ws.slug)
+                elif change in {"removed", "replaced"}:
+                    assert writer.delete_job_without_resources(original.id, expected_uid=original.uid)
+                    if change == "replaced":
+                        replacement = writer.create_job("A-3", "replacement")
+                        assert replacement.id == original.id and replacement.uid != original.uid
+                elif change == "resource":
+                    writer.add_job_resource(original.id, "port", "4567")
+            if detail and change == "replaced":
+                # A scheduled detail refresh must not replace the identity behind the dialog.
+                app.screen_stack[-2]._reload()
+            await pilot.press("y")
+            await pilot.pause()
+            assert ("не удалена" in notices[-1]) == (change != "none")
+            if detail and change != "none":
+                assert isinstance(app.screen, JobDetailScreen)
+                if change in {"removed", "replaced", "workspace", "scope-only"}:
+                    assert "работа не найдена" in str(app.screen.query_one("#job-body", Static).render())
+            elif detail:
+                assert not isinstance(app.screen, JobDetailScreen)
+
+    asyncio.run(run())
+    assert calls == ([] if change.startswith("workspace") else [(original_ws.id, original.id, original.uid)])
+    with Store(db, original_ws.id) as check:
+        remaining = check.get_job(original.id)
+        if change in {"none", "removed"}:
+            assert remaining is None
+        else:
+            assert remaining.uid == (replacement.uid if replacement else original.uid)
+        check.use_workspace(other_ws.id)
+        assert check.get_job(other.id).uid == other.uid
 
 
 def test_check_action_scopes_job_buttons():
@@ -1955,7 +2115,7 @@ def test_workspace_tab_owns_D_key_and_hides_job_buttons(tmp_path):
     app = JwuDashboard(
         data,
         path_remove_fn=lambda wid, path: (removed.append((wid, path)), data)[1],
-        job_delete_fn=lambda jid: removed.append(("job", jid)),
+        job_delete_fn=lambda *target: (removed.append(("job", target)), True)[1],
     )
 
     async def run() -> None:
