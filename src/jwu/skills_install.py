@@ -81,7 +81,7 @@ def default_agents_dest() -> Path:
     return Path.home() / ".claude" / "agents"
 
 
-TARGETS = ("claude", "cursor", "codex", "jwu-hermes")
+TARGETS = ("claude", "cursor", "codex")
 
 
 def skill_bundle(target: str):
@@ -92,11 +92,6 @@ def skill_bundle(target: str):
     if not root.is_dir():
         raise FileNotFoundError(f"Нет пакета скиллов {target}")
     return root
-
-
-def hermes_skills_dest() -> Path:
-    profile = Path(os.environ.get("HERMES_HOME") or (Path.home() / ".hermes")).expanduser()
-    return profile / "skills" / "jwu-hermes"
 
 
 def _skill_files(source, target: Path):
@@ -118,14 +113,6 @@ def install_skills(dest: Path, *, target: str = "claude") -> list[tuple[str, str
         raise FileNotFoundError(f"Пакет скиллов {target} пуст")
     files = [(source, path) for entry in entries
              for source, path in _skill_files(entry, dest / entry.name)]
-    # Hermes не пишет через ссылки в старый профиль, private skills или checkout.
-    if target == "jwu-hermes":
-        for _, path in files:
-            for candidate in (path, *path.parents):
-                if candidate.is_symlink():
-                    raise ValueError(f"Символическая ссылка в каталоге установки: {candidate}")
-                if candidate == dest.parent:
-                    break
     results = [(entry.name, "обновлён" if (dest / entry.name / "SKILL.md").exists()
                 else "добавлен") for entry in entries]
     for source, path in files:
@@ -134,9 +121,8 @@ def install_skills(dest: Path, *, target: str = "claude") -> list[tuple[str, str
             shutil.copy2(source_path, path)
         if path.suffix == ".sh" and path.parent.name == "scripts":
             path.chmod(path.stat().st_mode | 0o100)
-    if target != "jwu-hermes":
-        results.extend(_install_addon_skills(dest))
-        results.extend(_remove_retired(dest))
+    results.extend(_install_addon_skills(dest))
+    results.extend(_remove_retired(dest))
     return sorted(results)
 
 
