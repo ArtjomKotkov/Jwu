@@ -284,18 +284,33 @@ def test_board_build_gate_like_conflict(store):
     assert store.get_job(res["taken"][0]["job_id"]).title.startswith("Запустить сборку PR #2")
 
 
-def test_codechat_review_gates_build_on_current_head(store):
+def test_configured_review_check_gates_build_on_current_head(store):
+    from jwu.core.config import Config
+    from jwu.core.service import Service
+
+    store.set_workspace_settings(store.workspace_id, {
+        todo.BUILD_REQUIRED_SETTING: "*", todo.AI_REVIEW_KEY_SETTING: "example-review",
+        Service.NOT_TESTS_SETTING: "lint-*,example-review",
+    })
+    service = Service(Config(), None, None, store)
     run = store.start_sync_run(["prs:mine"])
-    for n, state in enumerate(("FAILED", "INPROGRESS", None, "SUCCESSFUL"), 1):
-        builds = [BuildStatus(key="codechat-ai-review", state=state, kind="other")] if state else []
-        store.save_pr_snapshot(run, _approved_pr(n, builds=builds), ["mine"])
-    store.save_pr_snapshot(run, _approved_pr(5, repo="plain"), ["mine"])
-    store.finish_sync_run(run, {"prs:mine": 5})
-    store.set_workspace_settings(store.workspace_id, {todo.BUILD_REQUIRED_SETTING: "*"})
+    for n, state in enumerate(("FAILED", "INPROGRESS", None, "SUCCESSFUL", "SUCCESSFUL"), 1):
+        builds = [BuildStatus(key="EXAMPLE-REVIEW", state=state)] if state else []
+        if n == 5:
+            builds.extend([BuildStatus(key="lint-docs", state="FAILED"), BuildStatus(key="unit", state="SUCCESSFUL")])
+        pr = _approved_pr(n, builds=builds)
+        service._mark_build_kinds(pr)
+        if n == 4:
+            assert not pr.build_state  # зелёное ревью — не сборка
+        if n == 5:
+            assert [b.kind for b in pr.builds] == ["other", "other", "tests"]
+        store.save_pr_snapshot(run, pr, ["mine"])
+    store.save_pr_snapshot(run, _approved_pr(6, repo="plain"), ["mine"])
+    store.finish_sync_run(run, {"prs:mine": 6})
     board = todo.build(store, store.workspace_id, "me", session="S")
     by_pr = {i.pr["id"]: i for i in board.items if i.pr}
     assert {n: i.group for n, i in by_pr.items()} == {
-        1: "fixes", 2: "ai_review_wait", 3: "ai_review_wait", 4: "build", 5: "build"
+        1: "fixes", 2: "ai_review_wait", 3: "ai_review_wait", 4: "build", 5: "move", 6: "build"
     }
     assert "нейроревью не пройдено" in by_pr[1].problems
     assert "Ожидает нейроревью" in todo.render_md(board)
@@ -306,6 +321,21 @@ def test_codechat_review_gates_build_on_current_head(store):
     ]))
     result = todo.take(store, store.workspace_id, "me", numbers=[1], session="old")
     assert not result["taken"] and "нейроревью не пройдено" in result["skipped"][0]["reason"]
+
+
+@pytest.mark.parametrize("key", [None, "", "different-review"])
+def test_board_ignores_unconfigured_review_status(store, key):
+    ws = store.workspace_id
+    run = store.start_sync_run(["prs:mine"])
+    checks = [BuildStatus(key="example-review", state="FAILED", kind="other")]
+    store.save_pr_snapshot(run, _approved_pr(1, builds=checks), ["mine"])
+    store.finish_sync_run(run, {"prs:mine": 1})
+    settings = {todo.BUILD_REQUIRED_SETTING: "*"}
+    if key is not None:
+        settings[todo.AI_REVIEW_KEY_SETTING] = key
+    store.set_workspace_settings(ws, settings)
+    [item] = [i for i in todo.build(store, ws, "me").items if i.pr]
+    assert item.group == "build" and item.problems == [todo.NO_BUILD]
 
 
 def test_build_required_setting(store):

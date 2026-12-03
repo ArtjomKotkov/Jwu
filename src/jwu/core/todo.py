@@ -196,12 +196,12 @@ BUILD_RUNNING = "сборка идёт"
 BUILD_RED = "сборка красная"
 TESTS_RED = "тесты упали"
 AI_REVIEW_FAILED = "нейроревью не пройдено"
-AI_REVIEW_KEY = "codechat-ai-review"
+AI_REVIEW_KEY_SETTING = "todo.review.check_key"
 
 
-def _ai_review_state(pr: "PR") -> str:
+def _ai_review_state(pr: "PR", key: str) -> str:
     # builds содержит статусы текущего head, а не историю ревью PR.
-    checks = [b for b in pr.builds if b.key.casefold() == AI_REVIEW_KEY]
+    checks = [b for b in pr.builds if b.key.casefold() == key]
     latest = max(checks, key=lambda b: b.date_added, default=None)
     return latest.state.upper() if latest else ""
 
@@ -284,8 +284,9 @@ def build(store: "Store", workspace_id: int, login: str, *, session: str = "",
     items: list[Item] = []
     covered: set[str] = set()
     expects_build = build_expected(store, workspace_id)
-    ai_review_repos = {(pr.project, pr.repository) for pr in store.latest_prs()
-                       if any(b.key.casefold() == AI_REVIEW_KEY for b in pr.builds)}
+    review_key = (store.workspace_settings(workspace_id).get(AI_REVIEW_KEY_SETTING) or "").strip().casefold()
+    ai_review_repos = ({(pr.project, pr.repository) for pr in store.latest_prs()
+                        if any(b.key.casefold() == review_key for b in pr.builds)} if review_key else set())
 
     for pr in store.latest_prs("mine"):
         if pr.state and pr.state.upper() != "OPEN":
@@ -302,7 +303,7 @@ def build(store: "Store", workspace_id: int, login: str, *, session: str = "",
         qa = bool(issue and (issue.status or "").casefold() in qa_st)
         if qa:
             review.append(f"QA: {issue.status}")
-        ai_state = _ai_review_state(pr)
+        ai_state = _ai_review_state(pr, review_key) if review_key else ""
         ai_blocked = (pr.project, pr.repository) in ai_review_repos and ai_state != "SUCCESSFUL"
         if ai_state == "FAILED":
             review.append(AI_REVIEW_FAILED)
