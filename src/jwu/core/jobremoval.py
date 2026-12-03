@@ -28,6 +28,7 @@ _ADMIN_HISTORY = {"ORIG_HEAD", "logs/HEAD"}
 _MOUNT_REASON = "внутри рабочей копии или Git admin найдено отдельное монтирование"
 _SNAPSHOT_VERSION = 1
 _MAX_LOCAL_HISTORY = 256
+_MAIN_REF = "refs/heads/main"
 
 
 class Keep(Exception):
@@ -156,7 +157,7 @@ def _hold_locks(paths: tuple[Path, ...]):
         yield owned
 
 
-def _ref_locks(runner, path: Path, common: Path, branch: str, head: str, *, owned=None) -> tuple[Path, Path]:
+def _ref_locks(runner, path: Path, common: Path, branch: str, head: str, *, owned=None, local_main=False) -> tuple[Path, ...]:
     """Confirm exact files-backend locks for the common repo, even for a packed branch."""
     reason = "не удалось подтвердить файловый формат ссылок Git для удаления"
     code, fmt = runner(_git(path, "rev-parse", "--show-ref-format"))
@@ -174,9 +175,16 @@ def _ref_locks(runner, path: Path, common: Path, branch: str, head: str, *, owne
     if _read(runner, path, "rev-parse", "--verify", "HEAD^{commit}").strip() != head:
         raise Keep("текущий коммит ветки Git изменился после проверки")
 
+    targets = [ref_path, packed]
+    if local_main:
+        main = common / _MAIN_REF
+        if (ref == _MAIN_REF or runner(_git(path, "symbolic-ref", "--quiet", "--no-recurse", _MAIN_REF)) != (1, "")
+                or _read(runner, path, "rev-parse", "--path-format=absolute", "--git-path", _MAIN_REF).splitlines() != [str(main)]):
+            raise Keep("не подтверждена отдельная локальная ветка refs/heads/main")
+        targets.append(main)
     locks = []
     try:
-        for target in (ref_path, packed):
+        for target in targets:
             _canonical(target)
             try:
                 _node(target, directory=False)
@@ -194,7 +202,7 @@ def _ref_locks(runner, path: Path, common: Path, branch: str, head: str, *, owne
                 raise Keep("не подтверждён каталог замка текущей ветки Git")
     except (OSError, resource_paths.PathConflict) as exc:
         raise Keep("не удалось проверить блокировки текущей ветки Git") from exc
-    return locks[0], locks[1]
+    return tuple(locks)
 
 
 def check_dependencies(store, job, res: dict) -> None:
@@ -491,9 +499,10 @@ def check_policy(store, snapshot: dict) -> list[str]:
     return stamp
 
 
-def _remote_snapshot(runner, path: Path, common: Path, branch: str, head: str, tips: list[str]) -> dict:
-    """Use the live exact origin branch, not a possibly stale tracking ref."""
-    why = "не удалось подтвердить, что коммит сохранён в удалённой ветке origin"
+def _policy_origin(runner, path):
+    # The policy key always comes from the same configured origin. Looking it
+    # up locally proves nothing about publication of a commit.
+    why = "не удалось подтвердить origin для Git-политики"
     raw = _read(runner, path, "remote", "get-url", "--all", "origin").splitlines()
     if len(raw) != 1:
         raise Keep(why)
@@ -502,6 +511,13 @@ def _remote_snapshot(runner, path: Path, common: Path, branch: str, head: str, t
         raise Keep(why)
     if not (slug := gitpolicy.remote_slug(url)):
         raise Keep(why)
+    return url, {"remote": slug, "origin_hash": hashlib.sha256(os.fsencode(url)).hexdigest()}
+
+
+def _remote_snapshot(runner, path: Path, common: Path, branch: str, head: str, tips: list[str]) -> dict:
+    """Use the live exact origin branch, not a possibly stale tracking ref."""
+    why = "не удалось подтвердить, что коммит сохранён в удалённой ветке origin"
+    url, policy_origin = _policy_origin(runner, path)
     options = ("-c", "protocol.allow=never", "-c", "protocol.https.allow=always", "-c", "protocol.ssh.allow=always",
                "-c", "http.sslVerify=true", "-c", "http.followRedirects=false",
                "-c", "core.sshCommand=ssh -oBatchMode=yes -oStrictHostKeyChecking=yes")
@@ -510,19 +526,44 @@ def _remote_snapshot(runner, path: Path, common: Path, branch: str, head: str, t
     ref = f"refs/heads/{branch}"
     code, out = runner(_git(path, *options, "ls-remote", "--exit-code", "--refs", "--", url, ref))
     oid, sep, remote_ref = out.rstrip("\n").partition("\t")
+    if code or not sep or remote_ref != ref:
+        raise Keep(why)
+    _check_history(runner, path, common, head, tips, oid, why)
+    return {**policy_origin, "remote_ref": ref, "remote_head": oid}
+
+
+def _check_history(runner, path, common, head, tips, oid, why):
     try:
         (common / "info/grafts").lstat()
     except FileNotFoundError:
         pass
     else:
         raise Keep(why)
-    if (code or not sep or remote_ref != ref or not re.fullmatch(rf"[0-9a-f]{{{len(head)}}}", oid)
+    if (not re.fullmatch(rf"[0-9a-f]{{{len(head)}}}", oid)
             or _read(runner, path, "rev-parse", "--is-shallow-repository").strip() != "false"
             or runner(_git(path, "cat-file", "-t", oid)) != (0, "commit\n")
             or runner(_git(path, "rev-list", "--max-count=1", *tips, f"^{oid}", "--")) != (0, "")):
         raise Keep(why)
-    return {"remote": slug, "remote_ref": ref, "remote_head": oid,
-            "origin_hash": hashlib.sha256(os.fsencode(url)).hexdigest()}
+
+
+def _proof(runner, path, local, local_main):
+    common = Path(local["repo"]) / ".git"
+    head, tips = local["head"], local["history"]
+    if not local_main:
+        return _remote_snapshot(runner, path, common, local["branch"], head, tips)
+    if local["local_losses"]:
+        raise Keep("проверка по main разрешена только для копии без локальных потерь")
+    # Stashes are shared; do not guess their owner or treat them as integrated.
+    if runner(_git(path, "for-each-ref", "--format=%(refname)", "refs/stash")) != (0, ""):
+        raise Keep("найден stash или его отсутствие не подтверждено")
+    _, policy_origin = _policy_origin(runner, path)
+    oid = _read(runner, path, "show-ref", "--verify", "--hash", _MAIN_REF).strip()
+    # A revision walk alone need not report non-commit operands. The raw
+    # object IDs in the checkout's history must themselves name commits.
+    if _read(runner, path, "rev-parse", "--revs-only", *(tip + "^{commit}" for tip in tips)).splitlines() != tips:
+        raise Keep("не все указатели локальной истории подтверждены как коммиты")
+    _check_history(runner, path, common, head, tips, oid, "HEAD или история копии не подтверждены в локальном main")
+    return {**policy_origin, "main_ref": _MAIN_REF, "main_head": oid}
 
 
 def _history(payloads: dict[str, bytes], head: str) -> list[str]:
@@ -572,7 +613,7 @@ def _checked_admin(path, repo, branch, *, owned=None):
             yield _CheckedAdmin(folder, mount, scan, gitfile, pointer, admin, admin_files, payloads)
 
 
-def _inspect(store, job, res, runner, *, owned=None) -> dict:
+def _inspect(store, job, res, runner, *, owned=None, local_main=False) -> dict:
     path, branch = Path(res["ref"]), res["meta"]["branch"]
     repo = resource_paths.canonical(res["meta"]["repo"])
     jobs_dir = jobspace.jobs_dir(store, store.workspace_id)
@@ -600,7 +641,7 @@ def _inspect(store, job, res, runner, *, owned=None) -> dict:
         if pointers != {".git": pointer} or files.pop(".git")[2] != gitfile[2]:
             raise Keep("указатель отдельной рабочей копии изменился")
         details = _content(runner, path, identity["head"], files, admin_files, gitfile[2], scan.deadline)
-    _ref_locks(runner, path, repo / ".git", branch, identity["head"], owned=owned)
+    _ref_locks(runner, path, repo / ".git", branch, identity["head"], owned=owned, local_main=local_main)
     _assert_idle(path, admin)
     # Own lock creation changes the admin root timestamps, not the verified file entries.
     nodes = json.dumps(scan.receipt, sort_keys=True, separators=(",", ":")).encode("ascii")
@@ -613,13 +654,12 @@ _CHECK_ERRORS = (OSError, RuntimeError, ValueError, KeyError, TypeError, Attribu
                  subprocess.TimeoutExpired, sqlite3.Error)
 
 
-def snapshot(store, job, res, runner) -> dict:
-    """Inspect local data and prove the commits are recoverable from the live origin."""
+def snapshot(store, job, res, runner, local_main=False) -> dict:
+    """Bind recovery to one exact source; never fall back when rechecking it."""
     try:
-        local = _inspect(store, job, res, runner)
-        origin = _remote_snapshot(runner, Path(res["ref"]), Path(local["repo"]) / ".git",
-                                  local["branch"], local["head"], local["history"])
-        return {**local, **origin, "policy": check_policy(store, {**local, **origin})}
+        local = _inspect(store, job, res, runner, local_main=local_main)
+        proof = _proof(runner, Path(res["ref"]), local, local_main)
+        return {**local, **proof, "policy": check_policy(store, {**local, **proof})}
     except _CHECK_ERRORS as exc:
         raise Keep("не удалось подтвердить читаемый снимок рабочей копии") from exc
 
@@ -662,14 +702,15 @@ def remove(store, job, runner, res: dict, expected: dict, *, user_approved: bool
             current = _identity(runner, source, repo, branch)
             if checked.admin != admin or any(current[k] != expected[k] for k in current):
                 raise Keep("идентичность рабочей копии изменилась после превью")
-            refs = _ref_locks(runner, source, common, branch, head)
+            local_main = expected.get("main_ref") == _MAIN_REF
+            refs = _ref_locks(runner, source, common, branch, head, local_main=local_main)
         with _hold_locks((*refs, admin / "index.lock", admin / "HEAD.lock")) as owned:
             # Network check first; don't introduce a network wait between the
             # last local scan/idle check and the recursive Git command.
-            origin = _remote_snapshot(runner, source, common, branch, head, expected["history"])
-            local = _inspect(store, job, res, runner, owned=owned)
+            proof = _proof(runner, source, expected, local_main)
+            local = _inspect(store, job, res, runner, owned=owned, local_main=local_main)
             policy = check_policy(store, expected)
-            if {**local, **origin, "policy": policy} != expected:
+            if {**local, **proof, "policy": policy} != expected:
                 raise Keep("состояние, история или перечень локальных потерь изменились после превью")
             losses = bool(local["local_losses"])
             if losses and not (user_approved and discard_local_changes):

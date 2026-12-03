@@ -99,6 +99,11 @@ SESSION_MARK = "Взято сессией"
 KEY_RE = re.compile(r"\b([A-Z][A-Z0-9]+-\d+)\b")
 
 
+def looks_like_claim(text: str) -> bool:
+    """Even a malformed or misclassified marker is not proof of *no* claim."""
+    return text.lstrip().startswith(SESSION_MARK)
+
+
 @dataclass
 class Item:
     n: int

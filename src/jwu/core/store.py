@@ -2540,11 +2540,11 @@ class Store:
                            status: str | None = None, *, branch: str = "",
                            commit: str = "") -> JobRecord:
         """Write and touch the job without committing the caller's transaction."""
-        from .todo import SESSION_MARK
+        from .todo import looks_like_claim
 
         # A claim changes the owner epoch. Check it in the writer transaction;
         # import may already have a pending write in this connection.
-        claim = kind == "note" and text.startswith(SESSION_MARK)
+        claim = looks_like_claim(text)
         if claim and not self.conn.in_transaction:
             self.conn.execute("BEGIN IMMEDIATE")
         uid = self._require_own_job(job_id)
@@ -2686,7 +2686,7 @@ class Store:
                            commit=last_git.commit if last_git else "")
             keys = self._insert_handoff_notes(data) if save_context else []
             if cleanup_preview_token:
-                jobcleanup.seal_close(self, job, cleanup_preview_token, plan)
+                jobcleanup.seal_close(self, job, cleanup_preview_token, plan, session)
         return False, keys
 
     def save_job_handoff(self, data: Handoff) -> list[str]:

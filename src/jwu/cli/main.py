@@ -4319,6 +4319,7 @@ def job_done(
     lifecycle_token: str = typer.Option("", "--lifecycle-token", help="Токен из job show ID --json до согласования; вместо --cleanup-preview."),
 ) -> None:
     """Пометить работу завершённой; выжимка уезжает заметкой-контекстом на задачу и её PR."""
+    from ..core.jobcleanup import LocalCliSession
     from ..core.jobspace import JobSpaceError
 
     if cleanup_opt:
@@ -4334,7 +4335,7 @@ def job_done(
         try:
             already_closed, keys = store.close_job(job_id, summary=summary, save_context=not no_note,
                                                   cleanup_preview_token=cleanup_preview_token,
-                                                  session=os.environ.get("JWU_SESSION_NAME", "").strip(),
+                                                  session=LocalCliSession(os.environ.get("JWU_SESSION_NAME", "").strip()),
                                                   lifecycle_token=lifecycle_token)
         except (ValueError, JobSpaceError) as exc:
             err.print(str(exc), markup=False, highlight=False)
@@ -4672,7 +4673,7 @@ def job_cleanup(
         raise typer.Exit(code=1)
     # A direct invocation already has local OS access to the registry and files.
     # This value only selects the recorded board role; never forward it from shared MCP.
-    session = os.environ.get("JWU_SESSION_NAME", "").strip()
+    session = jobcleanup.LocalCliSession(os.environ.get("JWU_SESSION_NAME", "").strip())
     try:
         with _store() as store:
             if store.get_workspace(store.workspace_id).slug != _WORKSPACE_ARG:
@@ -4700,6 +4701,8 @@ def job_cleanup(
                 if item.get("action") == "remove":
                     identity = item["identity"]
                     console.print(f"  {identity['repo']} · {identity['branch']} @ {identity['head']}", markup=False)
+                    if "main_ref" in identity:
+                        console.print(f"  Локальная история сохранена: {identity['main_ref']} @ {identity['main_head']}", markup=False)
                     console.print("  Остановите писателей: внешняя запись после проверки не исключена.", markup=False)
                 if item.get("file") and item.get("records"):
                     refs = ", ".join(f"#{record}" for record in item["records"])

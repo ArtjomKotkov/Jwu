@@ -53,7 +53,7 @@ class Docker:
 
 
 @pytest.fixture
-def env(tmp_path, monkeypatch):
+def env(tmp_path, monkeypatch, request):
     docker = Docker()
     monkeypatch.delenv("DOCKER_CONTEXT", raising=False)
     monkeypatch.delenv("DOCKER_HOST", raising=False)
@@ -63,7 +63,8 @@ def env(tmp_path, monkeypatch):
                         lambda endpoint: docker.socket if endpoint.startswith("unix:") else socket_identity(endpoint))
     with Store(tmp_path / "jobcleanup.db") as store:
         job = store.create_job("TEST-1")
-        store.add_job_record(job.id, f"{todo.SESSION_MARK} «test-owner»: TEST-1 — задача")
+        if getattr(request, "param", "board") != "direct":
+            store.add_job_record(job.id, f"{todo.SESSION_MARK} «test-owner»: TEST-1 — задача")
         yield store, job, docker
 
 
@@ -232,12 +233,15 @@ def worktree(tmp_path, env, monkeypatch):
     # Redirect the live-origin probe to a disposable bare repo. No network.
     remote = tmp_path / "origin.git"
     _git(repo, "init", "--bare", "--template=", str(remote))
-    _git(repo, "push", str(remote), "topic")
+    board_job = jobcleanup._owner(store.get_job(job.id), "test-owner") is not None
+    if board_job:
+        _git(repo, "push", str(remote), "topic")
     _git(repo, "remote", "add", "origin", "https://example.invalid/team/repo.git")
     run = jobcleanup._run
 
     def test_origin(cmd):
         if cmd[0] == "git" and "ls-remote" in cmd and "--get-url" not in cmd:
+            assert board_job, "direct cleanup must not query the remote"
             assert cmd[-2:] == ["https://example.invalid/team/repo.git", "refs/heads/topic"]
             return run(jobremoval._git(repo, "ls-remote", "--exit-code", "--refs", str(remote), cmd[-1]))
         return run(cmd)
@@ -1355,3 +1359,146 @@ def test_subprocess_combines_budget_and_retains_small_streams():
     assert bounded_process.run(cmd, max_output=6) == (0, b"out", b"err")
     with pytest.raises(bounded_process.OutputLimitExceeded):
         bounded_process.run(cmd, max_output=5)
+
+
+@pytest.mark.parametrize("env", ["direct"], indirect=True)
+class TestDirectWorktree:
+    local = jobcleanup.LocalCliSession("")
+
+    def plan(self, store, job, rid):
+        return jobcleanup.preview(store, job.id, session=self.local, after_close=True, resource_ids=[rid])
+
+    def test_scoped_cli_unpublished_topic_integrated_in_local_main(self, env, worktree, monkeypatch):
+        store, job, _ = env
+        repo, copy, rid = worktree
+        _new_commit_without_editor_state(copy)
+        _git(repo, "merge", "--ff-only", "topic")
+        _git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+             "commit", "--allow-empty", "-m", "later on main")
+        head, main = (_git(repo, "rev-parse", ref).strip() for ref in ("refs/heads/topic", "refs/heads/main"))
+        assert head != main and not _git(repo.parent / "origin.git", "for-each-ref", "refs/heads")
+        note = store.add_job_record(job.id, "Historical direct job, with no board assignment")
+        policy = gitpolicy.load(store)
+        policy.ops["worktree"] = "ask"
+        gitpolicy.save(store, policy)
+        workspace = store.get_workspace(store.workspace_id)
+        monkeypatch.delenv("JWU_SESSION_NAME")
+        monkeypatch.setattr(cli, "_store", lambda: Store(store.path, store.workspace_id))
+        monkeypatch.setattr(mcp, "_job_write_store", lambda workspace: store)
+        monkeypatch.setattr(mcp, "_resolve", lambda slug: workspace)
+        args = ["--workspace", workspace.slug, "job"]
+        cleanup = [*args, "cleanup", str(job.id)]
+        runner = CliRunner()
+        inventory = asyncio.run(mcp.jwu_job_cleanup(job.id, workspace=workspace.slug, after_close=True, resource_ids=[rid]))
+        assert not inventory["planned"] and not inventory["preview_token"]
+        assert not json.loads(runner.invoke(cli.app, [*cleanup, "--after-close", "--json"]).stdout)["preview_token"]
+        preview = runner.invoke(cli.app, [*cleanup, "--after-close", "--resource-id", str(rid), "--json"])
+        assert preview.exit_code == 0, preview.output
+        plan = json.loads(preview.stdout)
+        assert not plan["kept"], plan
+        item, = plan["planned"]
+        assert item["requires_approval"] and not item["local_losses"]
+        assert item["identity"] == {"repo": str(repo), "branch": "topic", "head": head, "remote": "team/repo",
+                                    "main_ref": "refs/heads/main", "main_head": main}
+        token = plan["preview_token"]
+        with pytest.raises(ValueError, match="MCP не подтверждает владельца"):
+            asyncio.run(mcp.jwu_job_close(job.id, "done", workspace=workspace.slug, cleanup_preview_token=token))
+        with pytest.raises(jobspace.JobSpaceError, match="локальный CLI"):
+            _close_with(store, job, plan, session="")
+        close = runner.invoke(cli.app, [*args, "done", str(job.id), "--summary", "done", "--cleanup-preview", token])
+        assert close.exit_code == 0 and store.get_job(job.id).status == "done" and copy.is_dir(), close.output
+        with pytest.raises(ValueError, match="MCP не подтверждает владельца"):
+            asyncio.run(mcp.jwu_job_cleanup(job.id, dry_run=False, workspace=workspace.slug, preview_token=token, user_approved=True))
+        with pytest.raises(jobspace.JobSpaceError, match="локальный CLI"):
+            _apply(store, job, _no_removal, plan, session="test-owner")
+        apply = [*cleanup, "--apply", token, "--json"]
+        assert runner.invoke(cli.app, apply).exit_code == 1 and copy.is_dir()
+        result = runner.invoke(cli.app, [*apply, "--yes"])
+        assert result.exit_code == 0 and json.loads(result.stdout)["removed"][0]["resource_id"] == rid, result.output
+        assert not copy.exists() and not store.job_resources(job.id)
+        assert _git(repo, "rev-parse", "refs/heads/topic").strip() == head
+        assert _git(repo, "rev-parse", "refs/heads/main").strip() == main
+        records = store.get_job(job.id).records
+        assert note in records and not any(todo.looks_like_claim(r.text) for r in records)
+
+    @pytest.mark.parametrize("change,reason", [("unmerged", "история"), ("reflog", "история"), ("dirty", "потерь"),
+        ("stash", "stash"), ("draft", "черновик"), ("claim", "владельца"), ("malformed", "владельца")])
+    def test_no_local_proof(self, env, worktree, change, reason):
+        store, job, _ = env
+        _, copy, rid = worktree
+        if change in {"unmerged", "reflog"}:
+            _new_commit_without_editor_state(copy)
+            if change == "reflog":
+                _git(copy, "reset", "--hard", "HEAD^")
+        elif change == "dirty":
+            _local_changes(copy)
+        elif change == "stash":
+            (copy / "code.txt").write_text("not integrated")
+            _git(copy, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "stash", "push")
+        elif change == "draft":
+            (_admin_path(copy) / "COMMIT_EDITMSG").write_text("private draft")
+        else:
+            store.add_job_record(job.id, f"{todo.SESSION_MARK} «other»" if change == "claim" else f" {todo.SESSION_MARK} ?")
+        report = self.plan(store, job, rid)
+        assert not report["preview_token"] and reason in report["kept"][0]["reason"], report
+        assert copy.is_dir() and store.job_worktree(job.id)["id"] == rid
+
+    @pytest.mark.parametrize("when", ["before-close", "before-apply"])
+    def test_claim_invalidates_receipt(self, env, worktree, when):
+        store, job, _ = env
+        _, copy, rid = worktree
+        plan = self.plan(store, job, rid)
+        if when == "before-apply":
+            _close_with(store, job, plan, session=self.local)
+        store.add_job_record(job.id, f"{todo.SESSION_MARK} «test-owner»")
+        new_role = jobcleanup.LocalCliSession("test-owner")
+        with pytest.raises(jobspace.JobSpaceError, match="локальный CLI"):
+            if when == "before-close":
+                _close_with(store, job, plan, session=new_role)
+            else:
+                _apply(store, job, _no_removal, plan, session=new_role)
+        assert copy.is_dir() and store.job_worktree(job.id)["id"] == rid
+        assert store.get_job(job.id).status == ("active" if when == "before-close" else "done")
+
+    def test_close_rechecks_selected_registry_row(self, env, worktree):
+        store, job, _ = env
+        _, copy, rid = worktree
+        plan = self.plan(store, job, rid)
+        with store.job_write():
+            store.conn.execute("UPDATE job_resources SET created_at = 'replaced' WHERE id = ?", (rid,))
+        with pytest.raises(jobspace.JobSpaceError, match="регистрация изменилась"):
+            _close_with(store, job, plan, session=self.local)
+        assert store.get_job(job.id).status == "active" and copy.is_dir()
+
+    @pytest.mark.parametrize("change", ["main", "deny", "dirty"])
+    def test_late_change_preserves_copy(self, env, worktree, change, monkeypatch):
+        store, job, _ = env
+        repo, copy, rid = worktree
+        plan = self.plan(store, job, rid)
+        _close_with(store, job, plan, session=self.local)
+        arm = jobcleanup._arm_remove
+
+        def change_after_arm(*args):
+            arm(*args)
+            if change == "main":
+                _new_commit_without_editor_state(repo)  # even a still-reachable, advanced main is a new proof
+            elif change == "dirty":
+                (copy / "draft").write_text("keep me")
+            else:
+                policy = gitpolicy.load(store)
+                policy.ops["worktree"] = "deny"
+                gitpolicy.save(store, policy)
+
+        monkeypatch.setattr(jobcleanup, "_arm_remove", change_after_arm)
+        report = _apply(store, job, _no_removal, plan, session=self.local)
+        assert report["kept"] and not report["removed"] and copy.is_dir() and store.job_worktree(job.id)["id"] == rid
+
+    def test_report_and_port_still_need_board_owner(self, env):
+        store, job, _ = env
+        port, _ = _port(store, job)
+        # Model a pre-existing registry row; direct jobs cannot start reports either.
+        with store.job_write():
+            report = store._insert_job_resource(job.uid, "report", "test", {})
+        for rid in (port, report):
+            plan = self.plan(store, job, rid)
+            assert plan["kept"][0]["resource_id"] == rid and not plan["preview_token"]

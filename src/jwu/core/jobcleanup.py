@@ -68,6 +68,42 @@ def _owner(job: Job, session: str) -> int | None:
     return claim.id if match and match[1] == session else None
 
 
+class LocalCliSession(str):
+    """In-process marker from the scoped CLI. A role string from the wire is not this context."""
+
+
+# Zero in the non-null reservation column denotes absence, not a journal claim.
+_UNCLAIMED = 0
+
+
+def _direct_job(job: Job, session: str) -> bool:
+    return isinstance(session, LocalCliSession) and not any(todo.looks_like_claim(r.text) for r in job.records)
+
+
+def _check_owner(job: Job, plan: dict, session: str) -> None:
+    if plan["claim"] == _UNCLAIMED:
+        entries = plan["entries"]
+        if (_direct_job(job, session) and plan["after_close"] and len(entries) == 1
+                and entries[0]["resource"]["kind"] == "worktree"
+                and entries[0]["snapshot"].get("main_ref") == "refs/heads/main"
+                and entries[0]["snapshot"].get("local_losses") == []):
+            return
+    elif plan["claim"] is not None and _owner(job, session) == plan["claim"] and session == plan["session"]:
+        return
+    raise jobspace.JobSpaceError("Нужен тот же подтверждённый владелец работы или локальный CLI без назначения")
+
+
+def _check_direct_selection(store: Store, job: Job, plan: dict) -> None:
+    entry, = plan["entries"]
+    res = entry["resource"]
+    try:
+        _resource_stamp(store, job, res)
+        jobremoval.check_dependencies(store, job, res)
+        jobremoval.check_registry(store, res)
+    except _Keep as exc:
+        raise jobspace.JobSpaceError(str(exc)) from exc
+
+
 def _identity(res: dict) -> dict:
     return {"resource_id": res["id"], "kind": res["kind"], "ref": res["ref"]}
 
@@ -229,6 +265,7 @@ def preview(store: Store, job_id: int, *, session: str, resource_ids: list[int] 
     runner = runner or _run
     job = _job(store, job_id)
     claim = _owner(job, session) if job.status == "active" else None
+    epoch = claim
     rows = store.job_resources(job_id)
     if resource_ids is not None:
         ids = set(resource_ids)
@@ -243,14 +280,19 @@ def preview(store: Store, job_id: int, *, session: str, resource_ids: list[int] 
             kept.append(_reservation_kept(res, busy))
             continue
         if res["kind"] == "worktree":
-            if claim is None or not after_close:
-                kept.append(_kept(res, "Удаление копии требует превью владельца с after_close и закрытия по его токену"))
+            direct = (claim is None and job.status == "active" and after_close
+                      and resource_ids == [res["id"]] and _direct_job(job, session))
+            if (claim is None and not direct) or not after_close:
+                kept.append(_kept(res, "Нужно превью владельца или локальное превью прямой работы по ID копии с after_close"))
                 continue
             try:
-                snapshot = jobremoval.snapshot(store, job, res, runner)
+                snapshot = jobremoval.snapshot(store, job, res, runner, direct)
+                if direct:
+                    epoch = _UNCLAIMED
                 entries.append({"resource": res, "snapshot": snapshot})
                 planned.append({**_identity(res), "action": "remove",
-                                "identity": {k: snapshot[k] for k in ("repo", "branch", "head", "remote", "remote_ref", "remote_head")},
+                                "identity": {k: snapshot[k] for k in ("repo", "branch", "head", "remote",
+                                             "remote_ref", "remote_head", "main_ref", "main_head") if k in snapshot},
                                 "local_losses": snapshot["local_losses"], "loss_digest": snapshot["loss_digest"],
                                 "requires_approval": bool(snapshot["local_losses"]) or snapshot["policy"][0] == "ask"})
             except _Keep as exc:
@@ -288,9 +330,15 @@ def preview(store: Store, job_id: int, *, session: str, resource_ids: list[int] 
     if entries:
         token = secrets.token_hex(32)
         now = time.time()
-        plan = {"entries": entries, "kept": kept, "claim": claim, "session": session,
+        plan = {"entries": entries, "kept": kept, "claim": epoch, "session": session if claim is not None else "",
                 "job_generation": job.lifecycle_token, "after_close": after_close, "closed_generation": None}
-        with store.conn:
+        with _write(store):
+            current = _job(store, job_id)
+            _check_owner(current, plan, session)
+            if current.uid != job.uid or current.lifecycle_token != job.lifecycle_token or current.status != "active":
+                raise jobspace.JobSpaceError("Работа изменилась во время превью")
+            if plan["claim"] == _UNCLAIMED:
+                _check_direct_selection(store, current, plan)
             store.conn.execute("DELETE FROM job_cleanup_previews WHERE expires_at <= ?", (now,))
             store.conn.execute(
                 "INSERT INTO job_cleanup_previews (token, workspace_id, job_uid, expires_at, plan) VALUES (?, ?, ?, ?, ?)",
@@ -306,9 +354,7 @@ def _load_plan(store: Store, job: Job, token: str, session: str) -> dict:
     if row is None:
         raise jobspace.JobSpaceError("Превью не найдено для этой работы, истекло или уже применялось")
     plan = json.loads(row["plan"])
-    claim = _owner(job, session)
-    if claim is None or claim != plan["claim"] or session != plan["session"]:
-        raise jobspace.JobSpaceError("Нужен тот же подтверждённый владелец работы")
+    _check_owner(job, plan, session)
     return plan
 
 
@@ -317,6 +363,8 @@ def plan_to_close(store: Store, job: Job, token: str, session: str) -> dict | No
     if not _FULL_ID.fullmatch(token):
         raise jobspace.JobSpaceError("Нужен исходный preview_token для закрытия")
     plan = _load_plan(store, job, token, session)
+    if plan["claim"] == _UNCLAIMED:
+        _check_direct_selection(store, job, plan)
     closed_generation = plan.get("closed_generation")
     if plan.get("after_close") and closed_generation:
         if job.status == "done" and closed_generation == job.lifecycle_token:
@@ -329,9 +377,11 @@ def plan_to_close(store: Store, job: Job, token: str, session: str) -> dict | No
     return plan
 
 
-def seal_close(store: Store, job: Job, token: str, plan: dict) -> None:
+def seal_close(store: Store, job: Job, token: str, plan: dict, session: str) -> None:
     """Bind the original selection to this exact transition, not to any done status."""
-    plan["closed_generation"] = _job(store, job.id).lifecycle_token
+    closed = _job(store, job.id)
+    _check_owner(closed, plan, session)
+    plan["closed_generation"] = closed.lifecycle_token
     result = store.conn.execute("UPDATE job_cleanup_previews SET plan = ? WHERE token = ?",
                                 (_json(plan), _hash(token)))
     if result.rowcount != 1:
@@ -367,8 +417,7 @@ def _resource_stamp(store: Store, job: Job, res: dict) -> str:
 
 
 def _check_job(job: Job, plan: dict, session: str) -> None:
-    if _owner(job, session) != plan["claim"]:
-        raise jobspace.JobSpaceError("Нужен тот же подтверждённый владелец работы")
+    _check_owner(job, plan, session)
     if plan["after_close"] and (job.status != "done" or not plan.get("closed_generation")):
         raise jobspace.JobSpaceError("Сначала закройте работу с исходным preview_token; статус должен быть done")
     if not plan["after_close"] and job.status != "active":
@@ -483,7 +532,8 @@ def _record_removal(store: Store, job: Job, res: dict, expected: dict, stamp: st
     store._insert_job_record(job.id, f"Удалена рабочая копия #{res['id']}: {res['ref']}; ветка не удалялась"
                              f"; снимок SHA-256 {expected['loss_digest']}{detail}",
                              branch=expected["branch"], commit=expected["head"])
-    return {**_identity(res), "head": expected["head"], "remote_head": expected["remote_head"]}
+    return {**_identity(res), "head": expected["head"],
+            **{k: expected[k] for k in ("remote_head", "main_ref", "main_head") if k in expected}}
 
 
 def _finish(store: Store, job: Job, plan: dict, session: str, attempt: str,
@@ -553,7 +603,7 @@ def apply(store: Store, job_id: int, *, session: str, preview_token: str, user_a
                 try:
                     if res["kind"] == "worktree":
                         jobremoval.require_current_snapshot(expected)
-                        if jobremoval.snapshot(store, job, res, runner) != expected:
+                        if jobremoval.snapshot(store, job, res, runner, plan["claim"] == _UNCLAIMED) != expected:
                             raise _Keep("состояние рабочей копии изменилось после превью")
                         _arm_remove(store, job, plan, session, res, expected, attempt)
                         armed = True
