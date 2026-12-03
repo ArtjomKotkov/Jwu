@@ -8,14 +8,14 @@ from jwu.core.jira import JiraClient
 from jwu.core.models import Delta, Issue, Mention, PR
 
 JIRA = "https://jira.test"
-ME = ("alice", "Алиса Доу")
+ME = ("demo-user", "Мой профиль")
 
 
 def _issues():
     return {
-        "SHOP-243": Issue(key="SHOP-243", assignee="Алиса Доу", reporter="QA"),
-        "CORE-12728": Issue(key="CORE-12728", assignee="Иван Иванов", reporter="QA"),
-        "CHAT-336": Issue(key="CHAT-336", assignee="Пётр Петров", reporter="Алиса Доу"),
+        "DEMO-1": Issue(key="DEMO-1", assignee="Мой профиль", reporter="QA"),
+        "DEMO-2": Issue(key="DEMO-2", assignee="Автор примера", reporter="QA"),
+        "DEMO-3": Issue(key="DEMO-3", assignee="Редактор примера", reporter="Мой профиль"),
         "PROJ-1": Issue(key="PROJ-1", assignee="Коллега"),
         "PROJ-2": Issue(key="PROJ-2", assignee="Коллега"),
         "PROJ-3": Issue(key="PROJ-3", assignee=""),
@@ -31,44 +31,44 @@ def _prs():
 def test_role_priority():
     mine, review = _prs()
     roles = notify.resolve_roles(
-        ["SHOP-243", "PROJ-1", "CHAT-336", "PROJ-2", "PROJ-3", "CORE-12728",
+        ["DEMO-1", "PROJ-1", "DEMO-3", "PROJ-2", "PROJ-3", "DEMO-2",
          "P/r#10", "P/r#20"],
         me=ME, issues=_issues(), my_prs=mine, review_prs=review, mention_keys=["PROJ-3"])
     got = {k: (r.label, r.mine) for k, r in roles.items()}
     assert got == {
-        "SHOP-243": (notify.ROLE_ASSIGNEE, True),
+        "DEMO-1": (notify.ROLE_ASSIGNEE, True),
         "PROJ-1": (notify.ROLE_MY_PR, True),            # задача моего PR
-        "CHAT-336": (notify.ROLE_REPORTER, False),
+        "DEMO-3": (notify.ROLE_REPORTER, False),
         "PROJ-2": (notify.ROLE_REVIEWER, False),         # задача PR на моём ревью
         "PROJ-3": (notify.ROLE_MENTIONED, False),
-        "CORE-12728": (notify.ROLE_WATCHER, False),
+        "DEMO-2": (notify.ROLE_WATCHER, False),
         "P/r#10": (notify.ROLE_MY_PR, True),
         "P/r#20": (notify.ROLE_REVIEWER, False),
     }
-    assert roles["SHOP-243"].assignee_is_me and roles["CORE-12728"].assignee == "Иван Иванов"
+    assert roles["DEMO-1"].assignee_is_me and roles["DEMO-2"].assignee == "Автор примера"
 
 
 def test_fresh_assignee_from_status_wins():
-    roles = notify.resolve_roles(["CORE-12728"], me=ME, issues=_issues(),
-                                 status={"CORE-12728": {"actor": "Kate Brown",
-                                                             "assignee": "Алиса Доу"}})
-    role = roles["CORE-12728"]
-    assert role.mine and role.label == notify.ROLE_ASSIGNEE and role.actor == "Kate Brown"
+    roles = notify.resolve_roles(["DEMO-2"], me=ME, issues=_issues(),
+                                 status={"DEMO-2": {"actor": "Demo Reviewer",
+                                                             "assignee": "Мой профиль"}})
+    role = roles["DEMO-2"]
+    assert role.mine and role.label == notify.ROLE_ASSIGNEE and role.actor == "Demo Reviewer"
 
 
 def _note():
     deltas = [
-        Delta(key="SHOP-243", kind="returned_from_testing", summary="Проблема при выгрузке статистики",
-              detail="ACME TESTING → DEFECT"),
-        Delta(key="CORE-12728", kind="qa_comment", summary="Баг хронологии сообщений",
-              detail="+1 комм. от Kate Brown"),
+        Delta(key="DEMO-1", kind="returned_from_testing", summary="Пустой файл примера",
+              detail="TESTING → DEFECT"),
+        Delta(key="DEMO-2", kind="qa_comment", summary="Неверный порядок строк",
+              detail="+1 комм. от Demo Reviewer"),
     ]
-    mentions = [Mention(task_key="CHAT-336", author="Tom Hill", text="[~alice] Стенд готов")]
+    mentions = [Mention(task_key="DEMO-3", author="Demo Reporter", text="[~demo-user] Стенд готов")]
     note = notify.build_notification("work", deltas, mentions)
     note.roles = notify.resolve_roles(
-        ["SHOP-243", "CORE-12728", "CHAT-336"], me=ME, issues=_issues(),
-        mention_keys=["CHAT-336"],
-        status={"SHOP-243": {"actor": "Мария QA", "assignee": "Алиса Доу"}})
+        ["DEMO-1", "DEMO-2", "DEMO-3"], me=ME, issues=_issues(),
+        mention_keys=["DEMO-3"],
+        status={"DEMO-1": {"actor": "Тестовый QA", "assignee": "Мой профиль"}})
     return note
 
 
@@ -80,10 +80,10 @@ def _plain(text):
 
 def test_format_two_messages_with_assignee_rows():
     mine, part = notify.format_messages(_note())               # «Моё» и «Участвую» — два сообщения
-    assert "📌 Моё" in mine and "SHOP-243" in mine and "CORE-12728" not in mine
-    assert "👥 Участвую" in part and "CORE-12728" in part
-    assert "исполнитель" in _plain(mine) and "Мария QA" in _plain(mine)   # кто перевёл — у события статуса
-    assert "исполнитель Иван Иванов" in _plain(part) and "исполнитель Пётр Петров" in _plain(part)
+    assert "📌 Моё" in mine and "DEMO-1" in mine and "DEMO-2" not in mine
+    assert "👥 Участвую" in part and "DEMO-2" in part
+    assert "исполнитель" in _plain(mine) and "Тестовый QA" in _plain(mine)   # кто перевёл — у события статуса
+    assert "исполнитель Автор примера" in _plain(part) and "исполнитель Редактор примера" in _plain(part)
     assert "наблюдаю" not in part and "<blockquote>" in mine
     assert "↩️ <b>вернули с тестов</b>" in mine and "📣 <b>упоминание</b>" in part
 
@@ -104,26 +104,26 @@ def test_without_roles_old_format():
     note = _note()
     note.roles = {}
     text = notify.format_message(note)
-    assert "━━" not in text and "исполнитель" not in text and "SHOP-243" in text
+    assert "━━" not in text and "исполнитель" not in text and "DEMO-1" in text
 
 
 @respx.mock
 def test_jira_status_actor():
-    respx.get(f"{JIRA}/rest/api/2/issue/SHOP-243").mock(return_value=httpx.Response(200, json={
-        "fields": {"assignee": {"displayName": "Алиса Доу"}},
+    respx.get(f"{JIRA}/rest/api/2/issue/DEMO-1").mock(return_value=httpx.Response(200, json={
+        "fields": {"assignee": {"displayName": "Мой профиль"}},
         "changelog": {"histories": [
-            {"author": {"displayName": "Старый"}, "created": "2026-09-20",
-             "items": [{"field": "status", "fromString": "Open", "toString": "ACME TESTING"}]},
-            {"author": {"displayName": "Мария QA"}, "created": "2026-09-25",
-             "items": [{"field": "status", "fromString": "ACME TESTING", "toString": "DEFECT"}]},
-            {"author": {"displayName": "Кто-то"}, "created": "2026-09-26",
-             "items": [{"field": "assignee", "toString": "Алиса Доу"}]},
+            {"author": {"displayName": "Старый"}, "created": "2020-01-01",
+             "items": [{"field": "status", "fromString": "Open", "toString": "TESTING"}]},
+            {"author": {"displayName": "Тестовый QA"}, "created": "2020-01-02",
+             "items": [{"field": "status", "fromString": "TESTING", "toString": "DEFECT"}]},
+            {"author": {"displayName": "Кто-то"}, "created": "2020-01-03",
+             "items": [{"field": "assignee", "toString": "Мой профиль"}]},
         ]}}))
     client = JiraClient(JIRA, "tok")
     try:
-        got = client.status_actor("SHOP-243")
+        got = client.status_actor("DEMO-1")
     finally:
         client.close()
-    assert got == {"actor": "Мария QA", "from": "ACME TESTING", "to": "DEFECT", "at": "2026-09-25",
-                   "assignee": "Алиса Доу"}
+    assert got == {"actor": "Тестовый QA", "from": "TESTING", "to": "DEFECT", "at": "2020-01-02",
+                   "assignee": "Мой профиль"}
     assert respx.calls.last.request.url.params["expand"] == "changelog"

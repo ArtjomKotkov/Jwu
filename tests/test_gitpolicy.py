@@ -195,8 +195,8 @@ def test_request_ttl_setting_and_old_schema(store):
 @pytest.mark.parametrize("url, slug", [
     ("ssh://git@git.example:7999/proj/app.git", "proj/app"),
     ("https://git.example/scm/PROJ/app.git", "proj/app"),
-    ("git@github.com:me/dndeck.git", "me/dndeck"),
-    ("https://github.com/me/dndeck", "me/dndeck"),
+    ("git@github.com:me/demo.git", "me/demo"),
+    ("https://github.com/me/demo", "me/demo"),
     ("", ""),
 ])
 def test_remote_slug(url, slug):

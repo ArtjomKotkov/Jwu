@@ -36,7 +36,7 @@
 # mentions = "(comment ~ currentUser() OR watcher = currentUser()) AND updated >= -14d ORDER BY updated DESC"
 
 # Support — второй Jira-инстанс (тот же REST API, другой хост). Опционален: не задан —
-# и jwu ведёт себя как раньше. Задачи с префиксом ключа = project (напр. SUP-39336)
+# и jwu ведёт себя как раньше. Задачи с префиксом ключа = project (напр. SUP-7)
 # резолвятся сюда, остальные — в основную jira. Секреты у него свои.
 # [support]
 # base_url = "https://support.example.com"
@@ -56,7 +56,7 @@
 # api_url = "https://api.github.com"     # GHE: https://ghe.example.com/api/v3
 # web_url = "https://github.com"         # GHE: https://ghe.example.com
 # owner = "my-org"                      # организация или пользователь
-# repos = "dndeck,dndeck-ui"             # пусто => все репозитории owner'а
+# repos = "demo,demo-ui"             # пусто => все репозитории owner'а
 # username = ""                          # мой логин; пусто => берётся из /user
 
 # Jenkins опционален: статусы сборок jwu берёт из Bitbucket и без него, токен нужен

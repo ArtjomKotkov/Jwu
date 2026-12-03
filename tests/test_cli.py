@@ -37,7 +37,7 @@ def test_changes_empty_json(monkeypatch, tmp_path):
 def test_job_lifecycle_cli(monkeypatch, tmp_path):
     _patch_store(monkeypatch, tmp_path)
 
-    res = runner.invoke(cli.app, ["job", "start", "PROJ-399", "--title", "dev", "--json"])
+    res = runner.invoke(cli.app, ["job", "start", "DEMO-2", "--title", "dev", "--json"])
     assert res.exit_code == 0
     job_id = json.loads(res.stdout)["id"]
 
@@ -50,7 +50,7 @@ def test_job_lifecycle_cli(monkeypatch, tmp_path):
     assert payload["records"][0]["kind"] == "phase"
     assert payload["prs"][0]["pr_id"] == 334
 
-    res = runner.invoke(cli.app, ["jobs", "--task", "PROJ-399", "--json"])
+    res = runner.invoke(cli.app, ["jobs", "--task", "DEMO-2", "--json"])
     assert json.loads(res.stdout)[0]["id"] == job_id
 
     assert runner.invoke(cli.app, ["job", "done", str(job_id), "--lifecycle-token", payload["lifecycle_token"]]).exit_code == 0
@@ -61,13 +61,13 @@ def test_job_lifecycle_cli(monkeypatch, tmp_path):
 def test_job_done_cli_rolls_back_and_retry_is_a_noop(monkeypatch, tmp_path):
     _patch_store(monkeypatch, tmp_path)
     with Store(tmp_path / "state.db") as store:
-        job = store.create_job("PROJ-399", "test close")
+        job = store.create_job("DEMO-2", "test close")
         store.link_job_pr(job.id, 334, project="PROJ", repo="repo")
         store.add_job_record(job.id, "implemented", kind="phase", status="done", branch="topic", commit="abc")
         store.add_job_resource(job.id, "network", "test-only-network")
         before = store.get_job(job.id)
         resources = store.job_resources(job.id)
-        keys = ("PROJ-399", "PROJ/repo#334")
+        keys = ("DEMO-2", "PROJ/repo#334")
         store.conn.execute("CREATE TRIGGER fail_close_pr_note AFTER INSERT ON notes WHEN NEW.key = 'PROJ/repo#334' "
                            "BEGIN SELECT RAISE(FAIL, 'forced note failure'); END")
 
@@ -99,7 +99,7 @@ def test_job_done_cli_rolls_back_and_retry_is_a_noop(monkeypatch, tmp_path):
 def test_job_done_cli_keeps_no_note_and_optional_summary(monkeypatch, tmp_path):
     _patch_store(monkeypatch, tmp_path)
     with Store(tmp_path / "state.db") as store:
-        job = store.create_job("PROJ-399")
+        job = store.create_job("DEMO-2")
         result = runner.invoke(cli.app, ["job", "done", str(job.id), "--summary", "  ", "--no-note",
                                          "--lifecycle-token", job.lifecycle_token])
         assert result.exit_code == 0, result.exception
@@ -163,7 +163,7 @@ def test_job_add_decision_and_todo_kinds(monkeypatch, tmp_path):
 def test_job_add_constraint_kind(monkeypatch, tmp_path):
     _patch_store(monkeypatch, tmp_path)
     job_id = json.loads(runner.invoke(
-        cli.app, ["job", "start", "WM-9", "--title", "dev", "--json"]).stdout)["id"]
+        cli.app, ["job", "start", "DEMO-9", "--title", "dev", "--json"]).stdout)["id"]
 
     res = runner.invoke(cli.app, ["job", "add", str(job_id),
                                   "не трогать вебхуки каналов", "--kind", "constraint"])
@@ -200,7 +200,7 @@ def test_job_cancel_and_delete_cli(monkeypatch, tmp_path):
     monkeypatch.setattr(sweep, "scan", unexpected_cleanup)
     monkeypatch.setattr(sweep, "apply", unexpected_cleanup)
     jid = json.loads(runner.invoke(
-        cli.app, ["job", "start", "WM-1", "--title", "dev", "--json"]).stdout)["id"]
+        cli.app, ["job", "start", "DEMO-1", "--title", "dev", "--json"]).stdout)["id"]
     untouched = tmp_path / "unregistered-file"
     untouched.write_text("must remain")
     with Store(tmp_path / "state.db") as store:
@@ -272,20 +272,20 @@ class _FakeSvc:
 def test_task_json_includes_jobs(monkeypatch, tmp_path):
     _patch_store(monkeypatch, tmp_path)
     store = Store(tmp_path / "state.db")
-    store.create_job("PROJ-399", "dev")
+    store.create_job("DEMO-2", "dev")
     store.close()
     monkeypatch.setattr(cli, "_service", lambda: _FakeSvc(Store(tmp_path / "state.db")))
 
-    res = runner.invoke(cli.app, ["task", "PROJ-399", "--json"])
+    res = runner.invoke(cli.app, ["task", "DEMO-2", "--json"])
     assert res.exit_code == 0
     payload = json.loads(res.stdout)
-    assert payload["jobs"][0]["task_key"] == "PROJ-399"
+    assert payload["jobs"][0]["task_key"] == "DEMO-2"
 
 
 def test_pr_json_includes_jobs(monkeypatch, tmp_path):
     _patch_store(monkeypatch, tmp_path)
     store = Store(tmp_path / "state.db")
-    j = store.create_job("PROJ-399", "dev")
+    j = store.create_job("DEMO-2", "dev")
     store.link_job_pr(j.id, 334, project="PROJ", repo="repo")
     store.close()
     monkeypatch.setattr(cli, "_service", lambda: _FakeSvc(Store(tmp_path / "state.db")))
@@ -452,17 +452,17 @@ def test_configure_enables_integrations_by_hosts(monkeypatch, tmp_path):
 def test_configure_enables_github_provider(monkeypatch, tmp_path):
     """То же для GitHub: owner + токен делают локальный контур github-контуром."""
     db, _, _ = _configure_env(monkeypatch, tmp_path)
-    runner.invoke(cli.app, ["workspace", "create", "dndeck"])
+    runner.invoke(cli.app, ["workspace", "create", "demo"])
 
     res = runner.invoke(cli.app, [
-        "-W", "dndeck", "configure", "--non-interactive",
-        "--github-owner", "alice", "--github-repos", "dndeck",
+        "-W", "demo", "configure", "--non-interactive",
+        "--github-owner", "alice", "--github-repos", "demo",
         "--github-token", "GHTOK",
     ])
     assert res.exit_code == 0, res.output
 
     store = Store(db)
-    ws = store.get_workspace_by_slug("dndeck")
+    ws = store.get_workspace_by_slug("demo")
     assert ws.provider == "github" and ws.github_enabled is True
     assert ws.prs_enabled is True          # PR у GitHub приходят из того же места
     settings = store.workspace_settings(ws.id)
@@ -971,23 +971,23 @@ def test_configure_keeps_settings_it_was_not_asked_to_change(monkeypatch, tmp_pa
     и поиск задач молча уходил искать по всему GitHub.
     """
     db, _, _ = _configure_env(monkeypatch, tmp_path)
-    runner.invoke(cli.app, ["workspace", "create", "dndeck"])
+    runner.invoke(cli.app, ["workspace", "create", "demo"])
     assert runner.invoke(cli.app, [
-        "-W", "dndeck", "configure", "--non-interactive",
-        "--github-owner", "DnDeck", "--github-repos", "dndeck",
+        "-W", "demo", "configure", "--non-interactive",
+        "--github-owner", "Demo", "--github-repos", "demo",
         "--github-token", "T1",
     ]).exit_code == 0
 
     # второй запуск — только новый токен, про owner/репозитории речи нет
     assert runner.invoke(cli.app, [
-        "-W", "dndeck", "configure", "--non-interactive", "--github-token", "T2",
+        "-W", "demo", "configure", "--non-interactive", "--github-token", "T2",
     ]).exit_code == 0
 
     store = Store(db)
-    ws = store.get_workspace_by_slug("dndeck")
+    ws = store.get_workspace_by_slug("demo")
     settings = store.workspace_settings(ws.id)
-    assert settings["github.owner"] == "DnDeck"
-    assert settings["github.repos"] == "dndeck"
+    assert settings["github.owner"] == "Demo"
+    assert settings["github.repos"] == "demo"
     assert store.workspace_secrets(ws.id)["github.token"] == "T2"
     store.close()
 

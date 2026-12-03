@@ -322,7 +322,7 @@ class DashboardData:
     bitbucket_enabled: bool = True
     # Куда и под кем мы залогинены — это должно быть видно в футере дашборда, чтобы
     # после смены контура нельзя было спутать рабочую Jira с личным GitHub.
-    env_label: str = ""      # «PROJ @ jira.example.com» / «dndeck @ github.com»
+    env_label: str = ""      # «PROJ @ jira.example.com» / «demo @ github.com»
     web_base: str = ""       # хост для ссылок на задачи (Jira base_url либо github web_url)
     owner: str = ""          # owner GitHub — нужен, чтобы собрать ссылку по ключу repo#42
     # key задачи → её последний известный статус и текущий assignee;
@@ -1965,7 +1965,7 @@ class Service:
         return [{"name": n, "display_name": names[n], "prs": c} for n, c in counts.most_common(limit)]
 
     def find_people(self, query: str, limit: int = 10) -> list[dict]:
-        """Человек по тому, как его назвали словами: «Саша Волков», «Смирновский», логин.
+        """Человек по тому, как его назвали словами: «Миша Пример», «Тестовский», логин.
 
         Сначала среди тех, кого пользователь обычно ставит, потом поиск хостинга по началу
         латинского написания каждого слова; выше — у кого совпало больше слов запроса

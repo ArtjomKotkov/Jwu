@@ -52,7 +52,7 @@ def test_format_message_sections_links_and_escapes():
             Delta(key="P/r#1", kind="reviewer_needs_work", summary="<fix> & go", detail="bob: needs work"),
             Delta(key="P/r#2", kind="new_conflict", summary="second", detail="появился merge-конфликт"),
             Delta(key="P/r#3", kind="new_conflict", summary="third"),
-            Delta(key="TS-5", kind="qa_comment", summary="задача", detail="+2 комм. от Anna QA"),
+            Delta(key="TS-5", kind="qa_comment", summary="задача", detail="+2 комм. от Demo QA"),
         ],
         mentions=[Mention(task_key="PROJ-9", author="Ann", text="[~me] глянь <это>")],
     )
@@ -66,12 +66,12 @@ def test_format_message_sections_links_and_escapes():
     assert cards[1].startswith('<b>2.</b> <a href="https://git.x/projects/P/repos/r/pull-requests/3">P/r#3</a>')
     assert plain(cards[2]) == "3. P/r#1 · <fix> & go ✍️ needs work bob"
     assert "&lt;fix&gt; &amp; go" in cards[2]                    # экранирование
-    assert cards[3].startswith('<b>4.</b> <a href="https://jira.x/browse/TS-5">TS-5</a>') and "Anna QA · +2" in plain(cards[3])
+    assert cards[3].startswith('<b>4.</b> <a href="https://jira.x/browse/TS-5">TS-5</a>') and "Demo QA · +2" in plain(cards[3])
     assert plain(cards[4]) == "5. PROJ-9 📣 упоминание Ann «глянь <это>»"
     assert "•" not in text and "появился" not in text
     assert "<b>P/r#1</b>" in notify.format_message(note)          # без хостов — жирный ключ
-    assert notify.key_url("dndeck/ui#5", notify.Links(github="https://github.com")) == "https://github.com/dndeck/ui/pull/5"
-    assert notify.strip_mention_tags("[~alice] [~asmirnov] - как дела?") == "как дела?"
+    assert notify.key_url("demo/ui#5", notify.Links(github="https://github.com")) == "https://github.com/demo/ui/pull/5"
+    assert notify.strip_mention_tags("[~alice] [~demo-user] - как дела?") == "как дела?"
     assert not notify.Notification(workspace="w")
 
 
@@ -237,11 +237,11 @@ def test_all_sync_events_have_titles_and_default_set():
     assert must <= set(notify.DEFAULT_KINDS) and "pr_ready_to_merge" not in notify.DEFAULT_KINDS
     note = notify.build_notification("work", [
         Delta(key="PROJ-5", kind="new_issue", summary="Новая"),
-        Delta(key="P/r#9", kind="new_review_pr", summary="feat", detail="автор Иванов"),
+        Delta(key="P/r#9", kind="new_review_pr", summary="feat", detail="автор demo-user"),
         Delta(key="PROJ-6", kind="status_change", summary="Старая", detail="Open → In Progress"),
     ])
     text = plain(notify.format_message(note))
-    assert "🆕 новая задача" in text and "👀 новый PR на ревью автор Иванов" in text
+    assert "🆕 новая задача" in text and "👀 новый PR на ревью автор demo-user" in text
     assert text.index("PROJ-5") < text.index("P/r#9") < text.index("PROJ-6")   # по важности
 
 

@@ -163,18 +163,18 @@ def test_today_shows_only_latest_summary_of_a_job(tmp_path):
     """Работу закрыли дважды — в «Сегодня» один, последний итог, а не оба."""
     store, ws, cfg = _env(tmp_path)
     job = store.create_job("PROJ-1", "задача")
-    store.add_job_record(job.id, "убрал поле: бэкенд и PR", kind="summary")
-    store.add_job_record(job.id, "убрал поле: бэкенд, PR и текст для QA", kind="summary")
+    store.add_job_record(job.id, "добавил пример", kind="summary")
+    store.add_job_record(job.id, "добавил и проверил пример", kind="summary")
     other = store.create_job("PROJ-1", "возврат")
-    store.add_job_record(other.id, "починил возврат с тестов", kind="summary")
+    store.add_job_record(other.id, "исправил пустой ввод", kind="summary")
     text = bot._cmd_today(store, ws, None)
-    assert "бэкенд и PR" not in text
+    assert "добавил пример" not in text
     assert text.count("✍️") == 2
-    assert "PR и текст для QA" in text and "починил возврат" in text
+    assert "добавил и проверил пример" in text and "исправил пустой ввод" in text
 
 
 def test_today_uses_local_day_not_worklog_tz(tmp_path):
-    """Пояс трекинга далеко от местного — «Сегодня» всё равно по часам Мака."""
+    """Пояс трекинга далеко от местного — «Сегодня» всё равно по местному времени."""
     from datetime import datetime
 
     from jwu.core import timechain

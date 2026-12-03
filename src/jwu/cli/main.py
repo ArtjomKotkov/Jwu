@@ -1456,7 +1456,7 @@ def _render_branch_reach(data: dict) -> None:
 
 @app.command()
 def task(
-    key: str = typer.Argument(..., help="Ключ задачи, напр. PROJ-5525."),
+    key: str = typer.Argument(..., help="Ключ задачи, напр. DEMO-1."),
     branches: bool = typer.Option(
         False, "--branches",
         help="Показать, в какие релизные ветки доехал фикс задачи (по локальным клонам)."
@@ -1549,7 +1549,7 @@ def _extract_archive(path: Path) -> list[Path]:
 
 @app.command()
 def attachments(
-    key: str = typer.Argument(..., help="Ключ задачи, напр. PROJ-5525."),
+    key: str = typer.Argument(..., help="Ключ задачи, напр. DEMO-1."),
     download: bool = typer.Option(False, "--download", "-d", help="Скачать вложения в tmp."),
     kind: Optional[list[str]] = typer.Option(
         None, "--kind", "-k",
@@ -3566,7 +3566,7 @@ def notes(
 
 @app.command()
 def worklog(
-    key: str = typer.Argument(..., help="Ключ задачи, напр. PROJ-5525."),
+    key: str = typer.Argument(..., help="Ключ задачи, напр. DEMO-1."),
     time: str = typer.Argument(..., help="Время в формате Jira: «2h 30m», «45m», «1d 4h»."),
     comment: Optional[str] = typer.Option(None, "--comment", "-m", help="Описание работы."),
     started: Optional[str] = typer.Option(
@@ -3707,7 +3707,7 @@ def worklogs(
 
 @app.command()
 def comment(
-    key: str = typer.Argument(..., help="Ключ задачи, напр. PROJ-5525 или SUP-1234."),
+    key: str = typer.Argument(..., help="Ключ задачи, напр. DEMO-1 или SUP-1."),
     text: Optional[str] = typer.Option(None, "--text", "-m", help="Текст комментария."),
     text_file: Optional[str] = typer.Option(
         None, "--file", "-F", help="Файл с текстом; «-» — читать из stdin."
@@ -4192,10 +4192,10 @@ def _render_jobs_table(jobs: list[Job]) -> None:
 @job_app.command("start")
 def job_start(
     task_key: Optional[str] = typer.Argument(
-        None, help="Ключ задачи Jira, напр. PROJ-399. Без него — работа по фиче или без якоря."
+        None, help="Ключ задачи Jira, напр. DEMO-2. Без него — работа по фиче или без якоря."
     ),
     feature: Optional[str] = typer.Option(
-        None, "--feature", "-f", help="Локальная фича как якорь (id или ключ HOMEJWU-1)."
+        None, "--feature", "-f", help="Локальная фича как якорь (id или ключ DEMO-1)."
     ),
     title: str = typer.Option("", "--title", "-t", help="Короткий заголовок работы."),
     json_out: bool = typer.Option(False, "--json", help="Вывести JSON."),
@@ -5604,7 +5604,7 @@ def feature_list(
 
 @feature_app.command("show")
 def feature_show(
-    ref: str = typer.Argument(..., help="Ключ (HOMEJWU-1) или id."),
+    ref: str = typer.Argument(..., help="Ключ (DEMO-1) или id."),
     json_out: bool = typer.Option(False, "--json", help="Вывести JSON."),
 ) -> None:
     """Карточка фичи вместе со связанными работами."""

@@ -40,8 +40,8 @@ def test_parse_local_review_both_layouts():
 
 
 def test_find_file_ignores_attribute_access():
-    assert rh.find_file("exec_driver_sql вместо sa.text") == ("", None)
-    assert rh.find_file("строки в `docs/ADDONS.md:121, 128` длиннее 160") == ("docs/ADDONS.md", 121)
+    assert rh.find_file("read_sample вместо sample.read") == ("", None)
+    assert rh.find_file("строки в `docs/GUIDE.md:11, 18` длиннее 160") == ("docs/GUIDE.md", 11)
 
 
 def test_rounds_match_and_gone(store):
@@ -136,8 +136,8 @@ def test_empty_history(store):
 
 
 def test_similarity_rules():
-    assert rh.similarity("send_contact_message дублирует базовый метод", "_find_quoted дублирует базовый метод") == 0
-    assert rh.similarity("get_rate дублирует is_enabled", "`api/x.py:3`: `get_rate` дублирует is_enabled целиком") > 0.4
+    assert rh.similarity("render_sample дублирует базовый метод", "_parse_demo дублирует базовый метод") == 0
+    assert rh.similarity("load_row дублирует read_item", "`api/x.py:3`: `load_row` дублирует read_item целиком") > 0.4
     assert rh.similarity("кеш утекает между клиентами сервиса", "кеш пустой после рестарта сервиса",
                          "a/x.py", "b/y.py") == 0                                     # разные файлы, половина слов
     assert rh.similarity("кеш утекает между клиентами", "кеш утекает между клиентами", "a/x.py", "b/y.py") > 0.7
@@ -216,9 +216,9 @@ def test_service_imports_addon_rounds(store, monkeypatch):
 
 def test_round_imported_late_joins_chain(store):
     late = rh.add_round(store, PR, side="external", label="bot", ts="2026-01-03T10:00:00+00:00",
-                        findings=[{"level": "critical", "text": "галка sendPassword превращается в false при сохранении"}])
+                        findings=[{"level": "critical", "text": "галка usePreview превращается в false при сохранении"}])
     early = rh.add_round(store, PR, side="external", label="bot", ts="2026-01-01T10:00:00+00:00",
-                         findings=[{"level": "critical", "text": "отмеченная галка sendPassword при сохранении превращается в false"}])
+                         findings=[{"level": "critical", "text": "отмеченная галка usePreview при сохранении превращается в false"}])
     [late_id] = _ids(store, late["round_id"])
     [early_id] = _ids(store, early["round_id"])
     assert early["matched"] == []                       # ранний круг — начало цепочки
@@ -240,15 +240,15 @@ def test_manual_link_survives_relink(store):
 
 
 @pytest.mark.parametrize("text, file, expected", [
-    ("Названия quick reply обрезаются до 20 символов без проверки уникальности", "gate/api.py", "логика и баги"),
-    ("Стандартный postback без `postback.mid` показывается как неподдерживаемое", "gate/hook.py", "логика и баги"),
+    ("Имена образцов обрезаются до 12 символов без проверки уникальности", "sample/api.py", "логика и баги"),
+    ("Пустой образец без `sample.name` не открывается", "sample/reader.py", "логика и баги"),
     ("Две добавленные строки превышают установленную ширину 160 символов.", "README.md", "длина строк и форматирование"),
     ("В новом тесте используется запрещённый реальный домен `example.org`", "app/tests/test_x.py", "правила проекта"),
     ("Чтение внутренних логов открыто без авторизации.", "nginx/conf.d/main.conf", "безопасность"),
     ("docstring обещает устойчивость, а типы не проверяются", "app/serializers.py", "документация"),
     ("ассерт проверяет не то", "app/tests/test_views.py", "тесты"),
-    ("Лишний запрос посетителя на каждый вебхук.", "gate/hook.py", "производительность"),
-    ("имя `stored` ничего не говорит о содержимом", "gate/hook.py", "нейминг"),
+    ("Лишний запрос к базе на каждый вызов.", "sample/reader.py", "производительность"),
+    ("имя `stored` ничего не говорит о содержимом", "sample/reader.py", "нейминг"),
     ("гонка при записи счётчика", "", "конкурентность"),
 ])
 def test_category(text, file, expected):
@@ -257,12 +257,12 @@ def test_category(text, file, expected):
 
 def test_same_source_matches_across_files(store):
     rh.add_round(store, PR, side="external", label="bot", ts="2026-01-01T10:00:00+00:00", findings=[
-        {"text": "Выключенный отдел остаётся выбранным в селекторах настроек", "file": "app/general.component.ts"}])
+        {"text": "Удалённый шаблон остаётся выбранным в списке примеров", "file": "sample/list.ts"}])
     r = rh.add_round(store, PR, side="external", label="bot", ts="2026-01-02T10:00:00+00:00", findings=[
-        {"text": "Выключенный отдел по-прежнему остаётся выбранным", "file": "app/departments.service.ts"}])
+        {"text": "Удалённый шаблон по-прежнему остаётся выбранным", "file": "sample/model.ts"}])
     assert len(r["matched"]) == 1                       # тот же ревьюер, соседний файл — та же проблема
     other = rh.add_round(store, PR, side="local", label="deep", ts="2026-01-03T10:00:00+00:00", findings=[
-        {"text": "Выключенный отдел виден в отчёте статистики за месяц", "file": "app/other.ts"}])
+        {"text": "Удалённый шаблон виден в журнале изменений за месяц", "file": "app/other.ts"}])
     assert other["matched"] == []                       # другой ревьюер и другой файл — нужно почти всё
 
 

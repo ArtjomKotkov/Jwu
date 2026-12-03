@@ -61,7 +61,7 @@ description: Use to connect a project/repository to jwu — creating or joining 
 
    ```bash
    jwu init --yes                        # создать контур по предложению
-   jwu init --yes --slug dndeck --name "DnDeck"
+   jwu init --yes --slug demo --name "Demo"
    jwu init --attach work                # привязать папку к существующему контуру
    ```
 
@@ -124,7 +124,7 @@ description: Use to connect a project/repository to jwu — creating or joining 
 
 ## Что дальше
 
-- Личный контур: `jwu feature add "…"` — ключи (`DNDECK-1`) годятся как префикс ветки
+- Личный контур: `jwu feature add "…"` — ключи (`DEMO-1`) годятся как префикс ветки
   и коммита; работу начинай через **jwu-start-job**.
 - Рабочий: **jwu-start-job** → **jwu-job-review** → **jwu-close-job**.
 

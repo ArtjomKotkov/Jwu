@@ -96,7 +96,7 @@ def test_no_worktree(env):
 def test_default_policy_covers_main_branches(env):
     store = env[0]
     pol = gitpolicy.ensure(store)
-    for b in ("develop", "master", "main", "release/10.8", "release-10.8"):
+    for b in ("develop", "master", "main", "release/1.0", "release-1.0"):
         assert gitpolicy.decide(pol, "push", branch=b).level in ("grant", "deny"), b
     assert gitpolicy.decide(pol, "push", branch="APP-1-fix", where="job").level == "ask"
 

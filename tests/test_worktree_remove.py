@@ -234,18 +234,18 @@ def test_cli_rule_with_worktree_op(env, monkeypatch):
     store, repo, tmp = env
     monkeypatch.setenv("JWU_DB_PATH", str(tmp / "s.db"))
     run = lambda *a: CliRunner().invoke(cli.app, ["-W", "work", "git", *a])  # noqa: E731
-    r = run("rule", "add", "--repo", "dndeck/dndeck", "--branch", "main", "--at", "1", "--name", "main владельца",
+    r = run("rule", "add", "--repo", "demo/demo", "--branch", "main", "--at", "1", "--name", "main владельца",
             "--op", "commit=allow", "--op", "push=ask", "--op", "force_push=deny", "--op", "history=ask",
             "--op", "sync=ask", "--op", "discard=ask", "--op", "delete_branch=allow", "--op", "worktree=allow")
     assert "нет" in r.output or r.exit_code == 2                    # репозитория в политике ещё нет
-    assert run("repo", "set", "dndeck/dndeck").exit_code == 0
-    r = run("rule", "add", "--repo", "dndeck/dndeck", "--branch", "main", "--at", "1", "--name", "main владельца",
+    assert run("repo", "set", "demo/demo").exit_code == 0
+    r = run("rule", "add", "--repo", "demo/demo", "--branch", "main", "--at", "1", "--name", "main владельца",
             "--op", "commit=allow", "--op", "push=ask", "--op", "force_push=deny", "--op", "history=ask",
             "--op", "sync=ask", "--op", "discard=ask", "--op", "delete_branch=allow", "--op", "worktree=allow")
     assert r.exit_code == 0, r.output
     out = " ".join(run("policy", "show").output.split())
     assert "main владельца" in out and "worktree allow" in out
-    r = run("policy", "check", "worktree", "--repo", "dndeck/dndeck", "--branch", "main", "--where", "main")
+    r = run("policy", "check", "worktree", "--repo", "demo/demo", "--branch", "main", "--where", "main")
     text = " ".join(r.output.split())
     assert "allow" in text and "main владельца" in text
 

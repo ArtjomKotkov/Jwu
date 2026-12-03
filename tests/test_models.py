@@ -99,14 +99,14 @@ def test_pr_merge_status_infers_conflict_from_vetoes():
 
 def test_job_roundtrip_serialization():
     job = Job(
-        id=1, task_key="PROJ-399", title="dev-сервер", status="active",
+        id=1, task_key="DEMO-2", title="dev-сервер", status="active",
         created_at="2026-05-21T00:00:00+00:00", updated_at="2026-05-21T00:00:00+00:00",
         records=[JobRecord(id=1, job_id=1, kind="phase", text="мердж", status="done", ts="t")],
         prs=[JobPRLink(pr_id=334, project="PROJ", repo="repo")],
     )
     dumped = job.model_dump()
     restored = Job.model_validate(dumped)
-    assert restored.task_key == "PROJ-399"
+    assert restored.task_key == "DEMO-2"
     assert restored.records[0].kind == "phase"
     assert restored.prs[0].pr_id == 334
 

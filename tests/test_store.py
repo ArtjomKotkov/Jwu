@@ -195,13 +195,13 @@ def test_analyses_are_gone(store):
 
 
 def test_delete_job_removes_records_and_links(store):
-    j = store.create_job("WM-1", "dev")
+    j = store.create_job("DEMO-1", "dev")
     store.add_job_record(j.id, "фаза 1", kind="phase")
     store.link_job_pr(j.id, 42, project="P", repo="r")
     assert store.get_job(j.id) is not None
     store.delete_job(j.id)
     assert store.get_job(j.id) is None
-    assert store.jobs_for_task("WM-1") == []
+    assert store.jobs_for_task("DEMO-1") == []
     assert store.jobs_for_pr(42) == []
 
 
@@ -222,7 +222,7 @@ def test_notes_roundtrip(store):
 
 
 def test_job_create_record_link_and_get(store):
-    job = store.create_job("PROJ-399", title="dev-сервер")
+    job = store.create_job("DEMO-2", title="dev-сервер")
     assert job.id > 0 and job.status == "active"
 
     store.add_job_record(job.id, "мердж develop", kind="phase", status="done")

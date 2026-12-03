@@ -21,6 +21,8 @@ htmlcov/
 *.sqlite
 *.sqlite3
 config.toml
+/.openclaw/tmp/
+/memory/
 .env
 
 # IDE / ОС

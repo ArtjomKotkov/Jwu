@@ -25,9 +25,9 @@ runner = CliRunner()
 # --- Jira ------------------------------------------------------------------- #
 
 def test_inline_image_refs_parses_markup_variants():
-    text = ("см. !screen one.png! и !Image_2_MSYlg4X.PNG|thumbnail! ещё раз !screen one.png!"
+    text = ("см. !screen one.png! и !Image_2_MixedCase.PNG|thumbnail! ещё раз !screen one.png!"
             " и !diagram.svg|width=600,height=200! но не !not-image.txt! и не !broken")
-    assert inline_image_refs(text) == ["screen one.png", "Image_2_MSYlg4X.PNG", "diagram.svg"]
+    assert inline_image_refs(text) == ["screen one.png", "Image_2_MixedCase.PNG", "diagram.svg"]
     assert inline_image_refs("") == []
 
 
@@ -54,14 +54,14 @@ def test_issue_links_images_to_comments_and_description():
 # --- Bitbucket ------------------------------------------------------------------- #
 
 def test_pr_attachment_refs_dedupes_preview_and_link():
-    text = ("Скачет поле:\n[![image.png](attachment:101/626b19958d%2Fimage.png)](attachment:101/626b19958d%2Fimage.png)"
-            "\nи ещё [![image.png](attachment:101/4343269f55%2Fimage.png)](attachment:101/4343269f55%2Fimage.png)"
+    text = ("Примеры:\n[![image.png](attachment:101/aaaa111111%2Fimage.png)](attachment:101/aaaa111111%2Fimage.png)"
+            "\nи ещё [![image.png](attachment:101/bbbb222222%2Fimage.png)](attachment:101/bbbb222222%2Fimage.png)"
             " и лог [log.txt](attachment:101/abc%2Flog.txt)")
-    refs = pr_attachment_refs(text, comment_id="95983")
+    refs = pr_attachment_refs(text, comment_id="7")
     assert [(a.name, a.path, a.comment_id, a.kind) for a in refs] == [
-        ("image.png", "626b19958d/image.png", "95983", "image"),
-        ("image.png", "4343269f55/image.png", "95983", "image"),
-        ("log.txt", "abc/log.txt", "95983", "log"),
+        ("image.png", "aaaa111111/image.png", "7", "image"),
+        ("image.png", "bbbb222222/image.png", "7", "image"),
+        ("log.txt", "abc/log.txt", "7", "log"),
     ]
     assert PR.from_bitbucket({"id": 1, "description": "[![a.png](attachment:1/x%2Fa.png)](attachment:1/x%2Fa.png)"}).attachments[0].path == "x/a.png"
 

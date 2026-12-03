@@ -22,7 +22,7 @@ description: Use when the user (or another agent) needs to read, create or edit 
 
 ## Где страница
 
-- `pageId` — число из адреса `…/pages/viewpage.action?pageId=149359387`.
+- `pageId` — число из адреса `…/pages/viewpage.action?pageId=42`.
 - **«Рядом со страницей X»** — дочерняя того же родителя: `jwu_confluence_page(X)` →
   `parent_id`, и создаёшь под ним. **«Внутри X»** — `parent_id = X`.
 - Пространство берётся у родителя; без родителя — `space` или настройка контура.

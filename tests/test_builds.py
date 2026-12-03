@@ -13,7 +13,7 @@ from jwu.core.store import Store
 JIRA = "https://jira.test"
 BB = "https://git.test"
 JEN = "https://jenkins.test"
-BUILD_URL = f"{JEN}/job/app/job/tests/159/display/redirect"
+BUILD_URL = f"{JEN}/job/app/job/tests/7/display/redirect"
 
 
 def _build_status_raw(url=BUILD_URL):
@@ -22,7 +22,7 @@ def _build_status_raw(url=BUILD_URL):
         "size": 2,
         "values": [
             {"state": "FAILED", "key": "ci/tests", "name": "tests",
-             "url": url, "description": "#159 failed in 3 min", "dateAdded": 1700000000000},
+             "url": url, "description": "#7 failed in 3 min", "dateAdded": 1700000000000},
             {"state": "FAILED", "key": "tests-https:\\/\\/jenkins\\/", "name": "tests",
              "url": url, "description": "built by Jenkins", "dateAdded": 1700000000000},
         ],
@@ -31,8 +31,8 @@ def _build_status_raw(url=BUILD_URL):
 
 def _jenkins_build_info_raw():
     return {
-        "number": 159, "result": "FAILURE", "building": False,
-        "duration": 221000, "estimatedDuration": 4000000, "displayName": "#159",
+        "number": 7, "result": "FAILURE", "building": False,
+        "duration": 180000, "estimatedDuration": 240000, "displayName": "#7",
         "actions": [
             {},
             {"lastBuiltRevision": {"branch": [{"SHA1": "deadbeef00", "name": "origin/x"}]}},
@@ -43,20 +43,20 @@ def _jenkins_build_info_raw():
 def _jenkins_testreport_raw():
     # один ответ покрывает и test_summary, и failed_cases (берут разные поля).
     return {
-        "failCount": 1, "passCount": 1615, "skipCount": 8,
+        "failCount": 1, "passCount": 12, "skipCount": 8,
         "suites": [{"cases": [
-            {"className": "common.tests.test_async_options",
-             "name": "test_options[AsyncBaseView]", "status": "REGRESSION",
+            {"className": "demo.tests.test_reader",
+             "name": "test_reader[SampleReader]", "status": "REGRESSION",
              "errorDetails": "TypeError: Can't instantiate abstract class",
-             "errorStackTrace": "Traceback ... abstract method _process_request"},
-            {"className": "common.tests.test_ok", "name": "test_passes",
+             "errorStackTrace": "Traceback ... abstract method read_sample"},
+            {"className": "demo.tests.test_ok", "name": "test_passes",
              "status": "PASSED", "errorDetails": None, "errorStackTrace": None},
         ]}],
     }
 
 
 def test_parse_build_url():
-    assert parse_build_url(BUILD_URL) == ("job/app/job/tests", 159)
+    assert parse_build_url(BUILD_URL) == ("job/app/job/tests", 7)
     assert parse_build_url(f"{JEN}/job/a/job/b/12/console") == ("job/a/job/b", 12)
     assert parse_build_url("https://x/not-a-build") is None
     assert parse_build_url("") is None
@@ -75,12 +75,12 @@ def test_bitbucket_build_statuses_dedup():
 
 @respx.mock
 def test_jenkins_failed_cases_and_summary():
-    respx.get(f"{JEN}/job/app/job/tests/159/testReport/api/json").mock(
+    respx.get(f"{JEN}/job/app/job/tests/7/testReport/api/json").mock(
         return_value=httpx.Response(200, json=_jenkins_testreport_raw()))
     with JenkinsClient(JEN, ("u", "tok")) as jk:
-        summary = jk.test_summary("job/app/job/tests", 159)
-        cases = jk.failed_cases("job/app/job/tests", 159)
-    assert summary == {"fail": 1, "passed": 1615, "skip": 8}
+        summary = jk.test_summary("job/app/job/tests", 7)
+        cases = jk.failed_cases("job/app/job/tests", 7)
+    assert summary == {"fail": 1, "passed": 12, "skip": 8}
     assert len(cases) == 1                   # PASSED отфильтрован
     assert cases[0]["status"] == "REGRESSION"
     assert "abstract method" in cases[0]["stack"]
@@ -116,7 +116,7 @@ def _mock_pr_build_chain():
 @respx.mock
 def test_build_report_collects_failures(tmp_path):
     _mock_pr_build_chain()
-    base = f"{JEN}/job/app/job/tests/159"
+    base = f"{JEN}/job/app/job/tests/7"
     respx.get(f"{base}/api/json").mock(
         return_value=httpx.Response(200, json=_jenkins_build_info_raw()))
     respx.get(f"{base}/testReport/api/json").mock(
@@ -133,9 +133,9 @@ def test_build_report_collects_failures(tmp_path):
     assert report.jenkins_available is True
     assert report.result == "FAILURE"
     assert report.branch == "origin/x" and report.sha == "deadbeef00"
-    assert report.summary == {"fail": 1, "passed": 1615, "skip": 8}
+    assert report.summary == {"fail": 1, "passed": 12, "skip": 8}
     assert len(report.failures) == 1
-    assert report.failures[0].class_name == "common.tests.test_async_options"
+    assert report.failures[0].class_name == "demo.tests.test_reader"
     assert "abstract method" in report.failures[0].stack
     assert report.console_tail == "...console tail..."
 

@@ -260,7 +260,7 @@ STATUS_KINDS = ("status_change", "returned_from_testing")
 
 
 def explain_gone(info: dict, issue: Optional[Issue], *, me: Iterable[str]) -> str:
-    """Почему задача ушла из моих: «In Review → Ready for demo · перевёл Иванов · теперь на Петрове».
+    """Почему задача ушла из моих: «In Review → Ready for demo · перевёл автор · теперь на редакторе».
 
     ``info`` — из ``status_actor`` (последний переход статуса и текущий исполнитель),
     ``issue`` — последний снапшот, пока задача была моей. Переход старше снапшота (статус

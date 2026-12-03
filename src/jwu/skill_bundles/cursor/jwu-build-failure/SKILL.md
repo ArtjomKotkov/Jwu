@@ -13,7 +13,7 @@ description: Use when the user wants to understand why a CI build failed for a P
 
 ## Когда применять
 Пользователь спрашивает, почему красный билд / что упало в CI по PR или ветке
-(«почему упал билд», «разбери сборку 159», «упали тесты ветки в CI», «build failure»).
+(«почему упал билд», «разбери сборку 7», «упали тесты ветки в CI», «build failure»).
 
 ## Что делает
 Единый источник данных — **jwu**: у него есть доступ к CI контура (Bitbucket + Jenkins
@@ -53,7 +53,7 @@ description: Use when the user wants to understand why a CI build failed for a P
 > **Провайдер контура** (`provider` в ответе `jwu workspace current --json` в папке проекта) говорит, откуда
 > берутся задачи и PR: `jira` (Jira + Bitbucket + Jenkins), `github` (Issues + PR + Actions)
 > или `local`. Инструменты одни и те же — меняется только формат ключа задачи: `PROJ-123`
-> у Jira, `dndeck#42` у GitHub. Если `provider=local` — инструменты задач **не вызывай**:
+> у Jira, `demo#42` у GitHub. Если `provider=local` — инструменты задач **не вызывай**:
 > якорь работы там либо локальная фича (`jwu_features` / `jwu feature list`), либо ничего
 > (`jwu job start --title "…"`). У GitHub нет таймтрекера — `jwu_worklog` там откажет. Если папка не привязана ни к одному воркспейсу — скажи
 > об этом пользователю и предложи подключить проект.

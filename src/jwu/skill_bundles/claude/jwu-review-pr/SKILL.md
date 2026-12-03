@@ -1,6 +1,6 @@
 ---
 name: jwu-review-pr
-description: Use when the user wants to review SOMEONE ELSE's pull request from the session — «поревьюй PR 10725», «посмотри чужой PR», «что там в PR на ревью», «прогони ревью по PR <id>», «/jwu-review-pr <id> [reviewer-subagent]». Pulls the diff through jwu (no clone needed), runs a reviewer subagent, then — only after the user's explicit «да» — leaves remarks as PR comments, tasks on comments and sets the review status. Own pre-commit review is jwu-job-review, not this.
+description: Use when the user wants to review SOMEONE ELSE's pull request from the session — «поревьюй PR 42», «посмотри чужой PR», «что там в PR на ревью», «прогони ревью по PR <id>», «/jwu-review-pr <id> [reviewer-subagent]». Pulls the diff through jwu (no clone needed), runs a reviewer subagent, then — only after the user's explicit «да» — leaves remarks as PR comments, tasks on comments and sets the review status. Own pre-commit review is jwu-job-review, not this.
 ---
 
 # jwu: ревью чужого PR из сессии

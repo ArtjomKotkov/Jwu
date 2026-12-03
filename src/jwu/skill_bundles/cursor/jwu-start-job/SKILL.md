@@ -1,6 +1,6 @@
 ---
 name: jwu-start-job
-description: Use when the user wants to START a new jwu «работа (job)» — on a Jira/GitHub task key or without one («начни работу по PROJ-399», «проанализируй задачу», «новый цикл правок», «поправь конфликт в PR 1092», «почини сборку», «/jwu-start-job [KEY]»). Creates the job, gathers context (task, comments, PRs, builds, attachments), makes a phased plan, and — only when code will change — at most one dedicated git worktree for the entire job in the workspace jobs folder; brings up the job's own test stand by the workspace testenv rule when needed. Logs progress into the job while working. Analysis only until the user confirms edits. To continue an existing/closed job — jwu-continue-job; to finish — jwu-close-job.
+description: Use when the user wants to START a new jwu «работа (job)» — on a Jira/GitHub task key or without one («начни работу по DEMO-2», «проанализируй задачу», «новый цикл правок», «поправь конфликт в PR 42», «почини сборку», «/jwu-start-job [KEY]»). Creates the job, gathers context (task, comments, PRs, builds, attachments), makes a phased plan, and — only when code will change — at most one dedicated git worktree for the entire job in the workspace jobs folder; brings up the job's own test stand by the workspace testenv rule when needed. Logs progress into the job while working. Analysis only until the user confirms edits. To continue an existing/closed job — jwu-continue-job; to finish — jwu-close-job.
 ---
 
 # jwu: начать работу (job)
@@ -35,7 +35,7 @@ description: Use when the user wants to START a new jwu «работа (job)» �
 с задачей (0–1) и PR (N), **свою рабочую копию (0–1 на всю работу)** и **свой стенд**, если они нужны. Цель
 достигнута — работу закрывают скиллом **jwu-close-job** (итог для трекинга времени, проверка ресурсов). Продолжить начатую или возобновить отменённую — **jwu-continue-job**.
 
-Аргумент — ключ задачи (`PROJ-399`, `dndeck#42`) или ничего. Голый номер без префикса —
+Аргумент — ключ задачи (`DEMO-2`, `demo#42`) или ничего. Голый номер без префикса —
 спроси полный ключ. Пока просят «проанализировать» — **только анализ и план, без правок**.
 
 > **MCP-first.** Предпочитай MCP-инструменты jwu, bash `jwu …` — фолбэк. Чтение:
@@ -74,7 +74,7 @@ description: Use when the user wants to START a new jwu «работа (job)» �
 > **Провайдер контура** (`provider` в ответе `jwu workspace current --json` в папке проекта) говорит, откуда
 > берутся задачи и PR: `jira` (Jira + Bitbucket + Jenkins), `github` (Issues + PR + Actions)
 > или `local`. Инструменты одни и те же — меняется только формат ключа задачи: `PROJ-123`
-> у Jira, `dndeck#42` у GitHub. Если `provider=local` — инструменты задач **не вызывай**:
+> у Jira, `demo#42` у GitHub. Если `provider=local` — инструменты задач **не вызывай**:
 > якорь работы там либо локальная фича (`jwu_features` / `jwu feature list`), либо ничего
 > (`jwu job start --title "…"`). У GitHub нет таймтрекера — `jwu_worklog` там откажет. Если папка не привязана ни к одному воркспейсу — скажи
 > об этом пользователю и предложи подключить проект.
@@ -104,7 +104,7 @@ description: Use when the user wants to START a new jwu «работа (job)» �
      начни новую работу даже для того же PR; если нового объёма нет, дай итог;
    - иначе **при ручном старте вне доски** — `jwu_job_start(KEY, title="<цель цикла>", workspace=SLUG)`. Запомни `job_id`.
    **Цель в заголовке** — по ней потом решают, когда закрывать: «Сделать задачу»,
-   «Конфликт PR #1092 с develop», «Красная сборка #1887», «Правки по ревью PR #1027».
+   «Конфликт PR #42 с develop», «Красная сборка #7», «Правки по ревью PR #43».
 
 3. **Контекст — экономно.** Задачу, её PR, замечания и сборки собери **одним** `jwu_query`
    (методы — `jwu_query_help()`), вернув только нужное: описание и комменты задачи, по PR —

@@ -12,7 +12,7 @@ from jwu.core.store import Store
 
 GH = "https://api.github.com"
 OWNER = "alice"
-REPO = "dndeck"
+REPO = "demo"
 
 
 # --------------------------------------------------------------------------- #
@@ -20,7 +20,7 @@ REPO = "dndeck"
 # --------------------------------------------------------------------------- #
 
 
-def gh_issue_raw(number=42, title="Колода не сохраняется", state="open",
+def gh_issue_raw(number=42, title="Запись не сохраняется", state="open",
                  state_reason=None, labels=("bug",), assignee="alice"):
     return {
         "number": number,
@@ -78,12 +78,12 @@ def _client(**kwargs) -> GitHubClient:
 
 
 def test_github_key_omits_own_owner_and_keeps_foreign():
-    assert github_key(REPO, 42, owner=OWNER, default_owner=OWNER) == "dndeck#42"
+    assert github_key(REPO, 42, owner=OWNER, default_owner=OWNER) == "demo#42"
     assert github_key("lib", 7, owner="other", default_owner=OWNER) == "other/lib#7"
 
 
 @pytest.mark.parametrize("key,expected", [
-    ("dndeck#42", (OWNER, "dndeck", 42)),
+    ("demo#42", (OWNER, "demo", 42)),
     ("other/lib#7", ("other", "lib", 7)),
     ("#42", (OWNER, REPO, 42)),
     ("42", (OWNER, REPO, 42)),
@@ -113,7 +113,7 @@ def test_search_scopes_by_repo_and_skips_prs():
     )
     with _client() as gh:
         issues = gh.search("is:issue is:open assignee:@me")
-    assert [i.key for i in issues] == ["dndeck#42"]
+    assert [i.key for i in issues] == ["demo#42"]
     assert f"repo:{OWNER}/{REPO}" in route.calls[0].request.url.params["q"]
 
 
@@ -139,8 +139,8 @@ def test_issue_maps_state_labels_and_comments():
              "created_at": "2026-07-19T10:00:00Z", "updated_at": "2026-07-19T10:00:00Z"},
         ]))
     with _client() as gh:
-        issue = gh.issue("dndeck#42", with_dev=False)
-    assert issue.key == "dndeck#42"
+        issue = gh.issue("demo#42", with_dev=False)
+    assert issue.key == "demo#42"
     assert issue.status == "Не будет сделана"      # closed + not_planned
     assert issue.labels == ["bug", "ui"]
     assert issue.assignee == OWNER
@@ -169,7 +169,7 @@ def test_issue_dev_panel_collects_linked_prs_and_branch():
             {"name": "42-fix-save"}, {"name": "main"},
         ]))
     with _client() as gh:
-        issue = gh.issue("dndeck#42")
+        issue = gh.issue("demo#42")
     assert issue.dev_ok is True
     assert [(p.id, p.status) for p in issue.pull_requests] == [("7", "OPEN")]
     assert [b.name for b in issue.branches] == ["42-fix-save"]
@@ -187,7 +187,7 @@ def test_dev_panel_failure_marks_dev_not_ok():
     respx.get(f"{GH}/repos/{OWNER}/{REPO}/branches").mock(
         return_value=httpx.Response(200, json=[]))
     with _client() as gh:
-        issue = gh.issue("dndeck#42")
+        issue = gh.issue("demo#42")
     assert issue.dev_ok is False and issue.pull_requests == []
 
 
@@ -195,8 +195,8 @@ def test_worklog_refuses_clearly():
     """В GitHub таймтрекера нет — молча делать вид, что записали, нельзя."""
     with _client() as gh:
         with pytest.raises(GitHubError, match="таймтрекера"):
-            gh.add_worklog("dndeck#42", "1h")
-        assert gh.worklogs("dndeck#42") == []
+            gh.add_worklog("demo#42", "1h")
+        assert gh.worklogs("demo#42") == []
 
 
 # --------------------------------------------------------------------------- #
@@ -322,10 +322,10 @@ def test_pr_comments_thread_inline_replies_with_diff_context():
     respx.get(f"{GH}/repos/{OWNER}/{REPO}/pulls/7/comments").mock(
         return_value=httpx.Response(200, json=[
             {"id": 300, "user": {"login": "bob"}, "body": "тут утечка",
-             "created_at": "2026-07-21T10:05:00Z", "path": "deck.py", "line": 12,
+             "created_at": "2026-07-21T10:05:00Z", "path": "sample.py", "line": 12,
              "diff_hunk": "@@ -1,3 +1,4 @@\n ctx = open(p)\n+    return ctx"},
             {"id": 301, "user": {"login": OWNER}, "body": "починил",
-             "created_at": "2026-07-21T10:30:00Z", "path": "deck.py", "line": 12,
+             "created_at": "2026-07-21T10:30:00Z", "path": "sample.py", "line": 12,
              "in_reply_to_id": 300, "diff_hunk": "@@ -1,3 +1,4 @@\n ctx = open(p)"},
         ]))
     with _client() as gh:
@@ -333,7 +333,7 @@ def test_pr_comments_thread_inline_replies_with_diff_context():
     # отзыв без текста — это статус, а не комментарий: его в ленте быть не должно
     assert "201" not in [c.id for c in comments]
     inline = next(c for c in comments if c.id == "300")
-    assert (inline.file, inline.line, inline.depth) == ("deck.py", 12, 0)
+    assert (inline.file, inline.line, inline.depth) == ("sample.py", 12, 0)
     # префиксы диффа сохраняются — как и у Bitbucket, по ним видно, что менялось
     assert inline.context == [" ctx = open(p)", "+    return ctx"]
     assert inline.anchor_idx == len(inline.context) - 1  # якорь — последняя строка hunk
@@ -495,9 +495,9 @@ def test_service_marker_and_views_follow_provider(tmp_path):
 
 
 @pytest.mark.parametrize("branch,title,expected", [
-    ("42-fix-save", "Fix save", "dndeck#42"),
-    ("feature/42-fix", "Fix save", "dndeck#42"),
-    ("fix-save", "Fix save (#42)", "dndeck#42"),
+    ("42-fix-save", "Fix save", "demo#42"),
+    ("feature/42-fix", "Fix save", "demo#42"),
+    ("fix-save", "Fix save (#42)", "demo#42"),
     ("fix-save", "Fix save", ""),
 ])
 def test_task_key_from_pr_reads_issue_number(tmp_path, branch, title, expected):
@@ -518,7 +518,7 @@ def test_sync_keeps_prs_of_different_repos_apart(tmp_path):
     svc = _service(tmp_path)
     store = svc.store
     run = store.start_sync_run(["prs:mine"])
-    for repo in ("dndeck", "dndeck-ui"):
+    for repo in ("demo", "demo-ui"):
         store.save_pr_snapshot(
             run, PR(id=1, title=f"PR из {repo}", project=OWNER, repository=repo,
                     comment_count=0),
@@ -526,7 +526,7 @@ def test_sync_keeps_prs_of_different_repos_apart(tmp_path):
         )
     store.finish_sync_run(run, {"prs:mine": 2})
     titles = sorted(p.title for p in store.latest_prs("mine"))
-    assert titles == ["PR из dndeck", "PR из dndeck-ui"]
+    assert titles == ["PR из demo", "PR из demo-ui"]
     svc.close()
 
 

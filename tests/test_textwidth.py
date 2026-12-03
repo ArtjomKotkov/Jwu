@@ -11,7 +11,7 @@ def _line_width(line: str) -> float:
 
 
 def test_row_reaches_right_edge():
-    line = tw.row("✅", "апрув", "Oleg Smirnov")
+    line = tw.row("✅", "апрув", "Demo Tester")
     assert "\n" not in line and abs(_line_width(line) - tw.CAP_TEXT) < tw.HAIR_W
     assert tw.row("🚀", "готов к мержу", "") == "🚀 <b>готов к мержу</b>"
 

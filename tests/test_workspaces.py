@@ -529,7 +529,7 @@ def test_provider_is_derived_for_db_from_older_jwu(tmp_path):
 def test_created_workspace_is_local_until_provider_is_chosen(tmp_path):
     store = Store(tmp_path / "state.db")
     try:
-        ws = workspaces.create(store, "dndeck")
+        ws = workspaces.create(store, "demo")
         assert ws.provider == "local"
         assert (ws.jira_enabled, ws.github_enabled, ws.prs_enabled) == (False, False, False)
     finally:
@@ -540,7 +540,7 @@ def test_switching_provider_keeps_local_data_and_clears_bitbucket(tmp_path):
     """Смена провайдера — это про источник задач, а не про накопленную историю."""
     store = Store(tmp_path / "state.db")
     try:
-        ws = workspaces.create(store, "dndeck", provider="jira", bitbucket=True)
+        ws = workspaces.create(store, "demo", provider="jira", bitbucket=True)
         store.use_workspace(ws.id)
         store.create_job("PROJ-1", "работа")
         feature = store.create_feature("тёмная тема")

@@ -4,11 +4,11 @@
 
 ```bash
 jwu tasks --view mine|mentions · jwu task ACME-1 · jwu attachments ACME-1 --download
-jwu prs --view mine|review · jwu pr 1204 --project ACME --repo shop-api [--diff [--numbered]] [--download]
+jwu prs --view mine|review · jwu pr 42 --project ACME --repo shop-api [--diff [--numbered]] [--download]
 jwu attachments ACME-1 --download -k video  # видео — только явно, оно тяжёлое
 jwu video-frames <видео> --every 3 [--from 0:30 --to 1:10]   # кадры + контактный лист 4×4
-jwu builds 1204 · jwu build 1204            # CI PR (сборки, очередь, автотесты) и разбор падения
-jwu pr-autotests-run 1204 [-o maxfail=10]   # запустить автотесты PR (если источник умеет) — после «да»
+jwu builds 42 · jwu build 42            # CI PR (сборки, очередь, автотесты) и разбор падения
+jwu pr-autotests-run 42 [-o maxfail=10]   # запустить автотесты PR (если источник умеет) — после «да»
 jwu branches [ACME-1]                       # локальные ветки по задаче во всех репозиториях
 jwu mentions list --unseen · jwu mentions read --all · jwu mentions archive --older-than 30
 jwu action day-analyze --brief              # контекст + промпт для дневной сводки (изменения — с прошлого анализа)
@@ -34,12 +34,12 @@ ffmpeg (`brew install ffmpeg`); если он собран с `drawtext`, вре
 `jwu job handoff <id>` собирает самодостаточный промпт для следующей сессии; `jwu job done`
 кладёт выжимку в контекст задачи и PR.
 
-**Заметки-контекст** живут на любом ключе — задаче, PR (`ACME/shop-api#1204`), ветке — и
+**Заметки-контекст** живут на любом ключе — задаче, PR (`ACME/shop-api#42`), ветке — и
 всплывают там, где сущность открывают: карточка задачи и PR, дашборд, дневной анализ,
 handoff. Вид `status` — одна закреплённая строка «почему висит».
 
 ```bash
-jwu note ACME/shop-api#1204 "ждём ответа по таймауту" --kind status
+jwu note ACME/shop-api#42 "ждём ответа по таймауту" --kind status
 jwu notes ACME-1 · jwu note ACME-1 "порт делаем в 2.4" --kind decision
 ```
 
@@ -66,8 +66,8 @@ jwu notes ACME-1 · jwu note ACME-1 "порт делаем в 2.4" --kind decisi
 ```bash
 jwu worklog-tz МСК                                   # один раз: пояс воркспейса
 jwu worklog-chain --start 10:00 \
-  --item "ACME-412|2h 30m|идемпотентный ключ оплаты" \
-  --item "ACME-398|45m|Ревью"
+  --item "DEMO-1|1h|обновил пример" \
+  --item "DEMO-2|30m|Ревью"
 ```
 
 Каждый ворклог начинается там, где закончился предыдущий, — время дня идёт сплошным

@@ -100,10 +100,10 @@ def test_jira_add_worklog_posts_time_and_comment():
         return_value=httpx.Response(201, json={"id": "10001", "timeSpent": "2h 30m"})
     )
     with JiraClient(JIRA, "tok") as jira:
-        res = jira.add_worklog("PROJ-7", "2h 30m", comment="перенёс фикс stat v2")
+        res = jira.add_worklog("PROJ-7", "2h 30m", comment="обновил пример")
     assert route.called
     sent = json.loads(route.calls.last.request.content)
-    assert sent == {"timeSpent": "2h 30m", "comment": "перенёс фикс stat v2"}
+    assert sent == {"timeSpent": "2h 30m", "comment": "обновил пример"}
     assert res["timeSpent"] == "2h 30m"
 
 

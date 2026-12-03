@@ -38,7 +38,7 @@ description: Use when the user asks to write/generate a commit message inside a 
 > **Провайдер контура** (`provider` в ответе `jwu workspace current --json` в папке проекта) говорит, откуда
 > берутся задачи и PR: `jira` (Jira + Bitbucket + Jenkins), `github` (Issues + PR + Actions)
 > или `local`. Инструменты одни и те же — меняется только формат ключа задачи: `PROJ-123`
-> у Jira, `dndeck#42` у GitHub. Если `provider=local` — инструменты задач **не вызывай**:
+> у Jira, `demo#42` у GitHub. Если `provider=local` — инструменты задач **не вызывай**:
 > якорь работы там либо локальная фича (`jwu_features` / `jwu feature list`), либо ничего
 > (`jwu job start --title "…"`). У GitHub нет таймтрекера — `jwu_worklog` там откажет. Если папка не привязана ни к одному воркспейсу — скажи
 > об этом пользователю и предложи подключить проект.

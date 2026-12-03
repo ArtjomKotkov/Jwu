@@ -56,7 +56,7 @@ def _service_with_support(tmp_path):
 def test_client_for_key_routes_by_prefix(tmp_path):
     svc = _service_with_support(tmp_path)
     try:
-        assert svc._client_for_key("SUP-39336") is svc.support
+        assert svc._client_for_key("SUP-7") is svc.support
         assert svc._client_for_key("sup-1") is svc.support  # регистр не важен
         assert svc._client_for_key("TASKS-5") is svc.jira
     finally:
@@ -76,19 +76,19 @@ def test_issue_and_worklog_route_to_support_instance(tmp_path):
     """SUPPORT_URL-ключ ходит на хост SUPPORT_URL, обычный — на основную Jira."""
     jira_issue = respx.get(f"{JIRA}/rest/api/2/issue/TASKS-1").mock(
         return_value=httpx.Response(200, json=jira_issue_raw(key="TASKS-1")))
-    support_issue = respx.get(f"{SUPPORT_URL}/rest/api/2/issue/SUP-39336").mock(
-        return_value=httpx.Response(200, json=jira_issue_raw(key="SUP-39336")))
+    support_issue = respx.get(f"{SUPPORT_URL}/rest/api/2/issue/SUP-7").mock(
+        return_value=httpx.Response(200, json=jira_issue_raw(key="SUP-7")))
     for host in (JIRA, SUPPORT_URL):
         respx.get(f"{host}/rest/dev-status/1.0/issue/detail").mock(
             return_value=httpx.Response(200, json={"detail": []}))
-    support_wl = respx.post(f"{SUPPORT_URL}/rest/api/2/issue/SUP-39336/worklog").mock(
+    support_wl = respx.post(f"{SUPPORT_URL}/rest/api/2/issue/SUP-7/worklog").mock(
         return_value=httpx.Response(201, json={"id": "1"}))
 
     svc = _service_with_support(tmp_path)
     try:
-        assert svc.issue("SUP-39336").key == "SUP-39336"
+        assert svc.issue("SUP-7").key == "SUP-7"
         assert svc.issue("TASKS-1").key == "TASKS-1"
-        svc.add_worklog("SUP-39336", "1h")
+        svc.add_worklog("SUP-7", "1h")
     finally:
         svc.close()
 
@@ -127,7 +127,7 @@ def test_broken_support_does_not_break_jira(tmp_path):
     respx.get(f"{JIRA}/rest/dev-status/1.0/issue/detail").mock(
         return_value=httpx.Response(200, json={"detail": []}))
     respx.get(f"{JIRA}/rest/api/2/myself").mock(
-        return_value=httpx.Response(200, json={"name": "alice", "displayName": "AK"}))
+        return_value=httpx.Response(200, json={"name": "alice", "displayName": "Alice"}))
     respx.get(f"{BB}/rest/api/1.0/dashboard/pull-requests").mock(
         return_value=httpx.Response(200, json=bitbucket_dashboard_raw([])))
 
@@ -437,7 +437,7 @@ def _recent(days: int = 1) -> str:
 def test_collect_mentions_old_comment_not_new(tmp_path):
     """Задача впервые попала в кандидаты, а упоминанию полгода: помним, но «новым» не считаем."""
     issue = jira_issue_raw(comments=[
-        {"id": 1, "author": "Боб", "body": "[~alice] давнее", "created": "2026-04-06T14:44:53.446+0300"},
+        {"id": 1, "author": "Боб", "body": "[~alice] давнее", "created": "2020-01-01T00:00:00.000+0300"},
         {"id": 2, "author": "Кэрол", "body": "[~alice] свежее", "created": _recent()},
     ])
     respx.get(f"{JIRA}/rest/api/2/search").mock(return_value=httpx.Response(200, json=jira_search_raw([issue])))
@@ -780,10 +780,10 @@ def test_add_attachment_checks_files_before_sending(tmp_path):
 def test_find_similar_issues_builds_and_query(tmp_path):
     """`text ~ "a b"` в Jira — поиск ФРАЗЫ и не находит ничего: слова соединяем через AND."""
     route = respx.get(f"{JIRA}/rest/api/2/search").mock(return_value=httpx.Response(
-        200, json=jira_search_raw([jira_issue_raw(key="PROJ-9", summary="Отчёт врёт")])))
+        200, json=jira_search_raw([jira_issue_raw(key="PROJ-9", summary="Пустой пример")])))
     svc = _service(tmp_path)
     try:
-        found = svc.find_similar_issues("PROJ", "Отчёт «По часам» врёт PROJ-1", months=12)
+        found = svc.find_similar_issues("PROJ", "Образец «Без имени» пуст PROJ-1", months=12)
     finally:
         svc.close()
     jql = route.calls.last.request.url.params["jql"]
@@ -804,15 +804,15 @@ def test_find_similar_issues_relaxes_query_until_something_found(tmp_path):
     ]
     svc = _service(tmp_path)
     try:
-        found = svc.find_similar_issues("PROJ", "Поддержка OpenSearch release")
+        found = svc.find_similar_issues("PROJ", "образцов Сортировка sample")
     finally:
         svc.close()
     def _phrase(call):
         return call.request.url.params["jql"].split('text ~ "')[1].split('"')[0]
 
     first, second = (_phrase(c) for c in route.calls)
-    assert first == "OpenSearch AND Поддержка AND release"   # сперва все значимые слова
-    assert second == "OpenSearch AND Поддержка"              # потом без самого короткого
+    assert first == "Сортировка AND образцов AND sample"   # сперва все значимые слова
+    assert second == "Сортировка AND образцов"              # потом без самого короткого
     assert found[0]["key"] == "PROJ-9"
 
 

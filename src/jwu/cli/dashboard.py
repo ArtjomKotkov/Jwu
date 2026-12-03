@@ -114,7 +114,7 @@ DELTA_LABEL = {
     "pr_gone": "смержен / отклонён",
 }
 
-# Дельты, у которых detail — голое значение («10564», «Fixed»), а не фраза: им нужна
+# Дельты, у которых detail — голое значение («42», «Fixed»), а не фраза: им нужна
 # подпись, иначе строка в панели читается как ребус.
 DELTA_PREFIXED = {"new_pr", "resolved"}
 
@@ -795,7 +795,7 @@ def pr_task_key(pr: PR, owner: str = "") -> str:
 
 
 # Ключ Jira: буквы-цифры, дефис, номер. Только такой ввод имеет смысл поднимать в верхний
-# регистр — имя репозитория в ключе GitHub (dndeck#42) регистрозависимо.
+# регистр — имя репозитория в ключе GitHub (demo#42) регистрозависимо.
 _JIRA_KEY_INPUT_RE = re.compile(r"^[A-Za-z][A-Za-z0-9]*-\d+$")
 
 
@@ -2675,7 +2675,7 @@ class JwuDashboard(App):
         self.push_screen(
             TextPromptScreen(
                 "Открыть задачу по ключу",
-                placeholder="dndeck#42" if self.data.provider == "github" else "PROJ-123",
+                placeholder="demo#42" if self.data.provider == "github" else "PROJ-123",
             ), do)
 
     def action_show_legend(self) -> None:

@@ -513,7 +513,7 @@ def test_status_shows_user_identity_and_env():
     from textual.widgets import Static
 
     data = _dash_data()
-    data.display_name = "Иван Петров"
+    data.display_name = "Тестовый профиль"
     data.email = "alice@example.com"
     app = JwuDashboard(data, jira_base="https://jira.test",
                        env_label="PROJ @ jira.test")
@@ -522,7 +522,7 @@ def test_status_shows_user_identity_and_env():
         async with app.run_test():
             app._update_status()
             txt = str(app.query_one("#status", Static).render())
-            assert "Иван Петров" in txt and "alice" in txt
+            assert "Тестовый профиль" in txt and "alice" in txt
             assert "alice@example.com" in txt
             assert "PROJ @ jira.test" in txt
 
@@ -534,7 +534,7 @@ def test_user_identity_survives_memory_refresh():
     from textual.widgets import Static
 
     data = _dash_data()
-    data.display_name = "Иван Петров"
+    data.display_name = "Тестовый профиль"
     data.email = "alice@example.com"
     app = JwuDashboard(data, env_label="PROJ @ jira.test")
 
@@ -544,7 +544,7 @@ def test_user_identity_survives_memory_refresh():
             app._apply_data(blank)  # снимок из памяти, без сети
             app._update_status()
             txt = str(app.query_one("#status", Static).render())
-            assert "Иван Петров" in txt and "alice@example.com" in txt
+            assert "Тестовый профиль" in txt and "alice@example.com" in txt
 
     asyncio.run(run())
 
@@ -972,7 +972,7 @@ def test_general_thread_indents_replies_by_depth():
 
     thread = [
         PRComment(id="1", author="Bob", text="вопрос", depth=0),
-        PRComment(id="2", author="Artem", text="ответ", depth=1),
+        PRComment(id="2", author="Sample", text="ответ", depth=1),
         PRComment(id="3", author="Bob", text="ещё", depth=2),
     ]
     parts = _general_thread(thread)
@@ -1018,17 +1018,17 @@ def test_reviewers_cell_slots_and_sorting():
 
     cell = reviewers_cell([
         # умышленно не по алфавиту — должен отсортироваться
-        Reviewer(name="cuser", display_name="Сергей Петров"),                  # N (без статуса)
-        Reviewer(name="auser", display_name="Alice Adams", approved=True),    # A
-        Reviewer(name="ouser", display_name="Oscar Brown", status="NEEDS_WORK"),  # NW
+        Reviewer(name="cuser", display_name="Тестовый редактор"),                  # N (без статуса)
+        Reviewer(name="auser", display_name="Demo Author", approved=True),    # A
+        Reviewer(name="ouser", display_name="Sample Reviewer", status="NEEDS_WORK"),  # NW
     ])
     plain = cell.plain
     # ровно три слота по 25 символов = 75
     assert len(plain) == 3 * REVIEWER_SLOT_WIDTH
-    # порядок: Alice (A) → Oscar (NW) → Сергей (N), отсортированы по имени без регистра
-    assert plain[:REVIEWER_SLOT_WIDTH] == "[A] Alice Adams".ljust(REVIEWER_SLOT_WIDTH)
-    assert plain[REVIEWER_SLOT_WIDTH:2 * REVIEWER_SLOT_WIDTH] == "[NW] Oscar Brown".ljust(REVIEWER_SLOT_WIDTH)
-    assert plain[2 * REVIEWER_SLOT_WIDTH:] == "[N] Сергей Петров".ljust(REVIEWER_SLOT_WIDTH)
+    # порядок: Demo (A) → Sample (NW) → Тестовый (N), отсортированы по имени без регистра
+    assert plain[:REVIEWER_SLOT_WIDTH] == "[A] Demo Author".ljust(REVIEWER_SLOT_WIDTH)
+    assert plain[REVIEWER_SLOT_WIDTH:2 * REVIEWER_SLOT_WIDTH] == "[NW] Sample Reviewer".ljust(REVIEWER_SLOT_WIDTH)
+    assert plain[2 * REVIEWER_SLOT_WIDTH:] == "[N] Тестовый редактор".ljust(REVIEWER_SLOT_WIDTH)
     # цвета по статусу прокинуты на весь слот (бейдж + имя)
     spans = {s.start: s.style for s in cell.spans}
     assert spans[0] == "green"
@@ -1103,8 +1103,8 @@ def test_parse_pr_url():
     from jwu.cli.dashboard import parse_pr_url
 
     assert parse_pr_url(
-        "https://git.example.com/projects/PROJ/repos/repo/pull-requests/10564"
-    ) == ("PROJ", "repo", 10564)
+        "https://git.example.com/projects/PROJ/repos/repo/pull-requests/42"
+    ) == ("PROJ", "repo", 42)
     assert parse_pr_url("https://example.com/x") is None
 
 
@@ -1143,8 +1143,8 @@ def test_tui_issue_to_pr_navigation_via_p():
 
     issue = _issue("PROJ-1")
     issue.pull_requests = [DevPullRequest(
-        id="#10564", status="OPEN", name="fix",
-        url="https://git.example.com/projects/PROJ/repos/repo/pull-requests/10564",
+        id="#42", status="OPEN", name="fix",
+        url="https://git.example.com/projects/PROJ/repos/repo/pull-requests/42",
     )]
     data = DashboardData(user="alice", last_sync={"mine": None}, mine=[issue])
     app = JwuDashboard(data,
@@ -1167,18 +1167,18 @@ def test_render_day_context_md():
     from jwu.core.models import Delta, Mention, Reviewer
     from jwu.core.service import DayContext
 
-    issue = _issue("WM-1")
+    issue = _issue("DEMO-1")
     issue.comments = []
     issue.assignee = "Alice"
     pr = PR(id=7, project="P", repository="r", title="fix", conflicted=True,
             reviewers=[Reviewer(name="rev", status="NEEDS_WORK")], comment_count=2)
     # упоминание — самостоятельная запись, а не задача
-    mention = Mention(id=1, task_key="WM-2", comment_id="1", author="Боб",
+    mention = Mention(id=1, task_key="DEMO-2", comment_id="1", author="Боб",
                       summary="что-то важное", created="2026-05-21T09:00",
                       text="эй [~alice] глянь\nвторая строка")
     ctx = DayContext(
         user="alice", me_display="Alice", synced_at="2026-05-21T10:00",
-        deltas=[Delta(key="WM-1", kind="new_comment", summary="s", detail="+1")],
+        deltas=[Delta(key="DEMO-1", kind="new_comment", summary="s", detail="+1")],
         mine=[issue], prs_mine=[pr], prs_review=[],
         mentions=[mention],
         pr_comments={7: []},
@@ -1188,7 +1188,7 @@ def test_render_day_context_md():
     assert "## Мои задачи (1)" in md
     assert "КОНФЛИКТ" in md and "NEEDS_WORK" in md
     assert "## Упоминания (1, новых 1)" in md
-    assert "WM-2" in md and "от Боб" in md and "· новое" in md
+    assert "DEMO-2" in md and "от Боб" in md and "· новое" in md
     # новые обогащения контекста
     assert "состояние: конфликт" in md         # готовность PR (конфликт приоритетнее)
     assert "обновлён:" in md                    # возраст PR
@@ -1313,14 +1313,14 @@ def test_tui_jobs_tab_enter_opens_job_detail():
 
 def test_dashboard_includes_active_jobs(tmp_path):
     store = Store(tmp_path / "state.db")
-    j = store.create_job("PROJ-399", "dev-сервер")
+    j = store.create_job("DEMO-2", "dev-сервер")
     store.create_job("X-1", "done one")
     store.set_job_status(store.create_job("X-2", "paused").id, "paused")
     data = dashboard_from_memory(store)
     active_ids = {job.id for job in data.jobs}
     assert j.id in active_ids
     payload = data.to_json_dict()
-    assert "jobs" in payload and any(x["task_key"] == "PROJ-399" for x in payload["jobs"])
+    assert "jobs" in payload and any(x["task_key"] == "DEMO-2" for x in payload["jobs"])
     store.close()
 
 
@@ -1458,7 +1458,7 @@ def test_normalize_issue_key():
     assert normalize_issue_key("") == ""
     assert normalize_issue_key("   ") == ""
     # ключ GitHub регистрозависим (имя репозитория) — его в верхний регистр не поднимаем
-    assert normalize_issue_key(" dndeck#42 ") == "dndeck#42"
+    assert normalize_issue_key(" demo#42 ") == "demo#42"
 
 
 def test_linked_issue_click_opens_card_and_back():
@@ -3243,7 +3243,7 @@ def test_github_workspace_shows_task_and_pr_tabs_but_not_features(tmp_path):
     from jwu.core import workspaces
 
     store = Store(tmp_path / "state.db")
-    ws = workspaces.create(store, "dndeck", provider="github")
+    ws = workspaces.create(store, "demo", provider="github")
     data = _github_data(store, ws)
     store.close()
 
@@ -3264,18 +3264,18 @@ def test_footer_shows_provider_host_and_login(tmp_path):
     from jwu.core import workspaces
 
     store = Store(tmp_path / "state.db")
-    ws = workspaces.create(store, "dndeck", provider="github")
+    ws = workspaces.create(store, "demo", provider="github")
     data = _github_data(store, ws)
     data.user, data.display_name = "alice", "Алиса"
-    data.env_label = "dndeck @ github.com"
+    data.env_label = "demo @ github.com"
     store.close()
 
     app = JwuDashboard(data)
     block = app._user_block()
     assert "GitHub" in block                      # провайдер
-    assert "dndeck @ github.com" in block         # хост и репозиторий
+    assert "demo @ github.com" in block         # хост и репозиторий
     assert "Алиса (alice)" in block             # под кем
-    assert "dndeck" in block                      # какой контур
+    assert "demo" in block                      # какой контур
 
 
 def test_local_workspace_footer_has_no_phantom_login(tmp_path):
@@ -3320,12 +3320,12 @@ def test_pr_task_key_reads_github_issue_number():
     from jwu.cli.dashboard import pr_task_key
 
     pr = PR(id=7, title="Fix save", source_branch="42-fix-save",
-            project="alice", repository="dndeck")
-    assert pr_task_key(pr, "alice") == "dndeck#42"
+            project="alice", repository="demo")
+    assert pr_task_key(pr, "alice") == "demo#42"
     # ключ Jira по-прежнему в приоритете — контуры Jira ничего не замечают
     jira_pr = PR(id=7, title="PROJ-9: fix", source_branch="PROJ-9-fix",
                  project="PROJ", repository="repo")
     assert pr_task_key(jira_pr) == "PROJ-9"
     # связи нет — колонка «Задача» останется пустой, а не покажет мусор
     assert pr_task_key(PR(id=7, title="Fix", source_branch="fix",
-                          project="alice", repository="dndeck"), "alice") == ""
+                          project="alice", repository="demo"), "alice") == ""

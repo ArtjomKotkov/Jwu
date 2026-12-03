@@ -99,24 +99,24 @@ def test_returned_from_testing_and_qa_comment(tmp_path):
         store.compute_changes(r1, me=("me", "Me"))
         # тестировщик написал в задаче на тестах
         r2 = store.start_sync_run(["mine"])
-        store.save_issue_snapshot(r2, _issue("READY FOR TESTING", [(1, "Me", "me"), (2, "Anna QA", "aqa")]))
+        store.save_issue_snapshot(r2, _issue("READY FOR TESTING", [(1, "Me", "me"), (2, "Demo QA", "qa-demo")]))
         d2 = store.compute_changes(r2, me=("me", "Me"))
-        assert [(d.kind, d.detail) for d in d2] == [("qa_comment", "+1 комм. от Anna QA")]
+        assert [(d.kind, d.detail) for d in d2] == [("qa_comment", "+1 комм. от Demo QA")]
         # мой собственный ответ — обычный new_comment
         r3 = store.start_sync_run(["mine"])
-        store.save_issue_snapshot(r3, _issue("READY FOR TESTING", [(1, "Me", "me"), (2, "Anna QA", "aqa"), (3, "Me", "me")]))
+        store.save_issue_snapshot(r3, _issue("READY FOR TESTING", [(1, "Me", "me"), (2, "Demo QA", "qa-demo"), (3, "Me", "me")]))
         assert [d.kind for d in store.compute_changes(r3, me=("me",))] == ["new_comment"]
         # вернули с тестов
         r4 = store.start_sync_run(["mine"])
-        store.save_issue_snapshot(r4, _issue("In Progress", [(1, "Me", "me"), (2, "Anna QA", "aqa"), (3, "Me", "me")]))
+        store.save_issue_snapshot(r4, _issue("In Progress", [(1, "Me", "me"), (2, "Demo QA", "qa-demo"), (3, "Me", "me")]))
         d4 = store.compute_changes(r4, me=("me",))
         assert [d.kind for d in d4] == ["returned_from_testing"] and "READY FOR TESTING → In Progress" in d4[0].detail
         # обычный переход и закрытие — не «возврат»
         r5 = store.start_sync_run(["mine"])
-        store.save_issue_snapshot(r5, _issue("READY FOR TESTING", [(1, "Me", "me"), (2, "Anna QA", "aqa"), (3, "Me", "me")]))
+        store.save_issue_snapshot(r5, _issue("READY FOR TESTING", [(1, "Me", "me"), (2, "Demo QA", "qa-demo"), (3, "Me", "me")]))
         assert [d.kind for d in store.compute_changes(r5, me=("me",))] == ["status_change"]
         r6 = store.start_sync_run(["mine"])
-        store.save_issue_snapshot(r6, _issue("Closed", [(1, "Me", "me"), (2, "Anna QA", "aqa"), (3, "Me", "me")], resolution="Done"))
+        store.save_issue_snapshot(r6, _issue("Closed", [(1, "Me", "me"), (2, "Demo QA", "qa-demo"), (3, "Me", "me")], resolution="Done"))
         kinds = [d.kind for d in store.compute_changes(r6, me=("me",))]
         assert "returned_from_testing" not in kinds and "status_change" in kinds and "resolved" in kinds
     finally:
