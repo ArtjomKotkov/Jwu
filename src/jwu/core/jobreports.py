@@ -156,7 +156,8 @@ def start(store, job_id: int, session: str, purpose: str) -> dict:
         fd = os.open(path / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         try:
             info = path.lstat()
-            meta = {"purpose": purpose, "claim": claim, "directory": _inode(info), "allocated_directory": _stamp(info),
+            meta = {"relation": "owned", "purpose": purpose, "claim": claim,
+                    "directory": _inode(info), "allocated_directory": _stamp(info),
                     "file": _inode(os.fstat(fd))}
         finally:
             os.close(fd)

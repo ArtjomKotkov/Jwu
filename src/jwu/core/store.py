@@ -2964,7 +2964,8 @@ class Store:
             self.conn.execute("INSERT INTO job_worktree_reservations VALUES (?, ?, ?, ?)", (uid, ref, repo, branch))
         return None
 
-    def finish_job_worktree(self, job_id: int, uid: int, ref: str, repo: str, branch: str, *, note: str) -> int:
+    def finish_job_worktree(self, job_id: int, uid: int, ref: str, repo: str, branch: str, *,
+                            identity_meta: dict, note: str) -> int:
         """Replace the committed reservation, resource and journal atomically; on failure keep the reservation."""
         with self.worktree_write():
             if uid != self._require_own_job(job_id):
@@ -2977,7 +2978,8 @@ class Store:
             )
             if removed.rowcount != 1:
                 raise JobWorktreeConflict(f"Резервация рабочей копии #{job_id} изменилась.")
-            rid = self._insert_job_resource(uid, "worktree", ref, {"repo": repo, "branch": branch})
+            rid = self._insert_job_resource(uid, "worktree", ref,
+                                            {**identity_meta, "repo": repo, "branch": branch, "relation": "owned"})
             self._insert_job_record(job_id, note)
         return rid
 

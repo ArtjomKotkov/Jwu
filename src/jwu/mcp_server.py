@@ -1309,7 +1309,7 @@ async def jwu_git_worktree_remove(path: str, delete_branch: bool = True, user_ap
     правки в индексе): перед удалением всё уходит в бэкап — патч (staged + unstaged +
     неотслеживаемое) в каталоге данных jwu и backup-ссылка refs/jwu/backup/…-worktree-<имя>,
     хранятся backup_days. Резервация или регистрация за работой исключает это удаление;
-    для её копии используется отдельное превью job cleanup. Удаление отдельной допустимой
+    копию зарегистрированной работы этот метод не удаляет. Удаление отдельной допустимой
     копии не запускает prune всего репозитория. Ветка сохраняется. Если передан delete_branch
     и у копии была ветка, причина сохранения возвращается в branch_kept. Удаление папки не
     разрешает менять историю PR. path = корень репозитория — только отчёт: report_only=True,
@@ -1394,7 +1394,7 @@ async def jwu_sweep(apply: bool = False, groups: Optional[list[str]] = None, for
                     user_approved: bool = False, workspace: Optional[str] = None) -> dict:
     """Инвентаризация по всем контурам. closed_jobs, orphan_docker, orphan_worktrees и temp — только отчёт.
 
-    Уборка одной работы — jwu_job_cleanup. sweep может применить только административные
+    Сверка записей одной работы — jwu_job_reconcile. sweep может применить только административные
     группы dead_sessions/dead_workers после отдельного согласия на них.
     """
     from .core import sweep
@@ -2940,7 +2940,7 @@ async def jwu_job_status(job_id: int, status: str, workspace: Optional[str] = No
 
 @mcp.tool()
 async def jwu_job_close(job_id: int, summary: str, cleanup: bool = False,
-                        workspace: Optional[str] = None, cleanup_preview_token: str = "",
+                        workspace: Optional[str] = None,
                         lifecycle_token: str = "") -> dict:
     """Закрыть работу в явно указанном workspace, сохранив ресурсы. Уборка — только по отдельному выбору.
 
@@ -2949,22 +2949,18 @@ async def jwu_job_close(job_id: int, summary: str, cleanup: bool = False,
     Для обычного закрытия передайте lifecycle_token из снимка jwu_jobs до согласования.
     При потере ответа повторите исходный запрос с тем же токеном. already_closed сообщает
     только о существующем статусе done: итог, журнал и заметки этим вызовом не менялись.
-    cleanup_preview_token в MCP отклоняется: клиент не аутентифицирован как владелец.
-    Закрытие с локальным превью --after-close поддерживается только в локальном CLI.
     """
     from .core.jobspace import JobSpaceError
 
     if not summary.strip():
         raise ValueError("summary обязателен: одна строка простыми словами, что сделано")
-    if cleanup_preview_token:
-        raise ValueError(_MCP_CLEANUP_OWNER_REQUIRED)
     store = _job_write_store(workspace)
     if cleanup:
         job = store.get_job(job_id)
         if job is None:
             raise ValueError(f"Работа #{job_id} не найдена")
         if job.status != "done":
-            raise ValueError("Закрытие сохраняет ресурсы; jwu_job_cleanup показывает инвентарь, уборка — в локальном CLI")
+            raise ValueError("Закрытие сохраняет ресурсы; jwu_job_resources показывает инвентарь; после уборки используйте jwu_job_reconcile")
         already_closed, keys = True, []
     else:
         try:
@@ -3081,8 +3077,11 @@ async def jwu_job_worktree_rebind(job_id: int, path: str, branch: str, workspace
 
 
 @mcp.tool()
-async def jwu_job_resource(job_id: int, kind: str, ref: str, workspace: Optional[str] = None) -> dict:
+async def jwu_job_resource(job_id: int, kind: str, ref: str, workspace: Optional[str] = None,
+                           relation: Optional[str] = None) -> dict:
     """Записать ресурс в реестр работы; закрытие его не удаляет.
+
+    relation: owned (создан работой) или attached (подключённый). Укажите workspace явно.
 
     kind: container | volume | network | image | compose | path | worktree. Для path/worktree
     ref — канонический абсолютный путь. Для worktree принимается только существующая связанная
@@ -3095,12 +3094,12 @@ async def jwu_job_resource(job_id: int, kind: str, ref: str, workspace: Optional
 
     if kind not in jobspace.RESOURCE_KINDS:
         raise ValueError(f"kind: {', '.join(jobspace.RESOURCE_KINDS)}")
-    store = _store_only(workspace)
+    store = _job_write_store(workspace)
     job = store.get_job(job_id)
     if job is None:
         raise ValueError(f"Работа #{job_id} не найдена")
     try:
-        rid = jobspace.register_resource(store, job_id, kind, ref, shared_mcp=True)
+        rid = jobspace.register_resource(store, job_id, kind, ref, shared_mcp=True, relation=relation)
     except jobspace.JobSpaceError as exc:
         raise ValueError(str(exc)) from exc
     return _stamp({"ok": True, "id": rid, **jobspace.docker_names(job)}, _resolve(workspace))
@@ -3109,13 +3108,32 @@ async def jwu_job_resource(job_id: int, kind: str, ref: str, workspace: Optional
 @mcp.tool()
 async def jwu_job_resources(job_id: int, workspace: Optional[str] = None) -> dict:
     """Сохранённые записи о ресурсах работы, её Docker-метка и имя compose-проекта."""
-    from .core import jobspace
+    from .core import resource_inventory
 
     store = _store_only(workspace)
     job = store.get_job(job_id)
     if job is None:
         raise ValueError(f"Работа #{job_id} не найдена")
-    return _stamp({**jobspace.docker_names(job), "items": store.job_resources(job_id)}, _resolve(workspace))
+    return _stamp(resource_inventory.inventory(store, job), _resolve(workspace))
+
+
+@mcp.tool()
+async def jwu_job_reconcile(job_id: int, workspace: str, resource_ids: list[int], dry_run: bool = True) -> dict:
+    """Сверить точные ID одной работы после внешней уборки. Не удаляет файлы, Git и Docker."""
+    from .core import resource_inventory
+    from .core.jobspace import JobSpaceError
+
+    scoped = _job_write_store(workspace)
+    ws = _resolve(workspace)
+
+    def run():
+        try:
+            with Store(scoped.path, scoped.workspace_id) as store:
+                return resource_inventory.reconcile(store, job_id, resource_ids, apply=not dry_run)
+        except JobSpaceError as exc:
+            raise ValueError(str(exc)) from exc
+
+    return _stamp(await asyncio.to_thread(run), ws)
 
 
 
@@ -3123,13 +3141,13 @@ async def jwu_job_resources(job_id: int, workspace: Optional[str] = None) -> dic
 async def jwu_job_ports(job_id: int, names: list[str], workspace: Optional[str] = None) -> dict:
     """Свободные порты для стенда работы: names — роли («db», «redis», «web», «kafka») → порт.
 
-    Повторный вызов отдаёт те же порты. Резервы сохраняются при закрытии; проверенный резерв
+    Укажите workspace явно. Повторный вызов отдаёт те же порты. Резервы сохраняются при закрытии; проверенный резерв
     можно освободить отдельно через локальный CLI. Используй ВМЕСТО портов по
     умолчанию из compose/инструкции (через переменные окружения или override-файл).
     """
     from .core import jobspace
 
-    store = _store_only(workspace)
+    store = _job_write_store(workspace)
     job = store.get_job(job_id)
     if job is None:
         raise ValueError(f"Работа #{job_id} не найдена")
@@ -3138,43 +3156,6 @@ async def jwu_job_ports(job_id: int, names: list[str], workspace: Optional[str] 
     except jobspace.JobSpaceError as exc:
         raise ValueError(str(exc)) from exc
     return _stamp({"ports": ports, "docker": jobspace.docker_names(job)}, _resolve(workspace))
-
-
-_MCP_CLEANUP_OWNER_REQUIRED = (
-    "MCP не подтверждает владельца клиента; для операции с токеном нужен доверенный локальный CLI владельца"
-)
-
-
-@mcp.tool()
-async def jwu_job_cleanup(job_id: int, dry_run: bool = True, force: bool = False,
-                          workspace: Optional[str] = None, resource_ids: Optional[list[int]] = None,
-                          preview_token: str = "", user_approved: bool = False, after_close: bool = False) -> dict:
-    """Инвентаризация ресурсов одной работы с явным workspace; kept объясняет отказ.
-
-    MCP не подтверждает владельца клиента: инвентаризация не выдаёт токен. Точное
-    превью удаления на месте и согласие на локальные потери доступны только в
-    доверенном локальном CLI владельца. Применение и force здесь отклоняются.
-    """
-    from .core import jobcleanup, jobspace
-
-    # FastMCP here has no authenticated per-client binding to a Jwu board claim.
-    # Process env, caller arguments, MCP session IDs and initialize metadata are not proof.
-    if not dry_run:
-        raise ValueError(_MCP_CLEANUP_OWNER_REQUIRED)
-    if force or preview_token or user_approved:
-        raise ValueError("В MCP доступна только инвентаризация без force, preview_token и user_approved")
-    scoped = _job_write_store(workspace)
-    ws = _resolve(workspace)
-    db, ws_id = scoped.path, scoped.workspace_id
-
-    def run() -> dict:
-        try:
-            with Store(db, ws_id) as store:
-                return jobcleanup.preview(store, job_id, session="", resource_ids=resource_ids, after_close=after_close)
-        except jobspace.JobSpaceError as exc:
-            raise ValueError(str(exc)) from exc
-
-    return _stamp(await asyncio.to_thread(run), ws)
 
 
 # Имя для доски и статистики живёт в процессе. В общем MCP оно не идентифицирует клиента.

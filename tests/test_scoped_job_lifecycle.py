@@ -46,7 +46,7 @@ def test_shared_mcp_preserves_other_workspace_and_resources(projects, monkeypatc
     target = mcp._store_only("jwu")
     target.add_job_resource(1, "worktree", str(folder), {"repo": str(projects / "jwu"), "branch": "test-branch"})
     monkeypatch.setattr(jobspace, "cleanup", lambda *args: pytest.fail("default close called cleanup"))
-    with pytest.raises(ValueError, match="jwu_job_cleanup"):
+    with pytest.raises(ValueError, match="jwu_job_reconcile"):
         asyncio.run(mcp.jwu_job_close(1, "finished", workspace="jwu", cleanup=True))
     assert target.get_job(1).status == "active"
     assert not target.get_job(1).records

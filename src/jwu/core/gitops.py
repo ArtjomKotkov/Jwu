@@ -1458,7 +1458,7 @@ def worktree_remove(store: "Store", path: str, *, delete_branch: bool = True, us
                     runner: Runner = _run, notify: Optional[Notify] = None) -> dict:
     """Убрать рабочую копию: бэкап несохранённого → точный worktree remove; ветку сохранить.
 
-    Копии, зарегистрированные за работами, здесь не удаляются: для них есть отдельный job cleanup.
+    Копии, зарегистрированные за работами, этот инструмент не удаляет.
     Только копии в ``<репо>/.claude/worktrees/`` (субагенты Claude Code) и в каталоге работ jwu.
     Несохранённое в копии — норма (агент оставляет правки в индексе): оно уходит в бэкап
     (патч в каталоге данных jwu + backup-ссылка), а не мешает удалению. ``path`` = корень
@@ -1512,7 +1512,7 @@ def worktree_remove(store: "Store", path: str, *, delete_branch: bool = True, us
             # Do not release after partial Git/backup activity on an ambiguous outcome.
             raise _removal_uncertain(real, attempt, exc) from exc
     except JobWorktreeConflict as exc:
-        raise GitOpError(f"{exc} Для зарегистрированной копии используйте точное превью job cleanup.") from exc
+        raise GitOpError(f"{exc} Зарегистрированная копия не изменена.") from exc
     except (linked_worktree.WorktreeIdentityError, OSError) as exc:
         raise GitOpError(f"{path}: это не рабочая копия с подтверждённой связью Git ({exc})") from exc
     except sqlite3.Error as exc:

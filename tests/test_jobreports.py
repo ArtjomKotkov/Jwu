@@ -225,7 +225,7 @@ def test_unknown_arrival_between_unlink_and_rmdir_is_preserved_and_removal_not_c
     assert not _preview(store, job, report)["preview_token"]
 
 
-def test_cli_report_handoff_and_cleanup(env, monkeypatch):
+def test_cli_report_handoff_and_reconcile(env, monkeypatch):
     store, job = env
     workspace = store.get_workspace(store.workspace_id)
     monkeypatch.setattr(cli, "_store", lambda: Store(store.path, store.workspace_id))
@@ -247,11 +247,13 @@ def test_cli_report_handoff_and_cleanup(env, monkeypatch):
                  "--kind", "review", "--no-git", "--json")
     run("report-ready", jid, rid, "--record-id", str(record["id"]), success=False)
     run("report-ready", jid, rid, "--record-id", str(record["id"]), "--finished")
-    plan = run("cleanup", jid, "--resource-id", rid, "--after-close", "--json")
-    run("cleanup", jid, "--apply", plan["preview_token"], "--yes", success=False)
+    token = store.get_job(job.id).lifecycle_token
     result = runner.invoke(cli.app, [*prefix, "done", jid, "--summary", "Ревью завершено",
-                                     "--cleanup-preview", plan["preview_token"]])
+                                     "--lifecycle-token", token])
     assert result.exit_code == 0, result.exception
-    outcome = run("cleanup", jid, "--apply", plan["preview_token"], "--yes", "--json")
-    assert outcome["removed"][0]["file"] == report["file"] and not Path(report["directory"]).exists()
+    assert run("reconcile", jid, "--resource-id", rid)["kept"]
+    Path(report["file"]).unlink()
+    Path(report["directory"]).rmdir()
+    outcome = run("reconcile", jid, "--resource-id", rid, "--apply")
+    assert outcome["removed"][0]["ref"] == report["directory"] and not Path(report["directory"]).exists()
     assert store.get_job(job.id).status == "done"
