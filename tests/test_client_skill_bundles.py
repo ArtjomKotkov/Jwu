@@ -95,8 +95,8 @@ def test_job_workflow_keeps_scope_snapshot_and_cleanup_separate(target):
         assert "Сверка рабочей копии и результата" in (bundle / f"jwu-{skill}/SKILL.md").read_text()
     close = (bundle / "jwu-close-job/SKILL.md").read_text()
     assert "jwu_job_close(job_id=ID, summary=TEXT, cleanup=False, workspace=SLUG, lifecycle_token=TOKEN)" in close
-    assert "jwu --workspace SLUG job cleanup ID --after-close --resource-id RID --json" in close
-    assert "После согласия на закрытие" in close and "владельца" in close and "`worktree`" in close
+    assert "jwu --workspace SLUG job reconcile ID --resource-id RID" in close
+    assert "После согласия на закрытие" in close and "`worktree`" in close
     for doc in bundle.rglob("*.md"):
         body = doc.read_text()
         assert not re.search(r"jwu_job_close\([^)]*cleanup\s*=\s*true|job done[^`\n]*--cleanup(?![\w-])",
@@ -107,37 +107,23 @@ def test_job_workflow_keeps_scope_snapshot_and_cleanup_separate(target):
 
 
 @pytest.mark.parametrize("target", ["claude", "cursor", "codex"])
-def test_cleanup_requires_scoped_token_and_preserves_unsupported_resources(target):
+def test_reconcile_is_documented_and_preserves_attached_resources(target):
     bundle = skill_bundle(target)
     close = (bundle / "jwu-close-job/SKILL.md").read_text()
     cleanup = (bundle / "jwu-cleanup/SKILL.md").read_text()
 
-    for required in (
-        "ID/ref ресурса", "JWU_SESSION_NAME", "Общий MCP не подтверждает владельца клиента",
-        "--apply TOKEN --json` без вопроса", "--apply TOKEN --yes --json",
-        "--apply TOKEN --yes --discard-local-changes --json", "Без требуемого согласия ничего не применяй",
-        "Если в `planned` только резерв порта", "после согласия на освобождение именно этого резерва",
-        "--apply TOKEN --yes --json`. Без согласия оставь резерв; `--discard-local-changes` для порта не нужен",
-        "исходные байты, режим, ignored и untracked",
-        "исходный путь, репозиторий, ветку и HEAD копии", "`git worktree remove` без `--force`",
-        "Проверь незапушенные коммиты", "Локальный remote ref сам по себе не доказывает",
-        "При замках, открытых файлах, активных зависимостях", "неподтверждённом владельце",
-        "копия остаётся по исходному пути", "Ветка и коммиты не удаляются",
-        "`deny`/`grant` не обходи", "Согласие на потери не заменяет штатный Git-допуск",
-        "Ветку, историю и PR не удаляй",
-        "точные записи резервов свободных портов", "Стенды, сети, контейнеры, тома, образы и прочие каталоги не убираются",
-        "--after-close", "--cleanup-preview TOKEN",
-        "Если закрытие без уборки уже согласовано, выполни его отдельно",
-        "Если просили только уборку, не меняй статус работы",
-    ):
+    for required in ("ID/ref ресурса", "jwu_job_reconcile", "--resource-id RID",
+                     "подключённые", "Если просили только уборку, не меняй статус работы",
+                     "Согласие на потери не заменяет штатный Git-допуск", "job delete ID"):
         assert required in close, (target, required)
-    assert re.findall(r"(?m)^`([a-z]+)` —", close) == ["removed", "kept"]
-    assert set(re.findall(r"`git worktree ([^`]+)`", close)) == {"remove"}
-    for required in ("job delete ID", "только локальную запись", "действующие ресурсы или бронь",
-                     "не запускает уборку", "получи отдельное согласие"):
-        assert required in close
-    assert "jwu_git_worktree_remove(" not in close
-    assert "preview_token=TOKEN, user_approved=True" not in close and "cleanup_preview_token=TOKEN" not in close
+    close_step = close.index("4. **Закрой и проверь.**")
+    cleanup_step = close.index("5. **Только если отдельно попросили «и убери».**")
+    reconcile = close.index("job reconcile ID --resource-id RID")
+    assert close_step < cleanup_step < reconcile
+    assert "Покажи оставшиеся записи" in close[close_step:cleanup_step]
+    assert "При подтверждённом статусе `done`" in close[cleanup_step:reconcile]
+    assert "может удалиться автоматически" not in close
+    assert "job cleanup " not in close and "--cleanup-preview" not in close
 
     assert "jwu_sweep(apply=False, workspace=" in cleanup
     assert "Не применяй sweep" in cleanup
@@ -151,21 +137,15 @@ def test_cleanup_requires_scoped_token_and_preserves_unsupported_resources(targe
 
 
 @pytest.mark.parametrize("target", ["claude", "cursor", "codex"])
-def test_worktree_cleanup_asks_only_for_exact_local_losses(target):
+def test_worktree_cleanup_preserves_uncommitted_data(target):
     bundle = skill_bundle(target)
     close = (bundle / "jwu-close-job/SKILL.md").read_text()
     cleanup = (bundle / "jwu-cleanup/SKILL.md").read_text()
     for required in (
-        "Автоматическая уборка после подтверждённого закрытия",
-        "При `allow` чистая копия не требует отдельного вопроса",
-        "Обычное содержимое чистой восстановимой копии — не такие потери",
-        "изменения в индексе и в файлах, untracked и ignored",
-        "Удалить эту копию вместе с перечисленными данными",
-        "Оставить копию без изменений", "не ко всему воркспейсу",
-        "политика `allow` не заменяют этого `ask`",
-        "Без явного ответа или если изменился снимок либо перечень потерь — не удаляй",
-        "новое точное превью и новое согласие", "Не подделывай подтверждение",
-        "не запускай `--force` по одному ID",
+        "Чистую копию убирай только с действующим допуском",
+        "проверкой сохранности коммитов и отсутствия локальных изменений",
+        "Согласие на потери не заменяет штатный Git-допуск",
+        "ветку и историю не удаляй",
     ):
         assert required in close, (target, required)
     assert "Для проверенной чистой копии при разрешающей политике отдельный вопрос не нужен" in cleanup

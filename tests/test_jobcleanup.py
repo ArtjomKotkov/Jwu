@@ -55,6 +55,8 @@ class Docker:
 @pytest.fixture
 def env(tmp_path, monkeypatch, request):
     docker = Docker()
+    # Allocation here must not discover a real Docker daemon on the test runner.
+    monkeypatch.setattr(jobcleanup, "_docker_unconfigured", lambda: True)
     monkeypatch.delenv("DOCKER_CONTEXT", raising=False)
     monkeypatch.delenv("DOCKER_HOST", raising=False)
     monkeypatch.setenv("JWU_SESSION_NAME", "test-owner")
@@ -1114,128 +1116,12 @@ def test_claim_while_checking_blocks_removal_but_rejected_reopen_does_not(env, w
         assert not peer.conn.execute("SELECT 1 FROM job_cleanup_reservations").fetchone()
 
 
-def test_mcp_cli_scoped_contract_and_separate_close(env, monkeypatch):
-    store, job, docker = env
-    rid, _ = _port(store, job)
-    monkeypatch.setattr(jobcleanup, "_run", docker)
-    monkeypatch.setattr(cli, "_store", lambda: Store(store.path, store.workspace_id))
-    monkeypatch.setattr(mcp, "_job_write_store", lambda workspace: store)
-    workspace = store.get_workspace(store.workspace_id)
-    monkeypatch.setattr(mcp, "_resolve", lambda slug: workspace)
-    prefix = ["--workspace", workspace.slug, "job"]
-    runner = CliRunner()
-    bare = runner.invoke(cli.app, ["job", "cleanup", str(job.id)])
-    assert bare.exit_code == 1
-    preview = runner.invoke(cli.app, [*prefix, "cleanup", str(job.id), "--json", "--resource-id", str(rid)])
-    assert preview.exit_code == 0, preview.exception
-    token = json.loads(preview.stdout)["preview_token"]
-    invalid = runner.invoke(cli.app, [*prefix, "cleanup", str(job.id), "--apply", token])
-    assert invalid.exit_code == 1 and store.job_resources(job.id)
-    no_close = runner.invoke(cli.app, [*prefix, "done", str(job.id), "--cleanup"])
-    assert no_close.exit_code == 1 and store.get_job(job.id).status == "active"
-    no_delete = runner.invoke(cli.app, [*prefix, "delete", str(job.id), "--yes", "--force"])
-    assert no_delete.exit_code == 1 and store.job_resources(job.id)
-    inventory = asyncio.run(mcp.jwu_job_cleanup(job.id, workspace=workspace.slug, resource_ids=[rid]))
-    assert inventory["kept"][0]["resource_id"] == rid and not inventory["preview_token"]
-    with pytest.raises(ValueError, match="MCP не подтверждает владельца"):
-        asyncio.run(mcp.jwu_job_cleanup(job.id, dry_run=False, workspace=workspace.slug,
-                                        preview_token=token, user_approved=True))
-    result = runner.invoke(cli.app, [*prefix, "cleanup", str(job.id), "--apply", token, "--yes", "--json"])
-    assert result.exit_code == 0 and json.loads(result.stdout)["removed"][0]["resource_id"] == rid
-    assert not store.job_resources(job.id) and store.get_job(job.id).status == "active"
 
 
-@pytest.mark.parametrize("local_changes", [False, True])
-def test_cli_clean_without_ask_and_local_losses_only_with_exact_consent(env, worktree, monkeypatch, local_changes):
-    store, job, _ = env
-    _, copy, rid = worktree
-    monkeypatch.setattr(cli, "_store", lambda: Store(store.path, store.workspace_id))
-    workspace = store.get_workspace(store.workspace_id)
-    prefix, runner = ["--workspace", workspace.slug, "job"], CliRunner()
-    cleanup = [*prefix, "cleanup", str(job.id)]
-    if local_changes:
-        _local_changes(copy)
-        display = runner.invoke(cli.app, [*cleanup, "--after-close"])
-        assert display.exit_code == 0, display.exception
-        for label in ("Будут потеряны", "'code.txt': staged, unstaged", "'draft': untracked", "'reports/log': ignored"):
-            assert label in display.stdout
-    preview = runner.invoke(cli.app, [*cleanup, "--after-close", "--json"])
-    assert preview.exit_code == 0, preview.exception
-    token = json.loads(preview.stdout)["preview_token"]
-    closed = runner.invoke(cli.app, [*prefix, "done", str(job.id), "--summary", "finished", "--cleanup-preview", token])
-    assert closed.exit_code == 0, closed.output
-    apply = [*cleanup, "--apply", token, "--json"]
-    if local_changes:
-        assert runner.invoke(cli.app, [*apply, "--yes"]).exit_code == 1 and copy.is_dir()
-        apply += ["--yes", "--discard-local-changes"]
-    result = runner.invoke(cli.app, apply)
-    assert result.exit_code == 0, result.exception
-    assert json.loads(result.stdout)["removed"][0]["resource_id"] == rid and not copy.exists()
 
 
-def test_shared_mcp_refuses_close_token_and_local_cli_handoff_works(env, monkeypatch):
-    store, job, docker = env
-    rid, _ = _port(store, job)
-    monkeypatch.setattr(jobcleanup, "_run", docker)
-    monkeypatch.setattr(cli, "_store", lambda: Store(store.path, store.workspace_id))
-    monkeypatch.setattr(mcp, "_job_write_store", lambda workspace: store)
-    workspace = store.get_workspace(store.workspace_id)
-    monkeypatch.setattr(mcp, "_resolve", lambda slug: workspace)
-    prefix, runner = ["--workspace", workspace.slug, "job"], CliRunner()
-    forged = f"{todo.SESSION_MARK} «spoof»"
-    with pytest.raises(ValueError, match="штатном взятии"):
-        asyncio.run(mcp.jwu_job_add(job.id, forged, workspace=workspace.slug))
-    assert runner.invoke(cli.app, [*prefix, "add", str(job.id), forged, "--no-git"]).exit_code == 1
-    result = runner.invoke(cli.app, [*prefix, "cleanup", str(job.id), "--after-close", "--json", "--resource-id", str(rid)])
-    assert result.exit_code == 0, result.exception
-    plan = json.loads(result.stdout)
-    assert plan["requires_status"] == "done"
-    token = plan["preview_token"]
-    with pytest.raises(ValueError, match="MCP не подтверждает владельца"):
-        asyncio.run(mcp.jwu_job_close(job.id, "finished", workspace=workspace.slug, cleanup_preview_token=token))
-    assert store.get_job(job.id).status == "active" and store.job_resources(job.id)[0]["id"] == rid
-    close_args = [*prefix, "done", str(job.id), "--summary", "finished", "--cleanup-preview", token]
-    assert runner.invoke(cli.app, close_args, env={"JWU_SESSION_NAME": "not-owner"}).exit_code == 1
-    assert store.get_job(job.id).status == "active"
-    closed = runner.invoke(cli.app, close_args)
-    assert closed.exit_code == 0, closed.exception
-    result = runner.invoke(cli.app, [*prefix, "cleanup", str(job.id), "--apply", token, "--yes", "--json"])
-    assert result.exit_code == 0, result.exception
-    assert json.loads(result.stdout)["removed"][0]["resource_id"] == rid
-    assert not store.job_resources(job.id) and store.get_job(job.id).status == "done"
 
 
-def test_local_cli_close_token_requires_explicit_workspace(env, monkeypatch):
-    store, job, docker = env
-    _port(store, job)
-    monkeypatch.setattr(jobcleanup, "_run", docker)
-    monkeypatch.setattr(cli, "_store", lambda: Store(store.path, store.workspace_id))
-    monkeypatch.setattr(mcp, "_job_write_store", lambda workspace: store)
-    workspace = store.get_workspace(store.workspace_id)
-    monkeypatch.setattr(mcp, "_resolve", lambda slug: workspace)
-    runner = CliRunner()
-    inventory = asyncio.run(mcp.jwu_job_cleanup(job.id, after_close=True, workspace=workspace.slug))
-    assert not inventory["preview_token"] and not inventory["planned"] and not docker.calls
-    preview = runner.invoke(cli.app, ["--workspace", workspace.slug, "job", "cleanup", str(job.id), "--after-close", "--json"])
-    assert preview.exit_code == 0, preview.exception
-    plan = json.loads(preview.stdout)
-    args = ["job", "done", str(job.id), "--summary", "finished", "--cleanup-preview", plan["preview_token"]]
-    assert runner.invoke(cli.app, args).exit_code == 1
-    both = runner.invoke(cli.app, ["--workspace", workspace.slug, *args, "--lifecycle-token", job.lifecycle_token])
-    assert both.exit_code == 1 and "либо" in both.output
-    assert store.get_job(job.id).status == "active"
-    result = runner.invoke(cli.app, ["--workspace", workspace.slug, *args])
-    assert result.exit_code == 0, result.exception
-    assert store.get_job(job.id).status == "done" and store.job_resources(job.id)
-    after, notes = store.get_job(job.id), store.get_notes(job.task_key)
-    repeated = runner.invoke(cli.app, ["--workspace", workspace.slug, *args])
-    assert repeated.exit_code == 0 and "уже завершена" in repeated.stdout
-    assert store.get_job(job.id) == after and store.get_notes(job.task_key) == notes
-    assert store.job_resources(job.id)
-    applied = runner.invoke(cli.app, ["--workspace", workspace.slug, "job", "cleanup", str(job.id),
-                                     "--apply", plan["preview_token"], "--yes", "--json"])
-    assert applied.exit_code == 0, applied.exception
-    assert json.loads(applied.stdout)["removed"] and not store.job_resources(job.id)
 
 
 def test_owner_epoch_is_checked_even_when_same_role_is_reassigned(env):
@@ -1368,58 +1254,6 @@ class TestDirectWorktree:
     def plan(self, store, job, rid):
         return jobcleanup.preview(store, job.id, session=self.local, after_close=True, resource_ids=[rid])
 
-    def test_scoped_cli_unpublished_topic_integrated_in_local_main(self, env, worktree, monkeypatch):
-        store, job, _ = env
-        repo, copy, rid = worktree
-        _new_commit_without_editor_state(copy)
-        _git(repo, "merge", "--ff-only", "topic")
-        _git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
-             "commit", "--allow-empty", "-m", "later on main")
-        head, main = (_git(repo, "rev-parse", ref).strip() for ref in ("refs/heads/topic", "refs/heads/main"))
-        assert head != main and not _git(repo.parent / "origin.git", "for-each-ref", "refs/heads")
-        note = store.add_job_record(job.id, "Historical direct job, with no board assignment")
-        policy = gitpolicy.load(store)
-        policy.ops["worktree"] = "ask"
-        gitpolicy.save(store, policy)
-        workspace = store.get_workspace(store.workspace_id)
-        monkeypatch.delenv("JWU_SESSION_NAME")
-        monkeypatch.setattr(cli, "_store", lambda: Store(store.path, store.workspace_id))
-        monkeypatch.setattr(mcp, "_job_write_store", lambda workspace: store)
-        monkeypatch.setattr(mcp, "_resolve", lambda slug: workspace)
-        args = ["--workspace", workspace.slug, "job"]
-        cleanup = [*args, "cleanup", str(job.id)]
-        runner = CliRunner()
-        inventory = asyncio.run(mcp.jwu_job_cleanup(job.id, workspace=workspace.slug, after_close=True, resource_ids=[rid]))
-        assert not inventory["planned"] and not inventory["preview_token"]
-        assert not json.loads(runner.invoke(cli.app, [*cleanup, "--after-close", "--json"]).stdout)["preview_token"]
-        preview = runner.invoke(cli.app, [*cleanup, "--after-close", "--resource-id", str(rid), "--json"])
-        assert preview.exit_code == 0, preview.output
-        plan = json.loads(preview.stdout)
-        assert not plan["kept"], plan
-        item, = plan["planned"]
-        assert item["requires_approval"] and not item["local_losses"]
-        assert item["identity"] == {"repo": str(repo), "branch": "topic", "head": head, "remote": "team/repo",
-                                    "main_ref": "refs/heads/main", "main_head": main}
-        token = plan["preview_token"]
-        with pytest.raises(ValueError, match="MCP не подтверждает владельца"):
-            asyncio.run(mcp.jwu_job_close(job.id, "done", workspace=workspace.slug, cleanup_preview_token=token))
-        with pytest.raises(jobspace.JobSpaceError, match="локальный CLI"):
-            _close_with(store, job, plan, session="")
-        close = runner.invoke(cli.app, [*args, "done", str(job.id), "--summary", "done", "--cleanup-preview", token])
-        assert close.exit_code == 0 and store.get_job(job.id).status == "done" and copy.is_dir(), close.output
-        with pytest.raises(ValueError, match="MCP не подтверждает владельца"):
-            asyncio.run(mcp.jwu_job_cleanup(job.id, dry_run=False, workspace=workspace.slug, preview_token=token, user_approved=True))
-        with pytest.raises(jobspace.JobSpaceError, match="локальный CLI"):
-            _apply(store, job, _no_removal, plan, session="test-owner")
-        apply = [*cleanup, "--apply", token, "--json"]
-        assert runner.invoke(cli.app, apply).exit_code == 1 and copy.is_dir()
-        result = runner.invoke(cli.app, [*apply, "--yes"])
-        assert result.exit_code == 0 and json.loads(result.stdout)["removed"][0]["resource_id"] == rid, result.output
-        assert not copy.exists() and not store.job_resources(job.id)
-        assert _git(repo, "rev-parse", "refs/heads/topic").strip() == head
-        assert _git(repo, "rev-parse", "refs/heads/main").strip() == main
-        records = store.get_job(job.id).records
-        assert note in records and not any(todo.looks_like_claim(r.text) for r in records)
 
     @pytest.mark.parametrize("change,reason", [("unmerged", "история"), ("reflog", "история"), ("dirty", "потерь"),
         ("stash", "stash"), ("draft", "черновик"), ("claim", "владельца"), ("malformed", "владельца")])

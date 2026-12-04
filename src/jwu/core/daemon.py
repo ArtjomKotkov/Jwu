@@ -561,7 +561,7 @@ def disk_alert(store: "Store") -> int:
             jobs = sorted({r["job_id"] for r in report.leftovers})
             text = (f"🔴 <b>Мало места</b> · {html.escape(ws.slug)}\n{html.escape(report.summary())}\n"
                     + (f"Не убрано у закрытых работ: {', '.join(f'#{j}' for j in jobs)} — "
-                       "<code>jwu job cleanup &lt;id&gt;</code>\n" if jobs else "")
+                       "<code>jwu job resources &lt;id&gt;</code>\n" if jobs else "")
                     + "Docker и агент виснут на полном диске — освободи место.")
             from . import notifyprefs
 

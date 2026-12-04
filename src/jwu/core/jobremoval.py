@@ -614,6 +614,8 @@ def _checked_admin(path, repo, branch, *, owned=None):
 
 
 def _inspect(store, job, res, runner, *, owned=None, local_main=False) -> dict:
+    if res['meta'].get('relation') == 'attached':
+        raise Keep('Подключённая рабочая копия не удаляется')
     path, branch = Path(res["ref"]), res["meta"]["branch"]
     repo = resource_paths.canonical(res["meta"]["repo"])
     jobs_dir = jobspace.jobs_dir(store, store.workspace_id)

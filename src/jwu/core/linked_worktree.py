@@ -97,6 +97,11 @@ class Identity:
     entry: Entry
     nodes: tuple[tuple[int, int], ...]
 
+    def registration_meta(self) -> dict:
+        # The common directory is the second verified node in identify().
+        return {"git_admin": str(self.admin), "git_common": str(self.common),
+                "git_common_node": list(self.nodes[1])}
+
 
 def identify(runner, path: Path, *, source: Path | None = None, detached: bool = False) -> Identity:
     """Require canonical root, reciprocal pointers, and one live entry in the common repository."""

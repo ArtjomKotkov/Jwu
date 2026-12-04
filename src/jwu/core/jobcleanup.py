@@ -6,6 +6,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import socket
 import sqlite3
 import stat
@@ -119,19 +120,39 @@ def _report(job: Job, *, dry_run: bool, planned=(), kept=(), removed=(), token=N
             "requires_status": "done" if after_close else "active"}
 
 
+def _docker_socket_paths() -> tuple[Path, ...]:
+    return (Path("/var/run/docker.sock"), Path("/run/docker.sock"),
+            Path(f"/run/user/{os.getuid()}/docker.sock"),
+            Path.home() / ".docker/run/docker.sock", Path.home() / ".docker/desktop/docker.sock")
+
+
+def _docker_unconfigured() -> bool:
+    """A probe failure is not proof that Docker is absent."""
+    overrides = ("DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG", "DOCKER_TLS",
+                 "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH")
+    if any(os.environ.get(key) for key in overrides) or shutil.which("docker") is not None:
+        return False
+    for path in (Path.home() / ".docker", *_docker_socket_paths()):
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return False
+        return False
+    return True
+
+
 def _socket_identity(endpoint: str) -> list[int]:
     if not endpoint.startswith("unix:///"):
         raise _Keep("Docker endpoint не локальный Unix socket")
     try:
         path = Path(endpoint.removeprefix("unix://"))
         canonical = path.resolve(strict=True)
-        locations = [Path("/var/run/docker.sock"), Path("/run/docker.sock"),
-                     Path(f"/run/user/{os.getuid()}/docker.sock"),
-                     Path.home() / ".docker/run/docker.sock", Path.home() / ".docker/desktop/docker.sock"]
         data = canonical.stat()
         # Permit /var/run and the standard Docker Desktop symlink, but do
         # not turn a symlink to an arbitrary Unix forwarding socket into trust.
-        local_paths = {p.parent.resolve() / p.name for p in locations}
+        local_paths = {p.parent.resolve() / p.name for p in _docker_socket_paths()}
         if not stat.S_ISSOCK(data.st_mode) or canonical not in local_paths:
             raise _Keep("неподтверждённый локальный сокет Docker")
         return [data.st_dev, data.st_ino, data.st_ctime_ns]
@@ -191,7 +212,8 @@ class _Docker:
             raise _Keep(reason)
         return items
 
-    def port(self, port: str) -> dict:
+    def bound_ports(self) -> set[int]:
+        ports: set[int] = set()
         reason = "не удалось проверить привязки всех, включая остановленные, контейнеров"
         peers = _read(self.runner, self.cmd("container", "ls", "-aq", "--no-trunc"), reason).split()
         if len(peers) > 128 or len(set(peers)) != len(peers) or not all(_FULL_ID.fullmatch(p) for p in peers):
@@ -217,9 +239,14 @@ class _Docker:
                             raise _Keep(reason)
                         if host_port and not re.fullmatch(r"[0-9]{1,5}", host_port):
                             raise _Keep(reason)
-                        if host_port and int(host_port) == int(port):
-                            raise _Keep("порт указан в привязке Docker-контейнера, в том числе остановленного")
+                        if host_port:
+                            ports.add(int(host_port))
         self.check_daemon()
+        return ports
+
+    def port(self, port: str) -> dict:
+        if int(port) in self.bound_ports():
+            raise _Keep("порт указан в привязке Docker-контейнера, в том числе остановленного")
         return {"port": port, "endpoint": self.endpoint, "daemon": self.daemon, "socket": self.socket}
 
 
@@ -275,6 +302,9 @@ def preview(store: Store, job_id: int, *, session: str, resource_ids: list[int] 
     kept, planned, entries = [], [], []
     docker = None
     for res in rows:
+        if res['meta'].get('relation') == 'attached':
+            kept.append(_kept(res, 'Подключённый ресурс не удаляется'))
+            continue
         busy = _reservation(store, res["id"])
         if busy:
             kept.append(_reservation_kept(res, busy))
@@ -406,6 +436,8 @@ def _reservation_kept(res: dict, row) -> dict:
 
 
 def _resource_stamp(store: Store, job: Job, res: dict) -> str:
+    if res['meta'].get('relation') == 'attached':
+        raise _Keep('Подключённый ресурс не удаляется')
     current = store.conn.execute(
         "SELECT kind, ref, meta, created_at FROM job_resources WHERE id = ? AND job_id = ? "
         "AND workspace_id = ? AND removed_at = ''", (res["id"], job.uid, store.workspace_id),

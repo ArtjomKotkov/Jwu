@@ -201,7 +201,7 @@ def require_space(store: "Store", workspace_id: int, path: Optional[str] = None,
     hint = ""
     if report.leftovers:
         jobs = sorted({r["job_id"] for r in report.leftovers})
-        hint = f" Не убрано у закрытых работ: {', '.join(f'#{j}' for j in jobs)} — jwu job cleanup <id>."
+        hint = f" Не убрано у закрытых работ: {', '.join(f'#{j}' for j in jobs)} — jwu job resources ID."
     if not report.hard_ok:
         raise JobSpaceError(f"Мало места: {report.summary()} — ниже жёсткого порога, обойти нельзя.{hint} "
                             "Освободи место, потом продолжай.")
@@ -277,10 +277,20 @@ def _require_workspace_repo(store: "Store", repo: Path) -> None:
 
 
 def register_resource(store: "Store", job_id: int, kind: str, ref: str, *, shared_mcp: bool = False,
-                      runner: Runner = _run) -> int:
+                      runner: Runner = _run, relation: str | None = None) -> int:
+    from . import resource_inventory
+
     try:
+        if kind == 'port' and not _valid_port(ref):
+            raise JobSpaceError('Укажите номер порта от 1 до 65535')
+        extra = resource_inventory.registration_meta(kind, relation, runner=runner) if relation is not None else {}
         if kind != "worktree":
-            return store.add_job_resource(job_id, kind, ref)
+            rid = store.add_job_resource(job_id, kind, ref, extra or None)
+            if extra:
+                row = next(r for r in store.job_resources(job_id) if r['id'] == rid)
+                if any(row['meta'].get(k) != value for k, value in extra.items()):
+                    raise JobSpaceError('Ресурс уже зарегистрирован с другой принадлежностью или на другом хосте')
+            return rid
         # A shared MCP process cannot interpret a client's cwd or home directory.
         path = resource_paths.canonical(ref) if shared_mcp else Path(ref).expanduser().absolute()
         canonical_ref = str(path.resolve())
@@ -294,8 +304,13 @@ def register_resource(store: "Store", job_id: int, kind: str, ref: str, *, share
                 raise JobSpaceError("Путь рабочей копии изменился; повтори проверку")
             if shared_mcp:
                 _require_workspace_repo(store, identity.main)
-            return {"repo": str(identity.main), "branch": identity.branch}
+            meta = {"repo": str(identity.main), "branch": identity.branch, **extra}
+            if relation == "owned":
+                meta.update(identity.registration_meta())
+            return meta
         registered, meta = current["ref"], current["meta"]
+        if any(meta.get(k) != value for k, value in extra.items()):
+            raise JobSpaceError('Копия уже зарегистрирована с другой принадлежностью')
         if path.is_symlink() or Path(registered).resolve() != path.resolve():
             raise JobSpaceError(f"У работы #{job_id} уже есть рабочая копия {registered}")
         identity = _checked_worktree(Path(registered), Path(meta["repo"]), meta["branch"], runner)
@@ -399,9 +414,11 @@ def add_worktree(store: "Store", job: "Job", repo: str, *, branch: str = "", bas
     if space is not None and not space.ok:
         res["low_disk"] = space.summary()
     try:
-        if _checked_worktree(path, repo_root, branch, runner).head != start_head:
+        identity = _checked_worktree(path, repo_root, branch, runner)
+        if identity.head != start_head:
             raise JobSpaceError("Исходная ветка сдвинулась во время создания; нужна ручная сверка.")
-        res["id"] = store.finish_job_worktree(job.id, job.uid, str(path), str(repo_root), branch, note=worktree_note(res))
+        res["id"] = store.finish_job_worktree(job.id, job.uid, str(path), str(repo_root), branch,
+                                              identity_meta=identity.registration_meta(), note=worktree_note(res))
     except (JobSpaceError, JobWorktreeConflict, sqlite3.Error) as exc:
         raise JobSpaceError(f"Не удалось подтвердить или записать копию {path}; резервация сохранена: {exc}") from exc
     return res
@@ -516,33 +533,50 @@ def _port_free(port: int) -> bool:
     return True
 
 
-def allocate_ports(store: "Store", job_id: int, names: list[str]) -> dict[str, int]:
+def _valid_port(ref: str) -> bool:
+    return bool(re.fullmatch(r'[1-9][0-9]{0,4}', ref) and int(ref) <= 65535)
+
+
+def allocate_ports(store: "Store", job_id: int, names: list[str], *, runner=None) -> dict[str, int]:
     """Свободные порты для стенда работы: по имени («db», «redis», «web») — порт.
 
     Уже выданные этой работе — те же. Новые берутся из диапазона ``ports.base`` (20000) …
     +10000: не выданы другим работам и не заняты на машине прямо сейчас. Записываются за
-    работой (kind ``port``) — при закрытии освобождаются, два стенда не столкнутся.
+    работой (kind ``port``) и сохраняются при закрытии, чтобы стенды не столкнулись.
     """
+    from . import jobcleanup
+
     names = [n.strip() for n in names if n.strip()]
-    mine = {r["meta"].get("name"): int(r["ref"]) for r in store.job_resources(job_id) if r["kind"] == "port"}
-    busy = {int(r["ref"]) for r in store.all_open_job_resources() if r["kind"] == "port"}
-    raw = (store.workspace_settings(store.workspace_id).get(PORTS_BASE_SETTING) or "").strip()
-    base = int(raw) if raw.isdigit() else DEFAULT_PORTS_BASE
-    out: dict[str, int] = {}
-    port = base
-    for name in names:
-        if name in mine:
+    # Only a confirmed unconfigured environment may skip Docker entirely.
+    try:
+        docker_ports = (set() if runner is None and jobcleanup._docker_unconfigured()
+                        else jobcleanup._Docker(runner or jobcleanup._run).bound_ports())
+    except jobcleanup._Keep as exc:
+        raise JobSpaceError(str(exc)) from exc
+    with store.job_write():
+        uid = store._require_own_job(job_id)
+        store._require_job_not_removing(job_id, uid)
+        mine = {r["meta"].get("name"): int(r["ref"]) for r in store.job_resources(job_id)
+                if r["kind"] == "port" and "stand_id" not in r["meta"] and _valid_port(r['ref'])}
+        busy = docker_ports | {int(r[0]) for r in store.conn.execute(
+            "SELECT ref FROM job_resources WHERE kind = 'port' AND removed_at = ''") if _valid_port(r[0])}
+        raw = (store.workspace_settings(store.workspace_id).get(PORTS_BASE_SETTING) or "").strip()
+        base = int(raw) if raw.isdigit() else DEFAULT_PORTS_BASE
+        end = min(base + PORTS_SPAN, 65536)
+        out: dict[str, int] = {}
+        port = base
+        for name in names:
+            if name not in mine:
+                while port < end and (port in busy or not _port_free(port)):
+                    port += 1
+                if port >= end:
+                    raise JobSpaceError(f"Нет свободных портов в {base}–{end}")
+                store._insert_job_resource(uid, "port", str(port), {"name": name, "relation": "owned"})
+                mine[name] = port
+                busy.add(port)
+                port += 1
             out[name] = mine[name]
-            continue
-        while port < base + PORTS_SPAN and (port in busy or not _port_free(port)):
-            port += 1
-        if port >= base + PORTS_SPAN:
-            raise JobSpaceError(f"Нет свободных портов в {base}–{base + PORTS_SPAN}")
-        store.add_job_resource(job_id, "port", str(port), {"name": name})
-        busy.add(port)
-        out[name] = port
-        port += 1
-    return out
+        return out
 
 
 # --------------------------------------------------------------------------- #
@@ -583,7 +617,7 @@ def cleanup(store: "Store", job_id: int, *, dry_run: bool = True, force: bool = 
             runner: Runner = _run, uid: Optional[int] = None) -> CleanupReport:
     """Legacy inventory for sweep; cannot apply implicit job- or label-wide cleanup."""
     if not dry_run or force:
-        raise JobSpaceError("Массовая уборка ресурсов работы отключена; используйте точное превью job cleanup")
+        raise JobSpaceError("Массовая уборка ресурсов отключена; сверяйте точные записи через job reconcile")
     report = CleanupReport(dry_run=True)
     for res in store.job_resources(job_id) if job_id else []:
         report.kept.append(f"{res['kind']} {res['ref']}: запись #{res['id']}; sweep только показывает")

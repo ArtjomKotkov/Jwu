@@ -112,7 +112,10 @@ def test_guides_workspace_overrides_global(store):
         guides.save_guide(store, ws, guides.Guide(name="Плохое имя", title="x"))
 
 
-def test_ports_unique_and_idempotent(store):
+def test_ports_unique_and_idempotent(store, monkeypatch):
+    from jwu.core import jobcleanup
+
+    monkeypatch.setattr(jobcleanup, "_docker_unconfigured", lambda: True)
     j1 = store.create_job("AB-1", "one")
     j2 = store.create_job("AB-2", "two")
     p1 = jobspace.allocate_ports(store, j1.id, ["db", "web"])

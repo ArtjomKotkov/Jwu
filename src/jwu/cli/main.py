@@ -4303,29 +4303,16 @@ def job_done(
     job_id: int = typer.Argument(..., help="ID работы."),
     summary: Optional[str] = typer.Option(None, "--summary", "-s",
         help="Итог простыми словами — что сделано (для трекинга времени). Пишется записью summary."),
-    cleanup_opt: bool = typer.Option(False, "--cleanup", help="Больше не поддерживается: уборка выполняется отдельно."),
-    cleanup_preview_token: str = typer.Option("", "--cleanup-preview", help="Токен согласованного превью --after-close."),
     no_note: bool = typer.Option(False, "--no-note", help="Не писать заметку-контекст на задачу и PR."),
-    lifecycle_token: str = typer.Option("", "--lifecycle-token", help="Токен из job show ID --json до согласования; вместо --cleanup-preview."),
+    lifecycle_token: str = typer.Option("", "--lifecycle-token", help="Токен из job show ID --json до согласования."),
 ) -> None:
     """Пометить работу завершённой; выжимка уезжает заметкой-контекстом на задачу и её PR."""
-    from ..core.jobcleanup import LocalCliSession
     from ..core.jobspace import JobSpaceError
 
-    if cleanup_opt:
-        err.print("Закрытие сохраняет ресурсы; уборка выполняется отдельно: job cleanup.")
-        raise typer.Exit(code=1)
     summary = (summary or "").strip() or None
     with _store() as store:
-        if cleanup_preview_token and (
-            not _WORKSPACE_ARG or store.get_workspace(store.workspace_id).slug != _WORKSPACE_ARG or not summary
-        ):
-            err.print("Для --cleanup-preview нужны точный --workspace SLUG и --summary.")
-            raise typer.Exit(code=1)
         try:
             already_closed, keys = store.close_job(job_id, summary=summary, save_context=not no_note,
-                                                  cleanup_preview_token=cleanup_preview_token,
-                                                  session=LocalCliSession(os.environ.get("JWU_SESSION_NAME", "").strip()),
                                                   lifecycle_token=lifecycle_token)
         except (ValueError, JobSpaceError) as exc:
             err.print(str(exc), markup=False, highlight=False)
@@ -4477,6 +4464,7 @@ def job_resource(
     kind: str = typer.Option(..., "--kind", "-k", help="container | volume | network | image | compose | path | worktree.",
                              click_type=click.Choice(["container", "volume", "network", "image", "compose", "path", "worktree"])),
     ref: str = typer.Option(..., "--ref", "-r", help="Имя/id ресурса, имя compose-проекта или путь каталога."),
+    relation: Optional[str] = typer.Option(None, "--relation", help="owned (свой) или attached (подключённый)."),
 ) -> None:
     """Записать ресурс в реестр работы. Закрытие не удаляет ресурсы."""
     from ..core import jobspace
@@ -4486,11 +4474,31 @@ def job_resource(
             err.print(f"[red]Работа #{job_id} не найдена.[/red]")
             raise typer.Exit(code=1)
         try:
-            jobspace.register_resource(store, job_id, kind, ref)
+            jobspace.register_resource(store, job_id, kind, ref, relation=relation)
         except jobspace.JobSpaceError as exc:
             err.print(str(exc), markup=False)
             raise typer.Exit(code=1) from exc
     console.print(f"Запомнил за работой #{job_id}: {kind} {ref}")
+
+
+@job_app.command("reconcile")
+def job_reconcile_cmd(
+    job_id: int = typer.Argument(..., help="ID работы."),
+    resource_ids: list[int] = typer.Option(..., "--resource-id", help="Точные ID записей; можно повторять."),
+    apply: bool = typer.Option(False, "--apply", help="Снять записи только после успешной сверки."),
+) -> None:
+    """Сверить записи после внешней уборки. Без --apply только предпросмотр; ничего не удаляет с диска."""
+    from ..core import resource_inventory
+    from ..core.jobspace import JobSpaceError
+
+    try:
+        if not _WORKSPACE_ARG:
+            raise JobSpaceError('Укажите контур явно через --workspace')
+        with _store() as store:
+            _emit_json(resource_inventory.reconcile(store, job_id, resource_ids, apply=apply))
+    except JobSpaceError as exc:
+        err.print(str(exc), markup=False)
+        raise typer.Exit(code=1) from exc
 
 
 @job_app.command("resources")
@@ -4499,21 +4507,23 @@ def job_resources_cmd(
     as_json: bool = typer.Option(False, "--json", help="Вывести JSON."),
 ) -> None:
     """Что создала работа и ещё не убрано (плюс метка для docker)."""
-    from ..core import jobspace
+    from ..core import resource_inventory
 
     with _store() as store:
         job = store.get_job(job_id)
         if job is None:
             err.print(f"[red]Работа #{job_id} не найдена[/red]")
             raise typer.Exit(code=1)
-        items = store.job_resources(job_id)
-    names = jobspace.docker_names(job)
+        names = resource_inventory.inventory(store, job)
+    items = names['items']
     if as_json:
-        _emit_json({**names, "items": items})
+        _emit_json(names)
         return
     console.print(f"[dim]docker: метка {names['label']}, compose-проект {names['compose_project']}[/dim]")
     for r in items:
-        console.print(f"  {r['kind']:<9} {r['ref']}", markup=False, highlight=False)
+        shared = (', есть в другой работе' if r['shared'] is True else
+                  ', совместное использование Docker не подтверждено' if r['shared'] is None else '')
+        console.print(f"  #{r['id']} {r['kind']:<9} {r['ref']} ({r['relation']}{shared})", markup=False, highlight=False)
     if not items:
         console.print("[dim]Записанных ресурсов нет.[/dim]")
 
@@ -4631,84 +4641,6 @@ def job_report_ready(
         err.print("Зафиксируйте --finished только после завершения использования и сохранения результата в журнале.")
         raise typer.Exit(code=1)
     _local_report_command(jobreports.ready, job_id, resource_id, record_id)
-
-
-@job_app.command("cleanup")
-def job_cleanup(
-    job_id: int = typer.Argument(..., help="ID работы."),
-    dry_run: bool = typer.Option(False, "--dry-run", help="Предпросмотр (также по умолчанию)."),
-    resource_id: Optional[list[int]] = typer.Option(None, "--resource-id", help="ID ресурса для превью; повторяется."),
-    preview_token: str = typer.Option("", "--apply", help="Применить точное превью по токену."),
-    after_close: bool = typer.Option(False, "--after-close", help="Превью уборки через job done --cleanup-preview TOKEN."),
-    yes: bool = typer.Option(False, "--yes", help="Явное согласие, когда оно требуется политикой или превью."),
-    discard_local_changes: bool = typer.Option(False, "--discard-local-changes",
-        help="Подтвердить только показанный перечень локальных потерь; требует --apply TOKEN --yes."),
-    force: bool = typer.Option(False, "--force", hidden=True),
-    as_json: bool = typer.Option(False, "--json", help="Вывести JSON."),
-) -> None:
-    """Превью, удаление точной рабочей копии или отчёта, освобождение резерва порта.
-
-    Перед удалением остановите писателей. Jwu повторяет обычные проверки Git,
-    путей и занятости; они не исключают внешнюю запись между проверкой и удалением.
-    """
-    from ..core import jobcleanup, jobspace
-
-    if not _WORKSPACE_ARG:
-        err.print("Укажите точный контур: jwu --workspace SLUG job cleanup ID.")
-        raise typer.Exit(code=1)
-    if (force or (preview_token and (dry_run or resource_id or after_close)) or (yes and not preview_token)
-            or (discard_local_changes and not (preview_token and yes))):
-        err.print("Используйте превью или --apply TOKEN. Для показанных локальных потерь: "
-                  "--apply TOKEN --yes --discard-local-changes. Без --force.")
-        raise typer.Exit(code=1)
-    # A direct invocation already has local OS access to the registry and files.
-    # This value only selects the recorded board role; never forward it from shared MCP.
-    session = jobcleanup.LocalCliSession(os.environ.get("JWU_SESSION_NAME", "").strip())
-    try:
-        with _store() as store:
-            if store.get_workspace(store.workspace_id).slug != _WORKSPACE_ARG:
-                raise jobspace.JobSpaceError("Укажите точный slug в --workspace")
-            if preview_token:
-                report = jobcleanup.apply(store, job_id, session=session, preview_token=preview_token,
-                                          user_approved=yes, discard_local_changes=discard_local_changes)
-            else:
-                report = jobcleanup.preview(store, job_id, session=session, resource_ids=resource_id or None,
-                                            after_close=after_close)
-            report["workspace"] = _WORKSPACE_ARG
-    except jobspace.JobSpaceError as exc:
-        err.print(str(exc), markup=False, highlight=False)
-        raise typer.Exit(code=1) from exc
-    if as_json:
-        _emit_json(report)
-    else:
-        for group, title in (("planned", "Запланировано"), ("removed", "Убрано"),
-                             ("kept", "Оставлено или требует сверки")):
-            for item in report[group]:
-                detail = f": {item['reason']}" if "reason" in item else ""
-                if item.get("action") == "remove":
-                    detail = " (удаление на месте, ветка сохраняется)"
-                console.print(f"{title}: #{item['resource_id']} {item['kind']} {item['ref']}{detail}", markup=False)
-                if item.get("action") == "remove":
-                    identity = item["identity"]
-                    console.print(f"  {identity['repo']} · {identity['branch']} @ {identity['head']}", markup=False)
-                    if "main_ref" in identity:
-                        console.print(f"  Локальная история сохранена: {identity['main_ref']} @ {identity['main_head']}", markup=False)
-                    console.print("  Остановите писателей: внешняя запись после проверки не исключена.", markup=False)
-                if item.get("file") and item.get("records"):
-                    refs = ", ".join(f"#{record}" for record in item["records"])
-                    console.print(f"  Файл {item['file']} и его каталог; результат в журнале: {refs}", markup=False)
-                if item.get("local_losses"):
-                    console.print("Будут потеряны (нужно отдельное согласие):", markup=False)
-                    for loss in item["local_losses"]:
-                        console.print(f"  {loss['path']!r}: {', '.join(loss['types'])}", markup=False)
-                elif item.get("requires_approval"):
-                    console.print("Git-политика требует явного согласия.", markup=False)
-        if report["preview_token"]:
-            console.print(f"Токен превью (10 мин): {report['preview_token']}", markup=False)
-        if not any(report[key] for key in ("planned", "removed", "kept")):
-            console.print("Нет зарегистрированных ресурсов для уборки.")
-    if preview_token and report["blocked"]:
-        raise typer.Exit(code=1)
 
 
 @app.command("disk")

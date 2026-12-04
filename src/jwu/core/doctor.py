@@ -222,7 +222,7 @@ def _disk_check(store, ws) -> "Check":
     where = "" if jobspace.jobs_dir(store, ws.id) else " · папка рабочих копий не задана (jwu workspace jobs-dir <путь>)"
     if report.ok:
         return Check("Место на диске", "ok", report.summary() + where)
-    return Check("Место на диске", "fail", report.summary() + where, "jwu disk · jwu job cleanup <id> · docker system prune")
+    return Check("Место на диске", "fail", report.summary() + where, "jwu disk · jwu job resources ID · jwu job reconcile ID --resource-id RID")
 
 
 def check_access(ws, cfg) -> list[Check]:
