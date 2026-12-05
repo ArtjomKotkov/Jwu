@@ -605,11 +605,13 @@ def expire_requests(store: "Store", policy: Optional[Policy] = None) -> int:
 
 # Snapshot-bound approvals are not interchangeable with ordinary branch-wide ones.
 LOCAL_MERGE_GRANT_PREFIX = "local_merge: "
+JOB_WORKTREE_REMOVE_GRANT_PREFIX = "job_worktree_remove: "
 
 
 def _exact_grant(op: str, detail: str) -> bool:
     return op in ("worktree_create", "local_merge") or (
-        op in ("sync", "commit") and detail.startswith(LOCAL_MERGE_GRANT_PREFIX))
+        op in ("sync", "commit") and detail.startswith(LOCAL_MERGE_GRANT_PREFIX)) or (
+        op == "worktree" and detail.startswith(JOB_WORKTREE_REMOVE_GRANT_PREFIX))
 
 
 def request_grant(store: "Store", *, remote: str, branch: str, op: str, head: str = "",
@@ -623,13 +625,14 @@ def request_grant(store: "Store", *, remote: str, branch: str, op: str, head: st
     if exact and not head:
         raise PolicyError("Точный допуск Git требует исходный SHA")
     expire_requests(store)
+    prefix = JOB_WORKTREE_REMOVE_GRANT_PREFIX if op == "worktree" else LOCAL_MERGE_GRANT_PREFIX
     row = store.conn.execute(
         "SELECT * FROM git_grants WHERE workspace_id = ? AND remote = ? AND branch = ? AND op = ?"
         " AND head_sha = ? AND status = 'requested'"
         + (" AND detail = ? AND job_id IS ?" if exact else " AND substr(detail, 1, ?) != ?")
         + " ORDER BY id DESC LIMIT 1",
         (store.workspace_id, remote, branch, op, head,
-         *((detail, job_id) if exact else (len(LOCAL_MERGE_GRANT_PREFIX), LOCAL_MERGE_GRANT_PREFIX)))).fetchone()
+         *((detail, job_id) if exact else (len(prefix), prefix)))).fetchone()
     if row is not None:
         return {**dict(row), "new": False}
     cur = store.conn.execute(

@@ -47,6 +47,18 @@ PRRef = tuple[str, str, int]
 class JobWorktreeConflict(ValueError):
     """The job's sole worktree slot cannot safely be used for this request."""
 
+
+@dataclass(frozen=True)
+class JobWorktreeRemoval:
+    """The exact active slot observed before a job worktree removal."""
+
+    workspace_id: int
+    job_id: int
+    uid: int
+    lifecycle_token: str
+    resource: dict
+
+
 # Воркспейс, в который уезжают данные, накопленные до появления воркспейсов.
 DEFAULT_WORKSPACE_SLUG = "work"
 DEFAULT_WORKSPACE_NAME = "Работа"
@@ -2795,28 +2807,70 @@ class Store:
                 raise
             raise JobWorktreeConflict(f"Не удалось проверить принадлежность пути {ref}") from exc
 
-    def reserve_worktree_removal(self, ref: Path, repo: Path, admin: Path, branch: str, head: str) -> str:
+    def job_worktree_removal_target(self, job_id: int, resource_id: int, ref: str, *,
+                                    attempt: str | None = None) -> JobWorktreeRemoval:
+        row = self._job_transition_row(job_id)
+        if row is None or row["status"] != "active":
+            raise JobWorktreeConflict("Для удаления нужна активная работа в указанном воркспейсе")
+        uid = row["id"]
+        self._require_job_not_removing(job_id, uid)
+        self._check_not_removing_path(ref)
+        res = self._job_worktree_slot(job_id, uid, removal_attempt=attempt)
+        if res is None or res["id"] != resource_id or res["ref"] != ref:
+            raise JobWorktreeConflict("Путь и ID не совпадают с действующей регистрацией рабочей копии этой работы")
+        if "relation" in res["meta"] and res["meta"]["relation"] != "owned":
+            raise JobWorktreeConflict("Подключённая или неизвестная рабочая копия не удаляется")
+        if self.conn.execute("SELECT 1 FROM job_cleanup_reservations WHERE resource_id = ?", (resource_id,)).fetchone():
+            raise JobWorktreeConflict("Этот ресурс уже участвует в уборке")
+        self.check_worktree_path(ref, resource_id=resource_id, removal_attempt=attempt, include_paths=True)
+        return JobWorktreeRemoval(self.workspace_id, job_id, uid, row["lifecycle_token"], res)
+
+    def _check_job_worktree_removal(self, ref: Path, job: JobWorktreeRemoval, *, attempt: str | None = None) -> None:
+        if (job.workspace_id != self.workspace_id
+                or self.job_worktree_removal_target(job.job_id, job.resource["id"], str(ref), attempt=attempt) != job):
+            raise JobWorktreeConflict("Статус или регистрация рабочей копии изменились")
+
+    def reserve_worktree_removal(self, ref: Path, repo: Path, admin: Path, branch: str, head: str, *,
+                                 job: JobWorktreeRemoval | None = None) -> str:
         """Reserve the canonical path globally; no Git or backup inside this transaction."""
         attempt = uuid4().hex
         with self.worktree_write():
             if not ref.is_absolute() or ref.resolve(strict=True) != ref:
                 raise JobWorktreeConflict(f"Канонический путь рабочей копии изменился: {ref}")
-            self._check_not_removing_path(str(ref))
-            self.check_worktree_path(ref, include_paths=True)
+            if job is None:
+                self._check_not_removing_path(str(ref))
+                self.check_worktree_path(ref, include_paths=True)
+            else:
+                self._check_job_worktree_removal(ref, job)
+                meta = job.resource["meta"]
+                if (meta["repo"], meta["branch"]) != (str(repo), branch) or meta.get("git_admin", str(admin)) != str(admin):
+                    raise JobWorktreeConflict("Git не совпадает с точной регистрацией рабочей копии")
             self.conn.execute("INSERT INTO worktree_removals VALUES (?, ?, ?, ?, ?, ?, ?)",
                               (str(ref), attempt, str(repo), str(admin), branch, head, _now()))
         return attempt
 
-    def check_worktree_removal(self, ref: Path, attempt: str) -> None:
+    def check_worktree_removal(self, ref: Path, attempt: str, *, job: JobWorktreeRemoval | None = None) -> None:
         if not self.conn.execute("SELECT 1 FROM worktree_removals WHERE ref = ? AND attempt = ?",
                                  (str(ref), attempt)).fetchone():
             raise JobWorktreeConflict(f"Бронь удаления {ref} изменилась (операция {attempt})")
-        self._check_not_removing_path(str(ref))
-        self.check_worktree_path(ref, removal_attempt=attempt, include_paths=True)
+        if job is None:
+            self._check_not_removing_path(str(ref))
+            self.check_worktree_path(ref, removal_attempt=attempt, include_paths=True)
+        else:
+            self._check_job_worktree_removal(ref, job, attempt=attempt)
 
-    def finish_worktree_removal(self, ref: Path, attempt: str) -> None:
-        """Release only this attempt; no expiry or automatic retry on an unknown outcome."""
+    def finish_worktree_removal(self, ref: Path, attempt: str, *, removed_job: JobWorktreeRemoval | None = None) -> None:
+        """Release this attempt, optionally retiring its exact job resource after verified Git success."""
         with self.worktree_write():
+            if removed_job is not None:
+                self.check_worktree_removal(ref, attempt, job=removed_job)
+                retired = self.conn.execute(
+                    "UPDATE job_resources SET removed_at = ? WHERE id = ? AND workspace_id = ? AND job_id = ? "
+                    "AND kind = 'worktree' AND ref = ? AND removed_at = ''",
+                    (_now(), removed_job.resource["id"], self.workspace_id, removed_job.uid, str(ref)),
+                )
+                if retired.rowcount != 1:
+                    raise JobWorktreeConflict("Регистрация рабочей копии изменилась; запись не снята")
             result = self.conn.execute("DELETE FROM worktree_removals WHERE ref = ? AND attempt = ?",
                                        (str(ref), attempt))
             if result.rowcount != 1:
@@ -2917,7 +2971,7 @@ class Store:
         )
         return int(cur.lastrowid)
 
-    def _job_worktree_slot(self, job_id: int, uid: int) -> dict | None:
+    def _job_worktree_slot(self, job_id: int, uid: int, *, removal_attempt: str | None = None) -> dict | None:
         pending = self.conn.execute(
             "SELECT ref FROM job_worktree_reservations WHERE job_id = ?", (uid,),
         ).fetchone()
@@ -2941,7 +2995,7 @@ class Store:
             meta = None
         if row["workspace_id"] != self.workspace_id or not _worktree_metadata(row["ref"], meta):
             raise JobWorktreeConflict(f"Неоднозначная запись рабочей копии #{row['id']}; нужна ручная сверка.")
-        self.check_worktree_path(row["ref"], resource_id=row["id"])
+        self.check_worktree_path(row["ref"], resource_id=row["id"], removal_attempt=removal_attempt)
         return {"id": int(row["id"]), "job_id": job_id, "kind": "worktree", "ref": row["ref"],
                 "meta": meta, "created_at": row["created_at"], "removed_at": row["removed_at"]}
 

@@ -1301,29 +1301,39 @@ async def jwu_git_branch_delete(branch: str, path: str = "", remote: bool = Fals
 
 @mcp.tool()
 async def jwu_git_worktree_remove(path: str, delete_branch: bool = True, user_approved: bool = False,
-                                  workspace: Optional[str] = None) -> dict:
+                                  workspace: Optional[str] = None, job_id: Optional[int] = None,
+                                  resource_id: Optional[int] = None, preview_token: str = "") -> dict:
     """Git: убрать рабочую копию (git worktree) — вместо голого `git worktree remove/prune`.
 
     path — копия: только в <репо>/.claude/worktrees/ (копии субагентов с isolation: "worktree")
     или в каталоге работ jwu, иначе отказ. Несохранённое в копии — норма (субагент оставляет
     правки в индексе): перед удалением всё уходит в бэкап — патч (staged + unstaged +
     неотслеживаемое) в каталоге данных jwu и backup-ссылка refs/jwu/backup/…-worktree-<имя>,
-    хранятся backup_days. Резервация или регистрация за работой исключает это удаление;
-    копию зарегистрированной работы этот метод не удаляет. Удаление отдельной допустимой
-    копии не запускает prune всего репозитория. Ветка сохраняется. Если передан delete_branch
+    хранятся backup_days. Без job_id/resource_id резервация или регистрация за работой
+    исключает это удаление. Удаление отдельной допустимой копии не запускает prune всего
+    репозитория. Ветка сохраняется. Если передан delete_branch
     и у копии была ветка, причина сохранения возвращается в branch_kept. Удаление папки не
     разрешает менять историю PR. path = корень репозитория — только отчёт: report_only=True,
     prunable (кандидаты по данным Git), pruned=[]; никакого удаления или допуска для чтения.
     Удаление отдельной копии — политика worktree (по умолчанию ask: user_approved после «да»). Ответ: что
-    удалено, ветка, backup {ref, patch, files, restore}; отказ — {blocked, ask_user, retry}."""
+    удалено, ветка, backup {ref, patch, files, restore}; отказ — {blocked, ask_user, retry}.
+
+    Для собственной зарегистрированной копии активной работы: точные workspace (slug), job_id,
+    resource_id и канонический абсолютный path. Сначала вызови без preview_token; покажи путь,
+    ветку, HEAD, весь local_losses (в том числе ignored), git_admin_paths и notice. После явного «да» повтори
+    с возвращённым preview_token и user_approved=True; deny и grant действуют. «Нет» — не повторяй.
+    Этот режим не делает бэкап: удаляет только показанную копию, сохраняет ветку и снимает
+    её регистрацию только после проверки Git. Для новой копии отдельно вызови jwu_job_worktree."""
     import os
 
     from .core import gitops
 
-    store = _store_only(workspace)
+    job_mode = job_id is not None or resource_id is not None or bool(preview_token)
+    store = _job_write_store(workspace) if job_mode else _store_only(workspace)
     try:
-        res = gitops.worktree_remove(store, path or os.getcwd(), delete_branch=delete_branch,
-                                     user_approved=user_approved, notify=_grant_notify)
+        res = gitops.worktree_remove(store, path if job_mode else (path or os.getcwd()), delete_branch=delete_branch,
+                                     user_approved=user_approved, notify=_grant_notify, job_id=job_id,
+                                     resource_id=resource_id, preview_token=preview_token)
     except gitops.Blocked as b:
         res = b.to_dict()
     except (gitops.GitOpError, ValueError) as exc:
