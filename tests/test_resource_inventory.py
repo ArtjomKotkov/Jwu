@@ -25,14 +25,19 @@ def state(tmp_path, monkeypatch):
         yield store, store.create_job('FIX-1'), docker
 
 
+@pytest.mark.parametrize('legacy', [False, True])
 @pytest.mark.parametrize('docker_unconfigured,busy,removed', [
     (True, False, True), (True, True, False), (False, False, False),
 ])
 def test_done_job_releases_port_only_when_local_checks_succeed(state, monkeypatch,
-                                                             docker_unconfigured, busy, removed):
+                                                             docker_unconfigured, busy, removed, legacy):
     store, job, _ = state
     monkeypatch.setattr(jobcleanup, '_docker_unconfigured', lambda: True)
-    port = jobspace.allocate_ports(store, job.id, ['http'])['http']
+    if legacy:
+        port = 12345
+        store.add_job_resource(job.id, 'port', str(port), {'name': 'http'})
+    else:
+        port = jobspace.allocate_ports(store, job.id, ['http'])['http']
     row, = store.job_resources(job.id)
     store.close_job(job.id, lifecycle_token=job.lifecycle_token)
     checked = []
@@ -76,19 +81,21 @@ def test_done_job_releases_independent_ports_and_absent_path(state, tmp_path):
     attached = jobspace.register_resource(store, job.id, 'path', str(base / 'attached'), relation='attached')
     legacy = store.add_job_resource(job.id, 'path', str(base / 'legacy'))
     old_port = store.add_job_resource(job.id, 'port', '12345', {'name': 'legacy'})
+    unknown_port = store.add_job_resource(job.id, 'port', '12346')
+    attached_port = store.add_job_resource(job.id, 'port', '12347', {'name': 'peer', 'relation': 'attached'})
     ports = jobspace.allocate_ports(store, job.id, ['a', 'b', 'c'], runner=docker)
     docker.bind(ports['b'])
     rows = store.job_resources(job.id)
     by_ref = {r['ref']: r['id'] for r in rows}
     busy = by_ref[str(ports['b'])]
     ids = [r['id'] for r in rows]
-    good = {missing, by_ref[str(ports['a'])], by_ref[str(ports['c'])]}
+    good = {missing, old_port, by_ref[str(ports['a'])], by_ref[str(ports['c'])]}
     store.close_job(job.id, lifecycle_token=job.lifecycle_token)
     assert {r['resource_id'] for r in inv.reconcile(store, job.id, ids, runner=docker)['planned']} == good
     assert store.job_resources(job.id) == rows
     result = inv.reconcile(store, job.id, ids, apply=True, runner=docker)
     assert {r['resource_id'] for r in result['removed']} == good
-    assert {r['resource_id'] for r in result['kept']} == {busy, stored, attached, legacy, old_port}
+    assert {r['resource_id'] for r in result['kept']} == {busy, stored, attached, legacy, unknown_port, attached_port}
     assert store.get_job(job.id).status == 'done' and keep.read_text() == 'not disposable'
     docker.peers.clear()
     retry = inv.reconcile(store, job.id, ids, apply=True, runner=docker)

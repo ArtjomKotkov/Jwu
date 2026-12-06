@@ -10,6 +10,16 @@ DOCKER_KINDS = {'container', 'network', 'volume', 'image', 'compose'}
 PATH_KINDS = {'path', 'report', 'worktree'}
 
 
+def _relation(row):
+    meta = row['meta']
+    # Older allocate_ports stored exactly {'name': role}. This is a database
+    # reservation, not permission to remove the process listening on the port.
+    if (row['kind'] == 'port' and meta.keys() == {'name'}
+            and isinstance(meta['name'], str) and meta['name'].strip()):
+        return 'owned'
+    return meta.get('relation') or 'unclassified'
+
+
 def _shared(store, job, row):
     kind, ref = row['kind'], row['ref']
     where = 'kind = ? AND ref = ?'
@@ -31,7 +41,7 @@ def _shared(store, job, row):
 def inventory(store, job):
     items = []
     for row in store.job_resources(job.id):
-        relation = row['meta'].get('relation') or 'unclassified'
+        relation = _relation(row)
         shared = _shared(store, job, row)
         # Docker aliases (name vs ID) cannot be compared just by looking at registry strings.
         same_ref = True if shared else None if row['kind'] in DOCKER_KINDS else False
@@ -164,7 +174,7 @@ def reconcile(store, job_id, ids, *, apply=False, runner=None):
                 current = probe._job(store, job_id)
                 if current.uid != job.uid or row not in store.job_resources(job_id):
                     raise probe._Keep('Запись ресурса изменилась')
-                if row['meta'].get('relation') != 'owned':
+                if _relation(row) != 'owned':
                     raise probe._Keep('Не подтверждено, что ресурс принадлежит работе')
                 if _shared(store, job, row):
                     raise probe._Keep('Этот ресурс зарегистрирован за другой работой или в другом контуре')

@@ -2810,8 +2810,8 @@ class Store:
     def job_worktree_removal_target(self, job_id: int, resource_id: int, ref: str, *,
                                     attempt: str | None = None) -> JobWorktreeRemoval:
         row = self._job_transition_row(job_id)
-        if row is None or row["status"] != "active":
-            raise JobWorktreeConflict("Для удаления нужна активная работа в указанном воркспейсе")
+        if row is None or row["status"] not in {"active", "done"}:
+            raise JobWorktreeConflict("Для удаления нужна активная или закрытая работа в указанном воркспейсе")
         uid = row["id"]
         self._require_job_not_removing(job_id, uid)
         self._check_not_removing_path(ref)

@@ -254,8 +254,8 @@ def test_ambiguous_finish_keeps_registration_and_reservation(checkout, monkeypat
 
 
 @pytest.mark.parametrize("active", [True, False])
-def test_attached_and_closed_are_refused_legacy_matches_exact_path(checkout, active):
-    store, _, _, job, copy, _, _ = checkout
+def test_attached_is_refused_and_legacy_copy_can_be_removed_after_close(checkout, active):
+    store, repo, _, job, copy, _, _ = checkout
     original = store.job_worktree(job.id)["meta"]
     def set_meta(meta):
         with store.conn:
@@ -268,14 +268,22 @@ def test_attached_and_closed_are_refused_legacy_matches_exact_path(checkout, act
     set_meta(legacy)
     p = preview(store, copy, job)
     assert store.job_worktree(job.id)["meta"] == legacy
-    if active:
-        assert call(store, copy, job, preview_token=p["preview_token"], user_approved=True)["ok"]
-        assert store.job_resources(job.id, include_removed=True)[0]["meta"] == legacy
-    else:
-        store.set_job_status(job.id, "done")
-        with pytest.raises(go.GitOpError, match="активная работа"):
+    if not active:
+        store.close_job(job.id, lifecycle_token=store.get_job(job.id).lifecycle_token)
+        set_meta({**original, "relation": "attached"})
+        with pytest.raises(go.GitOpError, match="Подключённая"):
+            call(store, copy, job, user_approved=True)
+        set_meta(legacy)
+        with pytest.raises(go.GitOpError, match="новое превью"):
             call(store, copy, job, preview_token=p["preview_token"], user_approved=True)
         assert Path(copy["ref"]).is_dir()
+        p = preview(store, copy, job)
+    assert call(store, copy, job, preview_token=p["preview_token"], user_approved=True)["ok"]
+    assert not Path(copy["ref"]).exists()
+    assert store.job_worktree(job.id) is None
+    assert store.get_job(job.id).status == ("active" if active else "done")
+    assert store.job_resources(job.id, include_removed=True)[0]["meta"] == legacy
+    assert git(repo, "rev-parse", "refs/heads/topic") == p["head"]
 
 
 def test_final_snapshot_rejects_change_after_reservation(checkout, monkeypatch):

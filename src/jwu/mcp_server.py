@@ -1318,12 +1318,13 @@ async def jwu_git_worktree_remove(path: str, delete_branch: bool = True, user_ap
     Удаление отдельной копии — политика worktree (по умолчанию ask: user_approved после «да»). Ответ: что
     удалено, ветка, backup {ref, patch, files, restore}; отказ — {blocked, ask_user, retry}.
 
-    Для собственной зарегистрированной копии активной работы: точные workspace (slug), job_id,
+    Для собственной зарегистрированной копии активной или закрытой работы: точные workspace (slug), job_id,
     resource_id и канонический абсолютный path. Сначала вызови без preview_token; покажи путь,
     ветку, HEAD, весь local_losses (в том числе ignored), git_admin_paths и notice. После явного «да» повтори
     с возвращённым preview_token и user_approved=True; deny и grant действуют. «Нет» — не повторяй.
     Этот режим не делает бэкап: удаляет только показанную копию, сохраняет ветку и снимает
-    её регистрацию только после проверки Git. Для новой копии отдельно вызови jwu_job_worktree."""
+    её регистрацию только после проверки Git. Статус работы не меняется. Для новой копии активной
+    работы отдельно вызови jwu_job_worktree."""
     import os
 
     from .core import gitops
