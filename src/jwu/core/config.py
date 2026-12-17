@@ -84,6 +84,7 @@ class BitbucketConfig:
     token_account: str = "bitbucket"
     token_service: str = "bitbucket-pat"
     token_env: str = "BITBUCKET_TOKEN"
+    username: str = ""  # непустой логин явно выбирает HTTP Basic вместо PAT
 
 
 DEFAULT_GITHUB_VIEWS: dict[str, str] = {
@@ -186,7 +187,8 @@ def slot_keyring_ref(cfg: Config, slot: str) -> tuple[str, str] | None:
             "gate_password": (sec.proxy_basic_service, sec.proxy_basic_user),
         }
     elif section == "bitbucket":
-        pairs = {"token": (cfg.bitbucket.token_service, cfg.bitbucket.token_account)}
+        pairs = {"token": (cfg.bitbucket.token_service, cfg.bitbucket.token_account),
+                 "password": (f"bitbucket-login:{cfg.bitbucket.base_url}", cfg.bitbucket.username)}
     elif section == "github":
         pairs = {"token": (cfg.github.token_service, cfg.github.token_account)}
     elif section == "jenkins":
@@ -202,8 +204,16 @@ def slot_keyring_ref(cfg: Config, slot: str) -> tuple[str, str] | None:
 
 def get_slot(cfg: Config, slot: str) -> str | None:
     """Значение секрета по слоту из настроенного источника (env → источник → keyring)."""
+    env_var = secrets.slot_env(slot)
+    if slot == "bitbucket.password":
+        if not cfg.bitbucket.username:
+            return None
+        # Общая переменная процесса не должна подменять пароль другого контура.
+        if (os.getenv("JWU_BITBUCKET_URL", "").rstrip("/") != cfg.bitbucket.base_url
+                or os.getenv("JWU_BITBUCKET_USER") != cfg.bitbucket.username):
+            env_var = None
     return cfg.secrets.get(
-        slot, env_var=secrets.slot_env(slot), keyring_ref=slot_keyring_ref(cfg, slot)
+        slot, env_var=env_var, keyring_ref=slot_keyring_ref(cfg, slot)
     )
 
 
@@ -293,6 +303,7 @@ def _apply_raw(cfg: Config, raw: dict) -> Config:
     cfg.bitbucket.base_url = b.get("base_url", cfg.bitbucket.base_url).rstrip("/")
     cfg.bitbucket.project = b.get("project", cfg.bitbucket.project)
     cfg.bitbucket.repo = b.get("repo", cfg.bitbucket.repo)
+    cfg.bitbucket.username = b.get("username", cfg.bitbucket.username)
     cfg.bitbucket.token_account = b.get("token_account", cfg.bitbucket.token_account)
     cfg.bitbucket.token_service = b.get("token_service", cfg.bitbucket.token_service)
     cfg.bitbucket.token_env = b.get("token_env", cfg.bitbucket.token_env)
@@ -343,6 +354,7 @@ ENV_SETTINGS: dict[str, tuple[str, str]] = {
     "JWU_SUPPORT_USER": ("support", "username"),
     "JWU_SUPPORT_GATE_USER": ("support", "proxy_basic_user"),
     "JWU_BITBUCKET_URL": ("bitbucket", "base_url"),
+    "JWU_BITBUCKET_USER": ("bitbucket", "username"),
     "JWU_BITBUCKET_PROJECT": ("bitbucket", "project"),
     "JWU_BITBUCKET_REPO": ("bitbucket", "repo"),
     "JWU_GITHUB_API": ("github", "api_url"),
@@ -401,6 +413,7 @@ def save_config(cfg: Config, path: Path | None = None) -> Path:
     bb["base_url"] = cfg.bitbucket.base_url
     bb["project"] = cfg.bitbucket.project
     bb["repo"] = cfg.bitbucket.repo
+    bb["username"] = cfg.bitbucket.username
 
     # GitHub пишем, только если контур им пользуется — иначе не засоряем конфиг.
     if github_enabled(cfg):
@@ -485,6 +498,18 @@ def bitbucket_token(cfg: Config) -> str:
     return _require_slot(cfg, "bitbucket.token")
 
 
+def bitbucket_login(cfg: Config) -> tuple[str, str] | None:
+    """Не подставлять PAT или пароль Jira вместо отсутствующего пароля Bitbucket."""
+    if not cfg.bitbucket.username:
+        return None
+    pw = get_slot(cfg, "bitbucket.password")
+    if not pw:
+        raise ConfigError("Нет пароля Bitbucket для этого хоста и логина. "
+                          "Используй jwu configure --bitbucket-password '?' или укажи "
+                          "JWU_BITBUCKET_URL, JWU_BITBUCKET_USER и BITBUCKET_PASSWORD вместе.")
+    return cfg.bitbucket.username, pw
+
+
 def telegram_token(cfg: Config) -> str:
     """Токен бота Telegram (пусто — не настроен). Не бросает: уведомления опциональны."""
     return get_slot(cfg, "telegram.token") or ""
@@ -543,6 +568,7 @@ def export_bundle(cfg: Config, path: Path) -> int:
         },
         "bitbucket": {
             "base_url": cfg.bitbucket.base_url,
+            "username": cfg.bitbucket.username,
             "project": cfg.bitbucket.project,
             "repo": cfg.bitbucket.repo,
         },
@@ -614,4 +640,6 @@ def read_bundle(path: Path) -> tuple[Config, dict[str, str]]:
             slot = by_ref.get((entry.get("service"), entry.get("account")))
         if slot:
             values[slot] = value
+    if "bitbucket.password" in values and not cfg.bitbucket.username:
+        raise ConfigError("В бандле есть пароль Bitbucket без логина")
     return cfg, values

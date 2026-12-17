@@ -390,14 +390,14 @@ def test_configure_interactive_writes_to_workspace(monkeypatch, tmp_path):
 
     # порядок промптов: host, user, project, PAT, session-pw, gate-login, gate-pw,
     # support-host (пусто => Support пропускается целиком),
-    # bb-host, bb-project, bb-repo, bb-PAT, jenkins-host, jenkins-user, db-path,
+    # bb-host, bb-project, bb-repo, bb-login (пусто → PAT), bb-PAT, jenkins-host, jenkins-user, db-path,
     # telegram-chat (пусто => уведомления выключены, токен не спрашивается).
     # Jenkins username пустой => токен не спрашивается.
     answers = "\n".join([
         "https://jira.x", "alice", "ACME", "", "",
         "gw", "GPW",
         "",
-        "https://git.x", "PROJ", "repo", "",
+        "https://git.x", "PROJ", "repo", "", "",
         "", "",
         str(tmp_path / "x.db"),
         "",

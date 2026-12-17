@@ -1,18 +1,18 @@
 """Клиент Bitbucket Server / Data Center (REST API 1.0).
 
-Авторизация — HTTP access token: ``Authorization: Bearer <PAT>``.
+Авторизация — Bearer PAT или HTTP Basic по HTTPS (если разрешён сервером).
 Вью задаём через dashboard-эндпоинт по роли: AUTHOR (мои PR) / REVIEWER (на ревью).
 """
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Optional
 
 import httpx
 
+from .config import Config, bitbucket_login, bitbucket_token
 from .http import new_client
-from pathlib import Path
-
 from .models import PR, BuildStatus, PRAttachment, PRComment, PRTask, _get, pr_attachment_refs
 
 # роль в dashboard/pull-requests
@@ -120,20 +120,67 @@ class BitbucketError(RuntimeError):
         self.status_code = status_code
 
 
+def validate_basic_login(base_url: str, username: str) -> None:
+    try:
+        url = httpx.URL(base_url)
+    except httpx.InvalidURL:
+        raise BitbucketError("Некорректный адрес Bitbucket") from None
+    if url.scheme != "https" or not url.host or url.userinfo or url.query or url.fragment:
+        raise BitbucketError("Для входа в Bitbucket по паролю нужен HTTPS-адрес без учётных данных")
+    if not username.strip() or ":" in username or any(ord(ch) < 32 for ch in username):
+        raise BitbucketError("Некорректный логин Bitbucket")
+
+
+class _ServerBasicAuth(httpx.BasicAuth):
+    """Проверять реальный адрес запроса до добавления заголовка, включая внешний клиент."""
+
+    def __init__(self, base_url: str, login: tuple[str, str]) -> None:
+        super().__init__(*login)
+        self._base = httpx.URL(base_url)
+
+    def auth_flow(self, request: httpx.Request):
+        url = request.url
+        if (url.scheme != "https" or url.host != self._base.host or url.port != self._base.port
+                or url.userinfo):
+            raise BitbucketError("Отказ отправлять пароль на другой сервер")
+        yield from super().auth_flow(request)
+
+
+def client_from_config(cfg: Config, *, timeout: float | None = None) -> BitbucketClient:
+    """Единый выбор способа входа для сервиса, MCP и аддонов."""
+    login = bitbucket_login(cfg)
+    options = {} if timeout is None else {"timeout": timeout}
+    if login is not None:
+        return BitbucketClient(cfg.bitbucket.base_url, login=login, **options)
+    return BitbucketClient(cfg.bitbucket.base_url, bitbucket_token(cfg), **options)
+
+
 class BitbucketClient:
     def __init__(
         self,
         base_url: str,
-        token: str,
+        token: str = "",
         *,
+        login: tuple[str, str] | None = None,
         client: Optional[httpx.Client] = None,
         timeout: float | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self._owns_client = client is None
+        self.username = login[0] if login is not None else ""
+        headers = {"Accept": "application/json"}
+        self._basic = login is not None
+        if login is not None:
+            validate_basic_login(self.base_url, login[0])
+            if token or not login[1]:
+                raise BitbucketError("Укажи либо PAT, либо логин и пароль Bitbucket")
+            self._request_options = {"auth": _ServerBasicAuth(self.base_url, login), "follow_redirects": False}
+        else:
+            headers["Authorization"] = f"Bearer {token}"
+            self._request_options = {}
         self._client = client or new_client(
             base_url=f"{self.base_url}/rest/api/1.0",
-            headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+            headers=headers,
             timeout=timeout,
         )
 
@@ -147,31 +194,34 @@ class BitbucketClient:
     def __exit__(self, *exc: object) -> None:
         self.close()
 
-    def _get(self, path: str, params: dict | None = None) -> dict:
-        try:
-            resp = self._client.get(path, params=params)
-        except httpx.HTTPError as exc:
-            raise BitbucketError(f"Сеть/Bitbucket недоступен: {exc}") from exc
+    def _check_response(self, resp: httpx.Response) -> None:
         if resp.status_code == 401:
+            if self._basic:
+                raise BitbucketError("401: Bitbucket отклонил логин и пароль или не разрешает Basic Auth", 401)
             raise BitbucketError("401: токен Bitbucket невалиден", 401)
         if resp.status_code == 403:
             raise BitbucketError("403: нет прав в Bitbucket", 403)
+        if self._basic and resp.status_code >= 300:
+            raise BitbucketError(f"Bitbucket: HTTP {resp.status_code}, проверь адрес и поддержку Basic Auth",
+                                  resp.status_code)
         if resp.status_code >= 400:
             raise BitbucketError(f"{resp.status_code}: {resp.text[:200]}", resp.status_code)
+
+    def _get(self, path: str, params: dict | None = None) -> dict:
+        try:
+            resp = self._client.get(path, params=params, **self._request_options)
+        except httpx.HTTPError as exc:
+            raise BitbucketError(f"Сеть/Bitbucket недоступен: {exc}") from exc
+        self._check_response(resp)
         return resp.json()
 
     def _send(self, method: str, path: str, payload: dict | None = None) -> dict:
         """Запись (POST/PUT/DELETE) с той же обработкой ошибок, что у ``_get``."""
         try:
-            resp = self._client.request(method, path, json=payload)
+            resp = self._client.request(method, path, json=payload, **self._request_options)
         except httpx.HTTPError as exc:
             raise BitbucketError(f"Сеть/Bitbucket недоступен: {exc}") from exc
-        if resp.status_code == 401:
-            raise BitbucketError("401: токен Bitbucket невалиден", 401)
-        if resp.status_code == 403:
-            raise BitbucketError("403: нет прав в Bitbucket", 403)
-        if resp.status_code >= 400:
-            raise BitbucketError(f"{resp.status_code}: {resp.text[:200]}", resp.status_code)
+        self._check_response(resp)
         return resp.json() if resp.content else {}
 
     def _paged(self, path: str, params: dict | None = None) -> list[dict]:
@@ -193,8 +243,19 @@ class BitbucketClient:
 
     # --- API ------------------------------------------------------------- #
 
+    def addon_request(self, method: str, path: str, payload: dict | None) -> tuple[int, object]:
+        """REST плагина от корня Bitbucket, без передачи заголовков вызывающему коду."""
+        url = self.base_url + "/" + path.lstrip("/")
+        resp = self._client.request(method.upper(), url, json=payload, **self._request_options)
+        if self._basic and resp.status_code >= 300:
+            return resp.status_code, f"Bitbucket: HTTP {resp.status_code}"
+        try:
+            return resp.status_code, resp.json()
+        except ValueError:
+            return resp.status_code, resp.text[:500]
+
     def ping(self) -> dict:
-        """Проверка токена: user-scoped эндпоинт, требует авторизации."""
+        """Проверка доступа: user-scoped эндпоинт, требует авторизации."""
         return self._get("/dashboard/pull-requests", params={"limit": 1})
 
     def dashboard_prs(self, view: str, *, state: str = "OPEN") -> list[PR]:
@@ -225,11 +286,16 @@ class BitbucketClient:
 
     def download_attachment(self, url: str, dest: Path) -> Path:
         """Скачать вложение PR в dest (стримингом; файл пишется только при успехе)."""
+        target, base = httpx.URL(url), httpx.URL(self.base_url)
+        if target.userinfo or (target.scheme, target.host, target.port) != (base.scheme, base.host, base.port):
+            raise BitbucketError("Вложение не принадлежит настроенному серверу Bitbucket")
         dest.parent.mkdir(parents=True, exist_ok=True)
         try:
-            with self._client.stream("GET", url, headers={"Accept": "*/*"},
-                                     follow_redirects=False) as resp:
-                if resp.status_code >= 400:
+            options = {**self._request_options, "follow_redirects": False}
+            with self._client.stream("GET", target, headers={"Accept": "*/*"}, **options) as resp:
+                if resp.status_code >= 300:
+                    if self._basic:
+                        self._check_response(resp)
                     resp.read()
                     raise BitbucketError(f"{resp.status_code}: не скачать {url}", resp.status_code)
                 with dest.open("wb") as fh:
@@ -273,15 +339,10 @@ class BitbucketClient:
         """
         url = f"{self.base_url}/rest/build-status/1.0/commits/{commit_sha}"
         try:
-            resp = self._client.get(url)
+            resp = self._client.get(url, **self._request_options)
         except httpx.HTTPError as exc:
             raise BitbucketError(f"Сеть/Bitbucket недоступен: {exc}") from exc
-        if resp.status_code == 401:
-            raise BitbucketError("401: токен Bitbucket невалиден", 401)
-        if resp.status_code == 403:
-            raise BitbucketError("403: нет прав в Bitbucket", 403)
-        if resp.status_code >= 400:
-            raise BitbucketError(f"{resp.status_code}: {resp.text[:200]}", resp.status_code)
+        self._check_response(resp)
         by_url: dict[str, BuildStatus] = {}
         for raw in resp.json().get("values", []) or []:
             bs = BuildStatus.from_bitbucket(raw)

@@ -26,7 +26,7 @@ def isolate_jwu_env(tmp_path, monkeypatch):
     monkeypatch.delenv("JWU_WORKSPACE", raising=False)
     for var in ("JIRA_TOKEN", "SUPPORT_TOKEN", "BITBUCKET_TOKEN", "JENKINS_TOKEN", "GITHUB_TOKEN",
                 "TELEGRAM_BOT_TOKEN", "JIRA_PASSWORD", "JIRA_GATE_PASSWORD", "SUPPORT_PASSWORD",
-                "SUPPORT_GATE_PASSWORD"):
+                "SUPPORT_GATE_PASSWORD", "BITBUCKET_PASSWORD"):
         monkeypatch.delenv(var, raising=False)
     for var in list(__import__("os").environ):
         if var.startswith("JWU_") and var not in ("JWU_DB_PATH", "JWU_TOOLSTATS"):

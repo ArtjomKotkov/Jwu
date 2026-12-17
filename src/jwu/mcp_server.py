@@ -528,7 +528,7 @@ async def jwu_review_queue(
     ws = _resolve(workspace)
     svc = _full_svc(workspace)
     items = svc.prs("review", with_conflicts=False, with_builds=False)
-    result = reviewq.plan(svc.store, ws.id, ws.slug, items, svc._resolve_username(),
+    result = reviewq.plan(svc.store, ws.id, ws.slug, items, svc.pr_username(),
                           include_approved=include_approved, include_needs_work=include_needs_work,
                           ids=prs, repos=repos, client=svc.pr_client)
     Path(result["dir"]).mkdir(parents=True, exist_ok=True)
@@ -3051,8 +3051,7 @@ async def jwu_job_worktree_rebind(job_id: int, path: str, branch: str, workspace
         from contextlib import ExitStack
 
         from .core import gitops
-        from .core.bitbucket import BitbucketClient
-        from .core.config import bitbucket_token
+        from .core.bitbucket import client_from_config
 
         db = db_path()
         ensure_db_available(db)
@@ -3069,7 +3068,7 @@ async def jwu_job_worktree_rebind(job_id: int, path: str, branch: str, workspace
                 nonlocal bb
                 if bb is None and ws.provider == "jira" and ws.prs_enabled:
                     cfg = ws_mod.config_for_workspace(store, ws)
-                    bb = owned.enter_context(BitbucketClient(cfg.bitbucket.base_url, bitbucket_token(cfg)))
+                    bb = owned.enter_context(client_from_config(cfg))
                 return bb
 
             try:

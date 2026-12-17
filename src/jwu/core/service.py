@@ -26,10 +26,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
 
-from .bitbucket import BitbucketClient
+from .bitbucket import BitbucketClient, client_from_config as _bitbucket_client
 from .config import (
     Config,
-    bitbucket_token,
     github_token,
     jenkins_auth,
     jira_login,
@@ -567,7 +566,7 @@ class Service:
         from .config import db_path as default_db_path
 
         cfg = cfg or load_config()
-        bitbucket = BitbucketClient(cfg.bitbucket.base_url, bitbucket_token(cfg))
+        bitbucket = _bitbucket_client(cfg)
         jenkins = JenkinsClient(cfg.jenkins.base_url, jenkins_auth(cfg))
         store = Store(db_path or str(default_db_path()), workspace_id)
         return cls(cfg, None, bitbucket, store, jenkins)
@@ -623,7 +622,7 @@ class Service:
 
         bitbucket = jenkins = None
         if workspace.bitbucket_enabled:
-            bitbucket = BitbucketClient(cfg.bitbucket.base_url, bitbucket_token(cfg))
+            bitbucket = _bitbucket_client(cfg)
             jenkins = JenkinsClient(cfg.jenkins.base_url, jenkins_auth(cfg))
 
         return cls(cfg, jira, bitbucket, store, jenkins,
@@ -646,7 +645,7 @@ class Service:
         cfg = cfg or config_for_workspace(store, workspace)
         if workspace.provider == "github":
             return cls(cfg, None, cls._github_client(cfg), store, workspace=workspace)
-        bitbucket = BitbucketClient(cfg.bitbucket.base_url, bitbucket_token(cfg))
+        bitbucket = _bitbucket_client(cfg)
         jenkins = JenkinsClient(cfg.jenkins.base_url, jenkins_auth(cfg))
         return cls(cfg, None, bitbucket, store, jenkins, workspace=workspace)
 
@@ -728,6 +727,10 @@ class Service:
 
     def _resolve_username(self) -> str:
         return self._configured_username() or (self._myself().get("name", "") or "")
+
+    def pr_username(self) -> str:
+        """В Basic логин Bitbucket может отличаться от учётной записи Jira."""
+        return (self.bitbucket and self.bitbucket.username) or self._resolve_username()
 
     def _views(self) -> dict[str, str]:
         """Именованные выборки задач текущего провайдера (JQL либо поиск GitHub)."""
@@ -1079,8 +1082,9 @@ class Service:
 
     # --- правка и удаление (JWU-53): только своё, ВНЕШНЯЯ запись после «да» ---- #
 
-    def _ensure_mine(self, author: str, what: str) -> None:
-        me = {n.casefold() for n in self._me_names() if n}
+    def _ensure_mine(self, author: str, what: str, *, pr: bool = False) -> None:
+        login = self.bitbucket.username if pr and self.bitbucket else ""
+        me = {login.casefold()} if login else {n.casefold() for n in self._me_names() if n}
         if not author or author.casefold() not in me:
             raise ValueError(f"{what} — не твой (автор {author or '?'}): jwu правит и удаляет только своё.")
 
@@ -1574,7 +1578,7 @@ class Service:
                     continue
                 added += 0 if res["skipped"] else 1
         try:
-            me = self._resolve_username()
+            me = self.pr_username()
         except Exception:  # noqa: BLE001 — без логина свои треды тоже попадут, это не страшно
             me = ""
         rest = [c for c in comments if str(c.id) not in consumed]
@@ -1848,7 +1852,7 @@ class Service:
         else:
             author = ((raw.get("author") or {}).get("name", "") or "")
             before = raw.get("text", "") or ""
-        self._ensure_mine(author, f"Комментарий #{comment_id}")
+        self._ensure_mine(author, f"Комментарий #{comment_id}", pr=True)
         if isinstance(client, GitHubClient):
             client.pr_comment_update(project, repo, pr_id, comment_id, text, kind=raw.get("_kind", "pull"))
         else:
@@ -1871,7 +1875,7 @@ class Service:
             author = pull.author
         else:
             author = ((client.pr_raw(project, repo, pr_id).get("author") or {}).get("user") or {}).get("name", "")
-        self._ensure_mine(author, f"PR #{pr_id}")
+        self._ensure_mine(author, f"PR #{pr_id}", pr=True)
         client.pr_update(project, repo, pr_id, title=title, description=description)
         return {"pr": pr_id, "before": {"title": pull.title, "description": pull.description},
                 "after": {k: v for k, v in (("title", title), ("description", description)) if v is not None}}
@@ -1881,13 +1885,13 @@ class Service:
         text = check_task_text(text)
         client = self._require_bitbucket()
         raw = client.task_get(task_id)
-        self._ensure_mine(((raw.get("author") or {}).get("name", "") or ""), f"Задача #{task_id}")
+        self._ensure_mine(((raw.get("author") or {}).get("name", "") or ""), f"Задача #{task_id}", pr=True)
         return client.task_update_text(task_id, text)
 
     def pr_task_delete(self, task_id: int) -> dict:
         client = self._require_bitbucket()
         raw = client.task_get(task_id)
-        self._ensure_mine(((raw.get("author") or {}).get("name", "") or ""), f"Задача #{task_id}")
+        self._ensure_mine(((raw.get("author") or {}).get("name", "") or ""), f"Задача #{task_id}", pr=True)
         client.task_delete(task_id)
         return {"id": int(task_id), "deleted": True, "text": raw.get("text", "") or ""}
 
@@ -1897,7 +1901,7 @@ class Service:
         client = self._require_prs()
         default_project, default_repo = self.default_pr_ref()
         project, repo = project or default_project, repo or default_repo
-        login = (self._resolve_username() or "").casefold()
+        login = (self.pr_username() or "").casefold()
         raw = client.pr_comment_get(project, repo, pr_id, comment_id)
         if isinstance(client, GitHubClient):
             author = ((raw.get("user") or {}).get("login", "") or "")
@@ -1922,7 +1926,7 @@ class Service:
             raise ValueError("Статус ревью: APPROVED | NEEDS_WORK | UNAPPROVED")
         client = self._require_prs()
         default_project, default_repo = self.default_pr_ref()
-        login = self._resolve_username()
+        login = self.pr_username()
         if isinstance(client, GitHubClient):
             return client.pr_review(project or default_project, repo or default_repo, pr_id,
                                     login, status, body=body)
@@ -1954,7 +1958,7 @@ class Service:
         """Кого пользователь обычно ставит ревьюверами: по его PR из последнего синка."""
         from collections import Counter
 
-        me = (self._resolve_username() or "").casefold()
+        me = (self.pr_username() or "").casefold()
         counts: Counter = Counter()
         names: dict[str, str] = {}
         for pr in (self.store.latest_prs("mine") if self.store else []):
@@ -2044,7 +2048,7 @@ class Service:
         поставленные в этот день; PR без даты моего ревья при фильтре отбрасываются.
         """
         client = self._require_prs()
-        login = self._resolve_username()
+        login = self.pr_username()
         out: list[PR] = []
         for pr in client.dashboard_prs("review"):
             mine = next((r for r in pr.reviewers if r.name == login), None)

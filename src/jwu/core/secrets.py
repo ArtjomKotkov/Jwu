@@ -17,6 +17,7 @@ keyring.errors.KeyringError — обработает CLI.
 
 from __future__ import annotations
 
+import json
 import os
 from typing import TYPE_CHECKING, Optional, Protocol, Tuple
 
@@ -31,7 +32,7 @@ if TYPE_CHECKING:  # pragma: no cover — только для типов, что
 SECRET_SLOTS: tuple[str, ...] = (
     "jira.token", "jira.password", "jira.gate_password",
     "support.token", "support.password", "support.gate_password",
-    "bitbucket.token", "github.token", "jenkins.token",
+    "bitbucket.token", "bitbucket.password", "github.token", "jenkins.token",
     "telegram.token", "telegram.backup_token",
 )
 
@@ -40,6 +41,7 @@ SLOT_ENV: dict[str, str] = {
     "jira.token": "JIRA_TOKEN",
     "support.token": "SUPPORT_TOKEN",
     "bitbucket.token": "BITBUCKET_TOKEN",
+    "bitbucket.password": "BITBUCKET_PASSWORD",
     # GITHUB_TOKEN — общепринятое имя (его же ставит gh CLI и Actions), поэтому
     # он и подхватывается автоматически: чаще всего токен уже есть в окружении.
     "github.token": "GITHUB_TOKEN",
@@ -108,6 +110,8 @@ def _env_value(env_var: str | None) -> str | None:
     if not env_var:
         return None
     val = os.environ.get(env_var)
+    if env_var == "BITBUCKET_PASSWORD":
+        return val or None  # пробелы могут быть частью пароля
     return val.strip() if val else None
 
 
@@ -157,6 +161,16 @@ class DbSecrets:
         if env:
             return env
         value = self.store.get_workspace_secret(self.workspace_id, slot)
+        if value and slot == "bitbucket.password":
+            # Не отправлять старый пароль при смене URL/логина, в том числе через env.
+            try:
+                entry = json.loads(value)
+            except ValueError:
+                return None
+            if not keyring_ref or not isinstance(entry, dict) or entry.get("ref") != list(keyring_ref):
+                return None
+            password = entry.get("password")
+            return password if isinstance(password, str) and password else None
         if value:
             return value
         if self.keyring_fallback and keyring_ref and all(keyring_ref):
@@ -164,4 +178,9 @@ class DbSecrets:
         return None
 
     def set(self, slot: str, value: str, *, keyring_ref: KeyringRef = None) -> None:
+        if slot == "bitbucket.password":
+            if not keyring_ref:
+                raise ValueError("Для пароля Bitbucket нужны хост и логин")
+            # Привязка и пароль записываются одной строкой, без окна между двумя записями.
+            value = json.dumps({"ref": keyring_ref, "password": value})
         self.store.set_workspace_secret(self.workspace_id, slot, value)

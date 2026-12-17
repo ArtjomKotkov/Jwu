@@ -90,7 +90,7 @@ def test_mcp_review_queue(tmp_path, monkeypatch):
             assert view == "review" and kw == {"with_conflicts": False, "with_builds": False}
             return [_pr(1), _pr(2, status="APPROVED")]
 
-        def _resolve_username(self):
+        def pr_username(self):
             return "me"
 
     db = tmp_path / "state.db"

@@ -16,11 +16,11 @@ from rich.console import Console, Group
 from rich.markup import escape
 from rich.table import Table
 
-from ..core.bitbucket import BitbucketError
+from ..core.bitbucket import BitbucketError, validate_basic_login
 from ..core.github import GitHubError
 from ..core import secrets
 from ..core.gitpolicy import OPS as GIT_POLICY_OPS
-from ..core.config import ConfigError, db_path, load_config, save_config, telegram_token
+from ..core.config import ConfigError, db_path, get_slot, load_config, save_config, set_slot, telegram_token
 from ..core import notify
 from ..core.dates import fmt_dt
 from ..core import daemon, gitinfo, handoff, memory
@@ -212,7 +212,7 @@ def _require_prs(ws: Workspace) -> None:
     if ws.prs_enabled:
         return
     if ws.provider == "jira":
-        hint = f"jwu configure -W {ws.slug} --bitbucket-token …"
+        hint = f"jwu -W {ws.slug} configure --bitbucket-user LOGIN --bitbucket-password '?' или --bitbucket-token …"
     else:
         hint = f"jwu workspace provider -W {ws.slug} github"
     err.print(
@@ -381,8 +381,9 @@ def _enable_configured_integrations(store: Store, ws: Workspace, cfg) -> None:
     if ws.provider != "jira":
         return
     updates: dict[str, bool] = {}
+    bb_slot = "bitbucket.password" if cfg.bitbucket.username else "bitbucket.token"
     bb_ready = (cfg.bitbucket.base_url and cfg.bitbucket.base_url != BitbucketConfig().base_url
-                and stored.get("bitbucket.token"))
+                and stored.get(bb_slot))
     if bb_ready and not ws.bitbucket_enabled:
         updates["bitbucket_enabled"] = True
     jira_ready = (cfg.jira.base_url and cfg.jira.base_url != JiraConfig().base_url
@@ -390,7 +391,7 @@ def _enable_configured_integrations(store: Store, ws: Workspace, cfg) -> None:
     if updates:
         store.update_workspace(ws.id, **updates)
         console.print(f"[green]Подключено к воркспейсу «{ws.label}»:[/green] Bitbucket")
-    elif jira_ready and not stored.get("bitbucket.token"):
+    elif jira_ready and not bb_ready:
         console.print("[dim]Bitbucket не настроен — вкладки PR останутся пустыми.[/dim]")
 
 
@@ -469,6 +470,10 @@ def configure_main(
     bitbucket_project: Optional[str] = typer.Option(None, "--bitbucket-project"),
     bitbucket_repo: Optional[str] = typer.Option(None, "--bitbucket-repo"),
     bitbucket_token_opt: Optional[str] = typer.Option(None, "--bitbucket-token"),
+    bitbucket_user: Optional[str] = typer.Option(None, "--bitbucket-user",
+        help="Логин Bitbucket (Basic по HTTPS); пустая строка — вернуться к PAT."),
+    bitbucket_password: Optional[str] = typer.Option(None, "--bitbucket-password",
+        help="Пароль Bitbucket: '?' — скрытый ввод, '-' — stdin. Не передавай пароль аргументом."),
     github_owner: Optional[str] = typer.Option(None, "--github-owner",
         help="Организация или пользователь GitHub, чьи репозитории ведём."),
     github_repos: Optional[str] = typer.Option(None, "--github-repos",
@@ -515,6 +520,17 @@ def configure_main(
         ws0 = _resolve_workspace(probe)
         provider = ws0.provider
         cfg = workspaces.config_for_workspace(probe, ws0)
+        previous_bb = (cfg.bitbucket.base_url, cfg.bitbucket.username)
+        has_bb_password = bool(cfg.bitbucket.username and get_slot(cfg, "bitbucket.password"))
+    if bitbucket_token_opt and (bitbucket_user or bitbucket_password is not None):
+        raise typer.BadParameter("Выбери для Bitbucket либо PAT, либо логин и пароль")
+    if bitbucket_token_opt:
+        bitbucket_user = ""
+    if bitbucket_password is not None:
+        bitbucket_password = _password_opt("--bitbucket-password", bitbucket_password,
+                                           "BITBUCKET_PASSWORD", non_interactive)
+        if not bitbucket_password:
+            raise typer.BadParameter("Пароль Bitbucket не должен быть пустым")
     # Пароли — не значением аргумента: «-» (stdin), «?» (скрытый ввод) или переменная окружения.
     jira_password = _password_opt("--jira-password", jira_password, "JIRA_PASSWORD", non_interactive)
     gate_password = _password_opt("--gate-password", gate_password, "JIRA_GATE_PASSWORD", non_interactive)
@@ -534,6 +550,7 @@ def configure_main(
         if jira_user is not None: cfg.jira.username = jira_user
         if jira_project is not None: cfg.jira.project = jira_project
         if bitbucket_host is not None: cfg.bitbucket.base_url = bitbucket_host.rstrip("/")
+        if bitbucket_user is not None: cfg.bitbucket.username = bitbucket_user.strip()
         if bitbucket_project is not None: cfg.bitbucket.project = bitbucket_project
         if bitbucket_repo is not None: cfg.bitbucket.repo = bitbucket_repo
         if jenkins_host is not None: cfg.jenkins.base_url = jenkins_host.rstrip("/")
@@ -563,6 +580,7 @@ def configure_main(
             "support.password": support_password,
             "support.gate_password": support_gate_password,
             "bitbucket.token": bitbucket_token_opt,
+            "bitbucket.password": bitbucket_password,
             "github.token": github_token_opt,
             "jenkins.token": jenkins_token_opt,
         }
@@ -630,8 +648,16 @@ def configure_main(
             "Bitbucket project", cfg.bitbucket.project)
         cfg.bitbucket.repo = bitbucket_repo or _prompt_default(
             "Bitbucket repo", cfg.bitbucket.repo)
-        btok = bitbucket_token_opt if bitbucket_token_opt is not None else _prompt_default(
-            "Bitbucket PAT-токен", "", secret=True)
+        if bitbucket_user is None:
+            bitbucket_user = _prompt_default("Bitbucket логин (для PAT введи -)", cfg.bitbucket.username or "-")
+        cfg.bitbucket.username = "" if bitbucket_user == "-" else bitbucket_user.strip()
+        btok = bitbucket_token_opt
+        if cfg.bitbucket.username:
+            if bitbucket_password is None:
+                bitbucket_password = _prompt_default("Bitbucket пароль (Basic по HTTPS)",
+                                                     "*" if has_bb_password else "", secret=True)
+        elif btok is None:
+            btok = _prompt_default("Bitbucket PAT-токен", "", secret=True)
         # Jenkins опционален (детализация причин падения сборок). Enter — пропустить.
         cfg.jenkins.base_url = (jenkins_host or _prompt_default(
             "Jenkins host (Enter — без Jenkins)", cfg.jenkins.base_url)).rstrip("/")
@@ -652,8 +678,20 @@ def configure_main(
             "support.password": sdpw,
             "support.gate_password": sdgpw,
             "bitbucket.token": btok,
+            "bitbucket.password": bitbucket_password,
             "jenkins.token": ktok,
         }
+
+    if new_secrets.get("bitbucket.password") and not cfg.bitbucket.username:
+        raise typer.BadParameter("Для пароля Bitbucket нужен --bitbucket-user")
+    if cfg.bitbucket.username:
+        try:
+            validate_basic_login(cfg.bitbucket.base_url, cfg.bitbucket.username)
+        except BitbucketError as exc:
+            raise typer.BadParameter(str(exc)) from None
+        unchanged = previous_bb == (cfg.bitbucket.base_url, cfg.bitbucket.username)
+        if not new_secrets.get("bitbucket.password") and not (unchanged and has_bb_password):
+            raise typer.BadParameter("Укажи пароль Bitbucket для этого хоста и логина: --bitbucket-password '?'")
 
     # Путь до БД — единственное, что остаётся глобальным: БД надо найти ДО того,
     # как известен воркспейс (в ней же лежат конфиги воркспейсов).
@@ -671,7 +709,7 @@ def configure_main(
         saved = 0
         for slot, value in new_secrets.items():
             if value:  # пусто/None => не трогаем, старое значение остаётся
-                store.set_workspace_secret(ws.id, slot, value)
+                set_slot(cfg, slot, value)
                 saved += 1
         ws = _enable_provider_if_configured(store, ws, cfg)
         _enable_configured_integrations(store, ws, cfg)
@@ -715,9 +753,10 @@ def configure_import(
 
     with _open_store() as store:
         ws = _resolve_workspace(store)
+        cfg.secrets = secrets.DbSecrets(store, ws.id)
         workspaces.save_workspace_config(store, ws, cfg)
         for slot, value in values.items():
-            store.set_workspace_secret(ws.id, slot, value)
+            set_slot(cfg, slot, value)
         _enable_configured_integrations(store, ws, cfg)
 
     console.print(f"[green]Импортировано[/green] в воркспейс «{ws.label}»: "
@@ -6200,7 +6239,7 @@ def review_queue(
     with _service_with_prs() as svc:
         ws = svc.workspace
         items = svc.prs("review", with_conflicts=False, with_builds=False)
-        result = reviewq.plan(svc.store, ws.id, ws.slug, items, svc._resolve_username(),
+        result = reviewq.plan(svc.store, ws.id, ws.slug, items, svc.pr_username(),
                               include_approved=include_approved, include_needs_work=include_needs_work,
                               ids=pr_ids, repos=repos, client=svc.pr_client)
     if json_out:

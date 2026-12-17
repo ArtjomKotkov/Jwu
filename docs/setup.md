@@ -153,6 +153,21 @@ jwu doctor [--offline]           # всё разом: БД, папки, конф
 printf '%s\n' "$PW" | jwu configure --non-interactive --jira-password -
 ```
 
+**Bitbucket Server/Data Center.** По умолчанию используется PAT. Если сервер разрешает
+HTTP Basic по HTTPS, задай отдельные логин и пароль Bitbucket. Пароль Jira не используется.
+
+```bash
+jwu -W work configure --non-interactive --bitbucket-host https://git.company.test \
+  --bitbucket-user alice --bitbucket-password '?'
+jwu -W work auth check
+```
+
+`?` — скрытый ввод, `-` — чтение из stdin. При смене адреса или логина введи пароль заново.
+При отказе сервера повторной попытки с PAT нет. Вернуться к сохранённому PAT для того же
+сервера: `jwu -W work configure --non-interactive --bitbucket-user ''`. Без сохранения в БД
+для уже подключённого Bitbucket задай вместе `JWU_BITBUCKET_URL`, `JWU_BITBUCKET_USER`
+и `BITBUCKET_PASSWORD` в окружении процесса. Не передавай пароль как аргумент команды.
+
 **Переменные окружения перекрывают БД** — так контур поднимается без визарда: секреты
 `JIRA_TOKEN`, `JIRA_PASSWORD`, `JIRA_GATE_PASSWORD`, `SUPPORT_*`, `BITBUCKET_TOKEN`,
 `GITHUB_TOKEN`, `JENKINS_TOKEN`, `TELEGRAM_BOT_TOKEN`; настройки `JWU_JIRA_URL/USER/PROJECT/GATE_USER`,

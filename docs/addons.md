@@ -82,7 +82,7 @@ session) -> job_id` (работа у пункта заводится, тольк
 
 `pr_autotests_run(cfg, pr, options) -> dict` — запуск (кнопка «Run autotests» и т.п.); его
 вызывает `jwu_pr_autotests_run` только после «да» пользователя. Запросы к REST Bitbucket
-контура — `addon_api.bitbucket_request(cfg, method, path)`, токен аддону не виден.
+контура — `addon_api.bitbucket_request(cfg, method, path)`: Jwu сам добавляет PAT или Basic.
 
 ## История ревью: внешние ревьюеры
 

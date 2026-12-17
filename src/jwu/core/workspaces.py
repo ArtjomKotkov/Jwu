@@ -273,6 +273,7 @@ _SETTING_FIELDS: tuple[tuple[str, str, str], ...] = (
     ("support.username", "support", "username"),
     ("support.proxy_basic_user", "support", "proxy_basic_user"),
     ("bitbucket.base_url", "bitbucket", "base_url"),
+    ("bitbucket.username", "bitbucket", "username"),
     ("bitbucket.project", "bitbucket", "project"),
     ("bitbucket.repo", "bitbucket", "repo"),
     ("github.api_url", "github", "api_url"),
@@ -351,7 +352,7 @@ def migrate_legacy_config(store: Store, workspace: Workspace | None = None) -> t
             continue
         value = secrets_mod.get_secret(*ref)
         if value:
-            store.set_workspace_secret(workspace.id, slot, value)
+            secrets_mod.DbSecrets(store, workspace.id).set(slot, value, keyring_ref=ref)
             moved += 1
     store.set_meta(LEGACY_MIGRATED_META, "1")
     return (len(_SETTING_FIELDS), moved)

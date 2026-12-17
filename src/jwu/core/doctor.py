@@ -122,7 +122,20 @@ def check_config(store: "Store", ws) -> tuple[list[Check], object]:
         else:
             out.append(Check("Конфиг Jira", "ok", f"{cfg.jira.base_url} как {cfg.jira.username}"))
         if ws.bitbucket_enabled:
-            if not cfg.bitbucket.base_url or not has("bitbucket.token"):
+            from .bitbucket import BitbucketError, validate_basic_login
+
+            if cfg.bitbucket.username:
+                try:
+                    validate_basic_login(cfg.bitbucket.base_url, cfg.bitbucket.username)
+                    if not has("bitbucket.password"):
+                        raise BitbucketError("нет пароля для этого хоста и логина")
+                except BitbucketError as exc:
+                    out.append(Check("Конфиг Bitbucket", "fail", str(exc),
+                                     "jwu configure --bitbucket-host https://… --bitbucket-user LOGIN "
+                                     "--bitbucket-password '?'"))
+                else:
+                    out.append(Check("Конфиг Bitbucket", "ok", f"{cfg.bitbucket.base_url} · Basic"))
+            elif not cfg.bitbucket.base_url or not has("bitbucket.token"):
                 out.append(Check("Конфиг Bitbucket", "fail", "нет хоста или токена",
                                  "jwu configure --bitbucket-host … --bitbucket-token … / BITBUCKET_TOKEN"))
             else:
