@@ -70,7 +70,9 @@ mcp = FastMCP("jwu", instructions=(
     "перед записью наружу, коммитом или пушем, и выбор следующего шага после разбора: «разобрался — "
     "делаем по плану, от какой базы, или иначе?». Варианты — 2–4 конкретных действия, рекомендуемый "
     "первым; так же — «закрыть работу?». Нет такого инструмента (Cursor, Codex) — обычным текстом. "
-    "Пуш — только jwu_git_push (ветка работы — jwu_git_push(job_id=…)), не git push. Тесты, сборки и прочие долгие прогоны — "
+    "Пуш — только jwu_git_push (для работы с job_id) или jwu_git_commit_push после совместного превью "
+    "и точного выбора «Закоммитить и запушить». Согласие на коммит не разрешает пуш. Не git push. "
+    "Тесты, сборки и прочие долгие прогоны — "
     "в фоне с таймаутом и под наблюдением: 5 минут без нового вывода — зависание, останови и разбери. "
     "Несколько чтений подряд или выжимка из большого ответа — одним скриптом jwu_query (методы — "
     "jwu_query_help): в контекст придёт только итог."))
@@ -1095,6 +1097,23 @@ async def jwu_git_commit(message: str, path: str = "", files: Optional[list[str]
 
 
 @mcp.tool()
+async def jwu_git_commit_push(workspace: str, job_id: int, path: str, files: list[str], message: str,
+                              pr_id: int, pr_project: str, pr_repo: str, dry_run: bool = True,
+                              expected_plan: str = "", approval: str = "") -> dict:
+    """ВНЕШНЯЯ ЗАПИСЬ: один коммит работы и только FF в существующую ветку своего открытого Bitbucket PR.
+    Сначала dry_run=True. Покажи работу, путь, репозиторий, обе ветки, PR, SHA, файлы, сообщение и ВСЕ
+    commits (включая неопубликованные). Только по выбору «Закоммитить и запушить» повтори тот же запрос
+    с dry_run=False, expected_plan=plan_id и approval='commit_and_push'. Не user_approved. При grant/deny
+    общего пути нет. Только коммит — отдельно jwu_git_commit. При сбое проверь state и local_sha;
+    не повторяй запись автоматически. Нельзя подменять инструмент обычным git push."""
+    from .core import commitpush
+
+    req = commitpush.Request(workspace, job_id, path, tuple(files), message, pr_id, pr_project, pr_repo)
+    return await asyncio.to_thread(commitpush.run, req, dry_run=dry_run, expected_plan=expected_plan,
+                                   approval=approval)
+
+
+@mcp.tool()
 async def jwu_git_switch(branch: str, path: str = "", create: bool = False, base: str = "",
                          user_approved: bool = False, workspace: Optional[str] = None) -> dict:
     """Git: переключиться на ветку (create — создать, base — от чего). Под политикой."""
@@ -1242,7 +1261,7 @@ async def jwu_git_push(path: str = "", force: bool = False, dry_run: bool = Fals
                        workspace: Optional[str] = None, pr_id: Optional[int] = None, pr_project: str = "",
                        pr_repo: str = "", expected_head: str = "", expected_remote_sha: str = "",
                        expected_destination: str = "") -> dict:
-    """ВНЕШНЯЯ ЗАПИСЬ: пуш текущей ветки в одноимённую на origin — единственный инструмент пуша.
+    """ВНЕШНЯЯ ЗАПИСЬ: отдельный пуш текущей ветки в одноимённую на origin. Совместный путь — jwu_git_commit_push.
     dry_run — что уйдёт (ветка, новые коммиты); показать и спросить «да», потом dry_run=False.
     job_id — пуш ветки рабочей копии работы: папку jwu найдёт сам и проверит, что ветка — та,
     что у работы (repo — какая копия, если их несколько); path тогда не нужен.

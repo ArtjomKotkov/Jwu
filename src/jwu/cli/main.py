@@ -4890,6 +4890,37 @@ git_app.add_typer(git_rule_app, name="rule")
 git_hook_app = typer.Typer(help="Хук Claude Code: пишущий git из Bash — только через jwu_git_*.")
 git_app.add_typer(git_hook_app, name="hook")
 
+@git_app.command("commit-push")
+def git_commit_push(
+    ctx: typer.Context,
+    job_id: int = typer.Option(..., "--job-id"),
+    path: str = typer.Option(..., "--path"),
+    files: list[str] = typer.Option(..., "--file"),
+    message: str = typer.Option(..., "--message"),
+    pr_id: int = typer.Option(..., "--pr-id"),
+    pr_project: str = typer.Option(..., "--pr-project"),
+    pr_repo: str = typer.Option(..., "--pr-repo"),
+    apply: bool = typer.Option(False, "--apply"),
+    expected_plan: str = typer.Option("", "--expected-plan"),
+    approve_both: bool = typer.Option(False, "--approve-commit-and-push"),
+) -> None:
+    """Превью коммита и FF-пуша в свой связанный Bitbucket PR. Применение — только по точному выбору обоих действий."""
+    from ..core import commitpush
+
+    root = ctx.find_root()
+    if root.get_parameter_source("workspace") != click.core.ParameterSource.COMMANDLINE:
+        raise click.UsageError("Нужен явный -W <slug> перед git.", ctx)
+    req = commitpush.Request(root.params["workspace"], job_id, path, tuple(files), message, pr_id, pr_project, pr_repo)
+    try:
+        result = commitpush.run(req, dry_run=not apply, expected_plan=expected_plan,
+                                approval="commit_and_push" if approve_both else "")
+    except (ConfigError, BitbucketError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from None
+    _emit_json(result)
+    if not result["ok"]:
+        raise typer.Exit(code=1)
+
+
 @git_app.command("local-merge")
 def git_local_merge(
     ctx: typer.Context,

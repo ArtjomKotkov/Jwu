@@ -258,6 +258,16 @@ class BitbucketClient:
         """Проверка доступа: user-scoped эндпоинт, требует авторизации."""
         return self._get("/dashboard/pull-requests", params={"limit": 1})
 
+    def is_own_open_pr(self, project: str, repo: str, pr_id: int, author: str) -> bool:
+        """Проверка от имени владельца реальных credentials, в том числе для PAT и форков."""
+        for row in self._paged('/dashboard/pull-requests', params={'role': 'AUTHOR', 'state': 'OPEN'}):
+            target = _get(row, 'toRef', 'repository', default={}) or {}
+            if (row.get('id') == pr_id and row.get('state') == 'OPEN' and target.get('slug') == repo
+                    and _get(target, 'project', 'key') == project
+                    and _get(row, 'author', 'user', 'name') == author):
+                return True
+        return False
+
     def dashboard_prs(self, view: str, *, state: str = "OPEN") -> list[PR]:
         """Мои PR (AUTHOR) или на моё ревью (REVIEWER) по всем репозиториям."""
         role = ROLE_BY_VIEW.get(view)

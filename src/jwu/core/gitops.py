@@ -1144,7 +1144,8 @@ def push(ctx: Ctx, *, force: bool = False, dry_run: bool = False, user_approved:
 
 def push_pr_source(ctx: Ctx, *, job_id: int, source_repo: str, branch: str, clone_urls: list[str],
                    dry_run: bool, user_approved: bool, expected_head: str,
-                   expected_remote_sha: str, expected_destination: str, live_sha: str) -> dict:
+                   expected_remote_sha: str, expected_destination: str, live_sha: str,
+                   before_send: Optional[Callable[[], None]] = None) -> dict:
     """Fast-forward one existing PR ref from an exact reviewed commit (never set upstream)."""
     _need_branch(ctx)
     _check_commit_worktree(ctx, job_id)
@@ -1200,6 +1201,8 @@ def push_pr_source(ctx: Ctx, *, job_id: int, source_repo: str, branch: str, clon
     if ctx.git("rev-parse", "HEAD").strip() != head or ctx.git("symbolic-ref", "--short", "HEAD").strip() != ctx.branch:
         raise GitOpError("Рабочая копия изменилась после превью")
     # The lease is a compare-and-swap, not permission to rewrite: ancestry was checked on these exact OIDs.
+    if before_send is not None:
+        before_send()
     out = ctx.git("push", "--porcelain", "--no-follow-tags", "--recurse-submodules=no", f"--force-with-lease={ref}:{remote}",
                   "--", url, f"{head}:{ref}")
     if any(line.startswith("=\t") for line in out.splitlines()):
