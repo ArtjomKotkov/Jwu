@@ -1,0 +1,7 @@
+{
+  "name": "jwu-local-code-context",
+  "private": true,
+  "type": "module",
+  "exports": {".":"./index.js"},
+  "dependencies": {"@dietrichgebert/ponytail":"5.4.0"}
+}

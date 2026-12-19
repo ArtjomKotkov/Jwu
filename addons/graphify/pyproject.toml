@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "jwu-graphify"
+version = "0.1.2"
+requires-python = ">=3.10"
+description = "Optional local structural code graph for Jwu"
+
+[project.entry-points."jwu.addons"]
+graphify = "jwu_graphify"
+
+[tool.setuptools]
+packages = ["jwu_graphify", "jwu_graphify.opencode"]
+
+[tool.setuptools.package-dir]
+"jwu_graphify.opencode" = "opencode"
+
+[tool.setuptools.package-data]
+"jwu_graphify.opencode" = ["index.js", "check.mjs", "package.json", "package-lock.json"]
