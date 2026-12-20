@@ -1460,6 +1460,34 @@ def main_repo_of(path: str, runner: Runner = _run) -> str:
     return str(common.parent if common.name == ".git" else common)
 
 
+def registered_component(store: "Store", path: Path) -> tuple[int, str] | None:
+    """Prove which component owns a registered linked checkout before routing work."""
+    from .gitinfo import find_repo_root
+
+    root = find_repo_root(path)
+    if root is None or not (root / ".git").is_file():
+        return None
+    rows = store.conn.execute(
+        "SELECT id, workspace_id, meta FROM job_resources"
+        " WHERE kind = 'worktree' AND removed_at = '' AND ref = ?",
+        (str(root),),
+    ).fetchall()
+    if not rows:
+        return None
+    if len(rows) != 1:
+        raise GitOpError(f"Неоднозначная регистрация рабочей копии: {root}")
+    row = rows[0]
+    try:
+        store.check_worktree_path(root, resource_id=row["id"])
+        repo = Path(json.loads(row["meta"])["repo"])
+        identity = linked_worktree.identify(_run, root, source=repo, detached=True)
+        if identity.main != repo:
+            raise ValueError("Не совпал основной репозиторий")
+    except (JobWorktreeConflict, ValueError, KeyError, TypeError) as exc:
+        raise GitOpError(f"Не подтверждена регистрация рабочей копии: {root}") from exc
+    return row["workspace_id"], str(repo)
+
+
 def worktree_remove(store: "Store", path: str, *, delete_branch: bool = True, user_approved: bool = False,
                     runner: Runner = _run, notify: Optional[Notify] = None, job_id: int | None = None,
                     resource_id: int | None = None, preview_token: str = "") -> dict:

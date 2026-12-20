@@ -111,7 +111,7 @@ def export_memory(store: "Store", dest: Path | None = None) -> ExportReport:
             "settings": settings,
         })
         wdir = dest / ws.slug
-        rules = [r.model_dump(exclude={"id", "workspace_id"}) for r in store.list_rules()]
+        rules = [r.model_dump(exclude={"id", "workspace_id", "scope"}) for r in store.list_rules()]
         features = [f.model_dump(exclude={"id", "workspace_id"}) for f in store.list_features()]
         jobs = []
         for job in store.list_jobs():

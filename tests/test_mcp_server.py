@@ -5,6 +5,7 @@
 
 import asyncio
 import json
+import subprocess
 
 import pytest
 
@@ -31,6 +32,72 @@ def fresh_server(tmp_path, monkeypatch):
 
 def _run(coro):
     return asyncio.run(coro)
+
+
+def test_installation_rules_paginated_without_tag_duplicates(fresh_server, monkeypatch):
+    with Store(fresh_server) as store:
+        home = workspaces.create(store, "home")
+        store.use_workspace(home.id)
+        local = store.add_rule("Локальное")
+        matching = [store.add_rule(f"Тег {i}", tag=("back", "front")[i % 2]).id for i in range(21)]
+        store.add_rule("Другой тег", tag="docs")
+
+    monkeypatch.setenv("JWU_MCP_SHARED", "1")
+    with pytest.raises(ValueError, match="явного"):
+        _run(srv.jwu_rule_add("Общее", global_=True))
+    args = {"title": "Общее", "kind": "constraint", "global_": True, "user_approved": True}
+    common = _run(srv.jwu_rule_add(**args))
+    assert _run(srv.jwu_rule_add(**args)) == common
+    assert common["scope"] == "global"
+    query = {"workspace": "home", "tags": ["back", "front", "front"]}
+    first = _run(srv.jwu_project_rules(**query))
+    second = _run(srv.jwu_project_rules(**query, offset=first["next_offset"]))
+    assert first["next_offset"] == 20 and second["next_offset"] is None
+    assert [r["id"] for r in first["rules"] + second["rules"]] == [common["id"], local.id, *matching]
+    assert _run(srv.jwu_project_rules(workspace="work"))["rules"] == [common]
+    assert _run(srv.jwu_project_rules(global_only=True))["rules"] == [common]
+    with pytest.raises(ValueError, match="workspac"):
+        _run(srv.jwu_project_rules(workspace="home", global_only=True))
+    with pytest.raises(ValueError, match="не найдено"):
+        _run(srv.jwu_rule_edit(common["id"], workspace="home", text="локально", user_approved=True))
+    changed = _run(srv.jwu_rule_edit(common["id"], global_=True, text="для всех", user_approved=True))
+    assert changed["text"] == "для всех"
+    assert "для всех" in _run(srv.jwu_rules(workspace="home", tag="front"))["rules_md"]
+    _run(srv.jwu_rule_rm(common["id"], global_=True, user_approved=True))
+    assert _run(srv.jwu_project_rules(global_only=True))["rules"] == []
+
+
+def test_component_resolution_uses_registered_repo_in_shared_jobs_dir(fresh_server, tmp_path):
+    repo = tmp_path / "component"
+    repo.mkdir()
+    jobs = tmp_path / "jobs"
+    jobs.mkdir()
+    copy = jobs / "checkout"
+
+    def git(*args):
+        subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
+
+    git("init")
+    git("-c", "user.name=Test", "-c", "user.email=test@example.test",
+        "commit", "--allow-empty", "-m", "initial")
+    git("worktree", "add", "-b", "job-test", str(copy))
+    child = copy / "src"
+    child.mkdir()
+    with Store(fresh_server) as store:
+        team = workspaces.create(store, "team")
+        other = workspaces.create(store, "other")
+        workspaces.add_path(store, team, repo, tags=["back", "front"])
+        for ws in (team, other):
+            store.set_workspace_settings(ws.id, {"jobs.dir": str(jobs)})
+        store.use_workspace(team.id)
+        job = store.create_job("", "Рабочая копия")
+        store.register_job_worktree(job.id, str(copy), {"repo": str(repo), "branch": "job-test"})
+    target = _run(srv.jwu_resolve_workspace(str(child)))
+    assert target["workspace"] == "team"
+    assert target["component_path"] == str(repo)
+    assert sorted(target["tags"]) == ["back", "front"]
+    assert _run(srv.jwu_resolve_workspace(str(jobs)))["source"] == "ambiguous"
+    assert _run(srv.jwu_resolve_workspace(str(tmp_path)))["source"] == "unbound"
 
 
 def test_workspace_current_reports_source_and_integrations(fresh_server, tmp_path, monkeypatch):

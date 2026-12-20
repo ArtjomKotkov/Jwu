@@ -126,7 +126,11 @@ def _shared_mcp_check(fn, args, kwargs):
     params.apply_defaults()
     k = params.arguments
     name = fn.__name__
-    if name != "jwu_workspace_create" and "workspace" in k:
+    installation_rules = (
+        (name == "jwu_project_rules" and k.get("global_only"))
+        or (name in ("jwu_rule_add", "jwu_rule_edit", "jwu_rule_rm") and k.get("global_"))
+    )
+    if name != "jwu_workspace_create" and "workspace" in k and not installation_rules:
         ws = _registry().get_workspace_by_slug(k["workspace"] or "")
         if ws is None or ws.archived:
             raise ValueError("Укажите точный slug активного воркспейса")
@@ -2502,7 +2506,7 @@ async def jwu_rules(
     tag: Optional[str] = None,
     workspace: Optional[str] = None,
 ) -> dict:
-    """ПРАВИЛА ВОРКСПЕЙСА целиком: что нельзя делать, как что делается, общая инфа.
+    """Правила установки и воркспейса: что нельзя делать и как работать.
 
     Это знание о проекте, которого нет в коде: запреты (⛔ constraint — обязательны
     к исполнению), инструкции (howto — как поднять стенд, прогнать тесты), соглашения
@@ -2517,8 +2521,9 @@ async def jwu_rules(
                          f"Допустимо: {', '.join(WORKSPACE_RULE_KINDS)}")
     store = _store_only(workspace)
     if kind is not None:
-        rows = store.list_rules(kind=kind, tag=tag)
-        body = "\n".join(f"- #{r.id} {r.title}" + (f"\n      {r.text}" if r.text else "")
+        rows = store.list_rules(kind=kind, tag=tag, include_global=True)
+        body = "\n".join(f"- #{r.id} {'[установка] ' if r.scope == 'global' else ''}{r.title}"
+                         + (f"\n      {r.text}" if r.text else "")
                           for r in rows) or "правил такого типа нет"
         return {"workspace": _resolve(workspace).slug, "kind": kind, "tag": tag,
                 "rules_md": body, "known_tags": store.all_tags(store.workspace_id)}
@@ -2530,6 +2535,14 @@ async def jwu_rules(
     }
 
 
+def _rule_store(workspace: Optional[str], global_: bool) -> Store:
+    if global_:
+        if workspace is not None:
+            raise ValueError("У правила установки не указывайте workspace")
+        return _registry()
+    return _store_only(workspace)
+
+
 @mcp.tool()
 async def jwu_rule_add(
     title: str,
@@ -2538,6 +2551,7 @@ async def jwu_rule_add(
     tag: str = "",
     user_approved: bool = False,
     workspace: Optional[str] = None,
+    global_: bool = False,
 ) -> dict:
     """Записать правило воркспейса — то, что должно пережить эту сессию.
 
@@ -2553,7 +2567,9 @@ async def jwu_rule_add(
 
     title — суть одной строкой (её видно в списках), text — подробности (можно
     многострочные). kind: constraint | howto | info | convention | gotcha.
-    tag — тег папки, если правило только про этот репозиторий; иначе правило общее.
+    tag — тег папки; без него правило действует во всём воркспейсе. Для всех
+    воркспейсов установки передай global_=True, без workspace и тега; явно
+    согласуй область действия вместе с текстом.
     """
     if not user_approved:
         raise ValueError("Правила воркспейса пишутся только с явного «да» пользователя на ЭТУ "
@@ -2562,8 +2578,8 @@ async def jwu_rule_add(
     if kind not in WORKSPACE_RULE_KINDS:
         raise ValueError(f"Недопустимый тип {kind!r}. "
                          f"Допустимо: {', '.join(WORKSPACE_RULE_KINDS)}")
-    store = _store_only(workspace)
-    return store.add_rule(title, text=text, kind=kind, tag=tag).model_dump()
+    store = _rule_store(workspace, global_)
+    return store.add_rule(title, text=text, kind=kind, tag=tag, global_=global_).model_dump()
 
 
 @mcp.tool()
@@ -2575,10 +2591,12 @@ async def jwu_rule_edit(
     tag: Optional[str] = None,
     user_approved: bool = False,
     workspace: Optional[str] = None,
+    global_: bool = False,
 ) -> dict:
     """Изменить правило воркспейса. Передавай только те поля, что меняешь.
 
-    ⛔ ТОЛЬКО с явного «да» пользователя на новую формулировку (user_approved=True).
+    ⛔ ТОЛЬКО с явного «да» пользователя на новую формулировку и область действия.
+    Для установки передай global_=True, без workspace и тега.
     """
     if not user_approved:
         raise ValueError("Правила воркспейса пишутся только с явного «да» пользователя на ЭТУ "
@@ -2587,29 +2605,30 @@ async def jwu_rule_edit(
     if kind is not None and kind not in WORKSPACE_RULE_KINDS:
         raise ValueError(f"Недопустимый тип {kind!r}. "
                          f"Допустимо: {', '.join(WORKSPACE_RULE_KINDS)}")
-    store = _store_only(workspace)
-    if store.get_rule(rule_id) is None:
-        raise ValueError(f"Правило #{rule_id} не найдено в этом воркспейсе")
-    store.update_rule(rule_id, title=title, text=text, kind=kind, tag=tag)
-    return store.get_rule(rule_id).model_dump()
+    store = _rule_store(workspace, global_)
+    if store.get_rule(rule_id, global_=global_) is None:
+        raise ValueError(f"Правило #{rule_id} не найдено в указанной области")
+    store.update_rule(rule_id, title=title, text=text, kind=kind, tag=tag, global_=global_)
+    return store.get_rule(rule_id, global_=global_).model_dump()
 
 
 @mcp.tool()
 async def jwu_rule_rm(rule_id: int, user_approved: bool = False,
-                      workspace: Optional[str] = None) -> dict:
+                      workspace: Optional[str] = None, global_: bool = False) -> dict:
     """Удалить правило воркспейса (правило устарело / больше не действует).
 
     ⛔ ТОЛЬКО с явного «да» пользователя (user_approved=True).
+    Для установки передай global_=True, без workspace.
     """
     if not user_approved:
         raise ValueError("Правила воркспейса пишутся только с явного «да» пользователя на ЭТУ "
                          "формулировку. Покажи ему title и text, спроси «сохранить правило?» и "
                          "вызови снова с user_approved=True. Сам не решай.")
-    store = _store_only(workspace)
-    rule = store.get_rule(rule_id)
+    store = _rule_store(workspace, global_)
+    rule = store.get_rule(rule_id, global_=global_)
     if rule is None:
-        raise ValueError(f"Правило #{rule_id} не найдено в этом воркспейсе")
-    store.delete_rule(rule_id)
+        raise ValueError(f"Правило #{rule_id} не найдено в указанной области")
+    store.delete_rule(rule_id, global_=global_)
     return {"removed": rule.model_dump()}
 
 
@@ -3900,32 +3919,64 @@ async def jwu_addons() -> dict:
 @mcp.tool()
 async def jwu_resolve_workspace(directory: str) -> dict:
     """Определить воркспейс по абсолютному каталогу клиента, без активного воркспейса по умолчанию."""
+    from .core import gitops
+
     path = Path(directory).expanduser()
     if not path.is_absolute() or not path.is_dir():
         return {"source": "invalid_directory"}
     path = path.resolve()
     store = _registry()
     try:
-        hit = ws_mod.workspace_for_path(store, path, strict=True)
-    except ws_mod.WorkspaceError:
+        copy = gitops.registered_component(store, path)
+        if copy:
+            owner, repo = copy
+            hit = ws_mod.workspace_for_path(store, repo, strict=True)
+            if not hit or hit[0].id != owner:
+                return {"source": "ambiguous"}
+            direct = [r for r in store.all_workspace_paths() if path.is_relative_to(r.path)]
+            if direct and max(direct, key=lambda r: len(Path(r.path).parts)).workspace_id != owner:
+                return {"source": "ambiguous"}
+        else:
+            hit = ws_mod.workspace_for_path(store, path, strict=True)
+    except (ws_mod.WorkspaceError, gitops.GitOpError):
         return {"source": "ambiguous"}
     if not hit or hit[0].archived:
         return {"source": "unbound"}
     ws, root = hit
-    tags = [t for row in store.workspace_paths(ws.id) if row.path == root for t in row.tags]
-    return {"source": "cwd", "directory": str(path), "matched_path": root,
-            "workspace": ws.slug, "provider": ws.provider, "tags": tags, "version": _version()}
+    binding = next((row for row in store.workspace_paths(ws.id) if row.path == root), None)
+    result = {"source": "cwd", "directory": str(path), "matched_path": root,
+              "workspace": ws.slug, "provider": ws.provider,
+              "tags": binding.tags if binding else [], "version": _version()}
+    if copy:
+        result["component_path"] = repo
+    elif binding:
+        repo_root = gitinfo.find_repo_root(path)
+        result["component_path"] = str(repo_root) if repo_root and repo_root.is_relative_to(root) else root
+    return result
 
 
 @mcp.tool()
-async def jwu_project_rules(workspace: str, tag: str = "", offset: int = 0) -> dict:
-    """Правила воркспейса и подтверждённого тега порциями; next_offset — следующая страница."""
+async def jwu_project_rules(workspace: Optional[str] = None, tag: str = "", offset: int = 0,
+                            tags: Optional[list[str]] = None, global_only: bool = False) -> dict:
+    """Правила установки, воркспейса и подтверждённых tag или tags; дочитай next_offset.
+
+    До определения воркспейса передай global_only=True без workspace и тегов.
+    """
     if offset < 0:
         raise ValueError("offset должен быть неотрицательным")
-    store = _store_only(workspace)
-    rows = sorted(store.list_rules(tag=tag), key=lambda r: r.id)[offset:offset + 21]
-    return {"workspace": workspace, "tag": tag, "rules": [r.model_dump() for r in rows[:20]],
-            "next_offset": offset + 20 if len(rows) > 20 else None}
+    if (tag and tags is not None) or (global_only and (tag or tags)):
+        raise ValueError("Укажите tag или tags; для правил установки теги не нужны")
+    if not global_only and not workspace:
+        raise ValueError("Укажите воркспейс или global_only=True")
+    store = _rule_store(workspace, global_only)
+    rules = store.list_rules(tag=tag if tags is None else tags, include_global=True,
+                             global_only=global_only)
+    rows = sorted(rules, key=lambda r: (r.scope != "global", r.id))[offset:offset + 21]
+    result = {"workspace": workspace, "tag": tag, "rules": [r.model_dump() for r in rows[:20]],
+              "next_offset": offset + 20 if len(rows) > 20 else None}
+    if tags is not None:
+        result["tags"] = tags
+    return result
 
 
 @mcp.tool()

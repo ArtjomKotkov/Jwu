@@ -9,7 +9,7 @@
 from __future__ import annotations
 
 import re
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, Field, computed_field
 
@@ -1267,6 +1267,7 @@ class WorkspaceRule(BaseModel):
 
     id: int = 0
     workspace_id: int = 0
+    scope: Literal["workspace", "global"] = "workspace"
     kind: str = "info"
     title: str = ""
     text: str = ""

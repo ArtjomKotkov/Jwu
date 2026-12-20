@@ -935,6 +935,34 @@ def test_rule_edit_and_rm(monkeypatch, tmp_path):
     assert runner.invoke(cli.app, ["rule", "show", str(created["id"])]).exit_code == 1
 
 
+def test_global_rules_cli(monkeypatch, tmp_path):
+    db = tmp_path / "state.db"
+    monkeypatch.setattr(cli, "_open_store", lambda: Store(db))
+    with Store(db) as store:
+        legacy = store.add_rule("Старое правило")
+
+    def invoke(*args, **kwargs):
+        return runner.invoke(cli.app, list(args), **kwargs)
+
+    add = ["rule", "add", "Общее правило", "--global", "--json"]
+    declined = invoke(*add)
+    assert declined.exit_code == 1
+    assert json.loads(declined.stdout)["reason"] == "confirm_required"
+    assert json.loads(invoke("rules", "--global", "--json").stdout) == []
+    created = json.loads(invoke(*add, "--yes").stdout)
+    rule_id = str(created["id"])
+    assert created["scope"] == "global"
+    assert json.loads(invoke("rule", "show", rule_id, "--json").stdout) == created
+    assert invoke("rule", "edit", rule_id, "--text", "Неверный контур").exit_code == 1
+    edit = ["rule", "edit", rule_id, "--global", "--text", "Уточнение"]
+    assert invoke(*edit, input="n\n").exit_code == 1
+    assert invoke(*edit, input="y\n").exit_code == 0
+    items = json.loads(invoke("rules", "--tag", "back", "--json").stdout)
+    assert {r["id"] for r in items} == {legacy.id, created["id"]}
+    assert invoke("rule", "rm", rule_id, "--global", "--yes").exit_code == 0
+    assert json.loads(invoke("rules", "--global", "--json").stdout) == []
+
+
 def test_workspace_current_json_carries_rules(monkeypatch, tmp_path):
     """Bash-фолбэк должен давать тот же контекст, что MCP: скиллы ссылаются на оба."""
     from jwu.core import workspaces

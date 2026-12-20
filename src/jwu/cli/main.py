@@ -5704,7 +5704,7 @@ def features(
 
 
 # --------------------------------------------------------------------------- #
-# rules: правила воркспейса
+# rules: правила установки и воркспейса
 # --------------------------------------------------------------------------- #
 
 
@@ -5729,9 +5729,22 @@ def _render_rules(items: list) -> None:
     for r in items:
         label, color = WORKSPACE_RULE_BADGES.get(r.kind, (r.kind, "white"))
         title = r.title + (" [dim]…[/dim]" if r.text else "")
-        table.add_row(str(r.id), f"[{color}]{label}[/{color}]",
-                      r.tag or "[dim]общее[/dim]", title)
+        area = "[dim]установка[/dim]" if r.scope == "global" else r.tag or "[dim]воркспейс[/dim]"
+        table.add_row(str(r.id), f"[{color}]{label}[/{color}]", area, title)
     console.print(table)
+
+
+def _confirm_global_rule(action: str, rule: dict, *, yes: bool, json_out: bool = False) -> None:
+    if yes:
+        return
+    if json_out:
+        _emit_json({"ok": False, "reason": "confirm_required", "scope": "global",
+                    "action": action, "rule": rule})
+        raise typer.Exit(1)
+    console.print(f"{action} правило для всей установки Jwu:\n"
+                  f"{json.dumps(rule, ensure_ascii=False, indent=2)}", markup=False)
+    if not typer.confirm("Подтвердить?", default=False):
+        raise typer.Exit(1)
 
 
 @rule_app.command("add")
@@ -5747,16 +5760,23 @@ def rule_add(
     file: Optional[str] = typer.Option(
         None, "--file", "-f", help="Взять подробности из файла; `-` — из stdin."),
     json_out: bool = typer.Option(False, "--json", help="Вывести JSON."),
+    global_: bool = typer.Option(False, "--global", help="Общее для всех воркспейсов установки."),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Подтверждена точная запись общего правила."),
 ) -> None:
-    """Завести правило воркспейса — то, что агент обязан знать о проекте."""
-    with _store() as store:
-        rule = store.add_rule(title, text=_read_rule_text(text, file) or "",
-                              kind=kind, tag=tag)
+    """Завести правило воркспейса или установки."""
+    body = _read_rule_text(text, file) or ""
+    if global_:
+        if tag.strip():
+            raise typer.BadParameter("Правило установки не может иметь тег", param_hint="--tag")
+        _confirm_global_rule("Добавить", {"title": title, "text": body, "kind": kind},
+                             yes=yes, json_out=json_out)
+    with (_open_store() if global_ else _store()) as store:
+        rule = store.add_rule(title, text=body, kind=kind, tag=tag, global_=global_)
     if json_out:
         _emit_json(rule.model_dump())
         return
     label, color = WORKSPACE_RULE_BADGES.get(rule.kind, (rule.kind, "white"))
-    scope = f" [dim]({rule.tag})[/dim]" if rule.tag else ""
+    scope = " [dim](установка)[/dim]" if global_ else f" [dim]({rule.tag})[/dim]" if rule.tag else ""
     console.print(f"[green]Правило #{rule.id}[/green] [{color}]{label}[/{color}]{scope}  {rule.title}")
 
 
@@ -5769,10 +5789,11 @@ def rule_list(
     tag: Optional[str] = typer.Option(
         None, "--tag", "-t", help="Правила этого тега И общие; пустая строка — только общие."),
     json_out: bool = typer.Option(False, "--json", help="Вывести JSON."),
+    global_: bool = typer.Option(False, "--global", help="Только правила всей установки."),
 ) -> None:
-    """Правила воркспейса."""
-    with _store() as store:
-        items = store.list_rules(kind=kind, tag=tag)
+    """Правила установки и воркспейса."""
+    with (_open_store() if global_ else _store()) as store:
+        items = store.list_rules(kind=kind, tag=tag, include_global=True, global_only=global_)
     if json_out:
         _emit_json([r.model_dump() for r in items])
         return
@@ -5783,10 +5804,13 @@ def rule_list(
 def rule_show(
     rule_id: int = typer.Argument(..., help="ID правила."),
     json_out: bool = typer.Option(False, "--json", help="Вывести JSON."),
+    global_: bool = typer.Option(False, "--global", help="Искать правило установки."),
 ) -> None:
     """Правило целиком, вместе с подробностями."""
-    with _store() as store:
-        rule = store.get_rule(rule_id)
+    with (_open_store() if global_ else _store()) as store:
+        rule = store.get_rule(rule_id, global_=global_)
+        if not global_ and rule is None:
+            rule = store.get_rule(rule_id, global_=True)
     if rule is None:
         err.print(f"[red]Правило #{rule_id} не найдено.[/red]")
         raise typer.Exit(code=1)
@@ -5795,7 +5819,8 @@ def rule_show(
         return
     label, color = WORKSPACE_RULE_BADGES.get(rule.kind, (rule.kind, "white"))
     console.print(f"[bold cyan]#{rule.id}[/bold cyan] [{color}]{label}[/{color}]  {rule.title}")
-    console.print(f"[dim]область:[/dim] {rule.tag or 'весь воркспейс'}   "
+    area = "вся установка" if rule.scope == "global" else rule.tag or "весь воркспейс"
+    console.print(f"[dim]область:[/dim] {area}   "
                   f"[dim]обновлено:[/dim] {fmt_dt(rule.updated_at)}")
     if rule.text:
         console.print(f"\n{rule.text}")
@@ -5813,14 +5838,23 @@ def rule_edit(
     text: Optional[str] = typer.Option(None, "--text", help="Новые подробности."),
     file: Optional[str] = typer.Option(
         None, "--file", "-f", help="Взять подробности из файла; `-` — из stdin."),
+    global_: bool = typer.Option(False, "--global", help="Изменить правило установки."),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Подтверждена точная запись общего правила."),
 ) -> None:
     """Изменить правило."""
-    with _store() as store:
-        if store.get_rule(rule_id) is None:
+    if global_ and tag and tag.strip():
+        raise typer.BadParameter("Правило установки не может иметь тег", param_hint="--tag")
+    fields = {"title": title, "kind": kind, "tag": tag, "text": _read_rule_text(text, file)}
+    with (_open_store() if global_ else _store()) as store:
+        rule = store.get_rule(rule_id, global_=global_)
+        if rule is None:
             err.print(f"[red]Правило #{rule_id} не найдено.[/red]")
             raise typer.Exit(code=1)
-        store.update_rule(rule_id, title=title, kind=kind, tag=tag,
-                          text=_read_rule_text(text, file))
+        if global_:
+            preview = rule.model_dump(include={"id", "title", "text", "kind"})
+            preview.update({k: v for k, v in fields.items() if v is not None})
+            _confirm_global_rule("Изменить", preview, yes=yes)
+        store.update_rule(rule_id, global_=global_, **fields)
     console.print(f"[green]Правило #{rule_id} обновлено.[/green]")
 
 
@@ -5828,16 +5862,20 @@ def rule_edit(
 def rule_rm(
     rule_id: int = typer.Argument(..., help="ID правила."),
     yes: bool = typer.Option(False, "--yes", "-y", help="Без подтверждения."),
+    global_: bool = typer.Option(False, "--global", help="Удалить правило установки."),
 ) -> None:
     """Удалить правило."""
-    with _store() as store:
-        rule = store.get_rule(rule_id)
+    with (_open_store() if global_ else _store()) as store:
+        rule = store.get_rule(rule_id, global_=global_)
         if rule is None:
             err.print(f"[red]Правило #{rule_id} не найдено.[/red]")
             raise typer.Exit(code=1)
-        if not yes and not typer.confirm(f"Удалить правило «{rule.title}»?", default=False):
+        if global_:
+            _confirm_global_rule("Удалить", rule.model_dump(include={"id", "title", "text", "kind"}),
+                                 yes=yes)
+        elif not yes and not typer.confirm(f"Удалить правило «{rule.title}»?", default=False):
             raise typer.Exit(code=1)
-        store.delete_rule(rule_id)
+        store.delete_rule(rule_id, global_=global_)
     console.print(f"[red]Правило #{rule_id}[/red] удалено")
 
 
@@ -5849,9 +5887,10 @@ def rules(
     ),
     tag: Optional[str] = typer.Option(None, "--tag", "-t", help="Правила тега И общие."),
     json_out: bool = typer.Option(False, "--json", help="Вывести JSON."),
+    global_: bool = typer.Option(False, "--global", help="Только правила всей установки."),
 ) -> None:
-    """Правила воркспейса (алиас `jwu rule list`)."""
-    rule_list(kind=kind, tag=tag, json_out=json_out)
+    """Правила установки и воркспейса (алиас `jwu rule list`)."""
+    rule_list(kind=kind, tag=tag, json_out=json_out, global_=global_)
 
 
 # --------------------------------------------------------------------------- #

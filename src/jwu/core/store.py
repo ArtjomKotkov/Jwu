@@ -62,6 +62,8 @@ class JobWorktreeRemoval:
 # Воркспейс, в который уезжают данные, накопленные до появления воркспейсов.
 DEFAULT_WORKSPACE_SLUG = "work"
 DEFAULT_WORKSPACE_NAME = "Работа"
+# Positive IDs belong to workspaces; 0 belongs to the legacy workspace migration.
+GLOBAL_RULE_WORKSPACE_ID = -1
 
 # Таблицы, скоупнутые по воркспейсу (у каждой есть колонка workspace_id).
 WORKSPACE_SCOPED_TABLES = (
@@ -2206,6 +2208,7 @@ class Store:
     def _rule_from_row(row) -> WorkspaceRule:
         return WorkspaceRule(
             id=row["id"], workspace_id=row["workspace_id"], kind=row["kind"],
+            scope="global" if row["workspace_id"] == GLOBAL_RULE_WORKSPACE_ID else "workspace",
             title=row["title"], text=row["text"], tag=row["tag"],
             created_at=row["created_at"], updated_at=row["updated_at"],
         )
@@ -2220,40 +2223,64 @@ class Store:
         return kind
 
     def add_rule(self, title: str, *, text: str = "", kind: str = "info",
-                 tag: str = "") -> WorkspaceRule:
-        """Завести правило контура. ``tag`` пустой — правило общее для воркспейса."""
+                 tag: str = "", global_: bool = False) -> WorkspaceRule:
+        """Завести правило контура или всей установки."""
         self._check_rule_kind(kind)
         ts = _now()
+        tag = tag.strip()
+        if global_ and tag:
+            raise ValueError("Правило установки не может иметь тег")
+        workspace_id = self._rule_workspace_id(global_)
+        if global_:
+            with self.conn:
+                self.conn.execute(
+                    "INSERT INTO workspace_rules"
+                    " (workspace_id, kind, title, text, tag, created_at, updated_at)"
+                    " SELECT ?, ?, ?, ?, '', ?, ? WHERE NOT EXISTS ("
+                    " SELECT 1 FROM workspace_rules WHERE workspace_id = ? AND kind = ?"
+                    " AND title = ? AND text = ?)",
+                    (workspace_id, kind, title, text, ts, ts, workspace_id, kind, title, text),
+                )
+                row = self.conn.execute(
+                    "SELECT * FROM workspace_rules WHERE workspace_id = ? AND kind = ?"
+                    " AND title = ? AND text = ? ORDER BY id LIMIT 1",
+                    (workspace_id, kind, title, text),
+                ).fetchone()
+            return self._rule_from_row(row)
         cur = self.conn.execute(
             "INSERT INTO workspace_rules"
             " (workspace_id, kind, title, text, tag, created_at, updated_at)"
             " VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (self.workspace_id, kind, title, text, tag.strip(), ts, ts),
+            (workspace_id, kind, title, text, tag, ts, ts),
         )
         self.conn.commit()
         return WorkspaceRule(
-            id=int(cur.lastrowid), workspace_id=self.workspace_id, kind=kind,
-            title=title, text=text, tag=tag.strip(), created_at=ts, updated_at=ts,
+            id=int(cur.lastrowid), workspace_id=workspace_id, kind=kind,
+            title=title, text=text, tag=tag, created_at=ts, updated_at=ts,
         )
 
+    def _rule_workspace_id(self, global_: bool) -> int:
+        return GLOBAL_RULE_WORKSPACE_ID if global_ else self.workspace_id
+
     def list_rules(self, *, kind: str | None = None,
-                   tag: str | None = None) -> list[WorkspaceRule]:
+                   tag: str | list[str] | None = None, include_global: bool = False,
+                   global_only: bool = False) -> list[WorkspaceRule]:
         """Правила контура. ``tag=""`` — только общие, ``tag="x"`` — общие И правила тега.
 
         Правила тега без общих не отдаём намеренно: общие действуют везде, и выдача
         «только по тегу» подталкивала бы агента считать, что кроме них ничего нет.
         """
-        conds, params = ["workspace_id = ?"], [self.workspace_id]
+        if include_global and not global_only:
+            conds, params = ["workspace_id IN (?, ?)"], [GLOBAL_RULE_WORKSPACE_ID, self.workspace_id]
+        else:
+            conds, params = ["workspace_id = ?"], [self._rule_workspace_id(global_only)]
         if kind is not None:
             conds.append("kind = ?")
             params.append(self._check_rule_kind(kind))
         if tag is not None:
-            tag = tag.strip()
-            if tag:
-                conds.append("(tag = '' OR tag = ?)")
-                params.append(tag)
-            else:
-                conds.append("tag = ''")
+            tags = sorted({"", *(t.strip() for t in ([tag] if isinstance(tag, str) else tag))})
+            conds.append(f"tag IN ({', '.join('?' for _ in tags)})")
+            params.extend(tags)
         rows = self.conn.execute(
             f"SELECT * FROM workspace_rules WHERE {' AND '.join(conds)}"
             " ORDER BY tag, kind, id",
@@ -2261,14 +2288,14 @@ class Store:
         ).fetchall()
         return [self._rule_from_row(r) for r in rows]
 
-    def get_rule(self, rule_id: int) -> WorkspaceRule | None:
+    def get_rule(self, rule_id: int, *, global_: bool = False) -> WorkspaceRule | None:
         row = self.conn.execute(
             "SELECT * FROM workspace_rules WHERE id = ? AND workspace_id = ?",
-            (rule_id, self.workspace_id),
+            (rule_id, self._rule_workspace_id(global_)),
         ).fetchone()
         return self._rule_from_row(row) if row else None
 
-    def update_rule(self, rule_id: int, **fields) -> None:
+    def update_rule(self, rule_id: int, *, global_: bool = False, **fields) -> None:
         allowed = {"kind", "title", "text", "tag"}
         sets, params = [], []
         for key, value in fields.items():
@@ -2278,22 +2305,24 @@ class Store:
                 continue
             if key == "kind":
                 self._check_rule_kind(value)
+            if key == "tag" and global_ and value.strip():
+                raise ValueError("Правило установки не может иметь тег")
             sets.append(f"{key} = ?")
             params.append(value.strip() if key == "tag" else value)
         if not sets:
             return
         sets.append("updated_at = ?")
-        params.extend([_now(), rule_id, self.workspace_id])
+        params.extend([_now(), rule_id, self._rule_workspace_id(global_)])
         self.conn.execute(
             f"UPDATE workspace_rules SET {', '.join(sets)} WHERE id = ? AND workspace_id = ?",
             params,
         )
         self.conn.commit()
 
-    def delete_rule(self, rule_id: int) -> None:
+    def delete_rule(self, rule_id: int, *, global_: bool = False) -> None:
         self.conn.execute(
             "DELETE FROM workspace_rules WHERE id = ? AND workspace_id = ?",
-            (rule_id, self.workspace_id),
+            (rule_id, self._rule_workspace_id(global_)),
         )
         self.conn.commit()
 
@@ -2308,7 +2337,7 @@ class Store:
         Общие правила выводятся целиком; правила с тегами — только заголовками, а с
         ``tag`` целиком выводится ещё и запрошенный тег (см. jwu_rules).
         """
-        rules = self.list_rules()
+        rules = self.list_rules(include_global=True)
         if not rules:
             return ""
         tag = (tag or "").strip()
@@ -2322,13 +2351,21 @@ class Store:
                 return f"{head}\n{body}"
             return head
 
-        out = ["### Правила воркспейса", ""]
-        general = [r for r in rules if not r.tag]
+        out = []
+        installation = [r for r in rules if r.scope == "global"]
+        if installation:
+            out += ["### Правила установки", ""]
+            out += [block(r, full=True) for r in installation]
+            out.append("")
+        local = [r for r in rules if r.scope == "workspace"]
+        if local:
+            out += ["### Правила воркспейса", ""]
+        general = [r for r in local if not r.tag]
         if general:
             out.append("**Общие** — действуют во всех папках контура:")
             out += [block(r, full=True) for r in general]
             out.append("")
-        scoped = [r for r in rules if r.tag]
+        scoped = [r for r in local if r.tag]
         if tag:
             here = [r for r in scoped if r.tag == tag]
             if here:
