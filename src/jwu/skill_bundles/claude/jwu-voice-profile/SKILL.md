@@ -5,9 +5,8 @@ description: Use when the user wants their writing voice analysed and saved into
 
 # jwu: анализ голоса в профиль
 
-> **Сначала правила воркспейса.** Проверенной привязки проекта и его правил нет в контексте
-> этой сессии (новая сессия, `/clear`, компакт) — сначала пройди **jwu-session-init**. Без правил
-> воркспейса не действуй: запреты (⛔) в них обязательны.
+При прямом и связанном вызове пройди **jwu-session-init** только при отсутствии актуальной привязки и правил цели.
+Если они уже есть, не открывай инит повторно. При необходимости прочитай только нужный раздел `../jwu-session-init/references/jwu-workflow.md` (исходник: `../../jwu-workflow.md`).
 
 ## Overview
 
@@ -20,15 +19,15 @@ description: Use when the user wants their writing voice analysed and saved into
 
 Наружу ничего не пишется. Профиль — локальный файл, сохраняется только после «да».
 
-> **MCP-first.** `jwu_voice_profile`, `jwu_voice_examples`, `jwu_voice_analysis_save`,
+> **MCP-first.** `jwu_voice_profile_read`, `jwu_voice_examples`, `jwu_voice_analysis_save`,
 > `jwu_voice_collect`. Bash-фолбэк: `jwu voice show --json`,
 > `jwu voice examples <канал> --limit 40 --json`, `jwu voice analysis -f <файл> --channels a,b`,
 > `jwu voice collect`.
 
 ## Шаги
 
-1. **Что есть.** `jwu_voice_profile()` → `corpus` (сколько текстов по каналам),
-   `analysis` (есть ли, когда, по каким каналам), `profile_md` (ручные правила — их не
+1. **Что есть.** `jwu_voice_profile_read(workspace=SLUG)` → `corpus` (сколько текстов по каналам),
+   `exists` (наличие профиля), `profile_md` (ручные правила — их не
    противоречь). Корпус пустой или старый — предложи `jwu_voice_collect()` (читает
    Bitbucket/Jira/git, долго) и дождись согласия.
 2. **Тексты по каналам.** Для каждого канала, где текстов ≥ 5:

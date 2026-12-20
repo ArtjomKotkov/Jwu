@@ -3,6 +3,9 @@ name: jwu-close-job
 description: Use when a jwu «работа (job)» has reached its goal and should be closed — the task is done, the conflict is fixed, the red build is green, PR review changes are pushed — or when the user says «закрывай работу», «закругляемся по задаче», «готово, закрой», «/jwu-close-job [#id|KEY]»; also to evaluate a separate deletion request («удали работу»). Writes the summary (one plain line of what was done — used by time tracking), checks nothing unpushed is lost, checks what happens to its resources, saves the handoff note and marks the job done. Requires explicit consent to the exact local data losses before deleting a job worktree.
 ---
 
+При прямом и связанном вызове пройди **jwu-session-init** только при отсутствии актуальной привязки и правил цели.
+Если они уже есть, не открывай инит повторно. При необходимости прочитай только нужный раздел `../jwu-session-init/references/jwu-workflow.md` (исходник: `../../jwu-workflow.md`).
+
 # jwu: закрыть работу (job)
 
 «Закрой» — поставь статус `done` и покажи оставшиеся ресурсы. Закрытие ничего физически не убирает. Фактическая уборка — только по отдельному явному запросу «и убери» и после подтверждения статуса `done`; затем выполни сверку реестра.

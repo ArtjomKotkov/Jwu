@@ -30,6 +30,35 @@ def names(root: Path):
     return {p.parent.name for p in root.glob("*/SKILL.md")}
 
 
+@pytest.mark.parametrize("target", ["claude", "cursor", "codex"])
+def test_direct_and_linked_workflow_boundaries(tmp_path, core_bundles_only, target):
+    install_skills(tmp_path, target=target)
+    init = tmp_path / "jwu-session-init"
+    workflow = init / "references/jwu-workflow.md"
+    shared = workflow.read_text()
+    for name, guard in {
+        "task-comment": "client_facing=True",
+        "track-time": "jwu_worklog_zone(workspace=SLUG)",
+        "commit-message": "технический черновик",
+        "review-pr": "jwu_job_reviewer",
+        "review-queue": "reviewer_agent",
+        "job-review": "jwu_job_reviewer",
+        "cleanup": "jwu_sweep(apply=False",
+        "close-job": "cleanup=False",
+        "continue-job": "jwu_job_resources",
+    }.items():
+        skill = tmp_path / f"jwu-{name}" / "SKILL.md"
+        body = skill.read_text()
+        assert guard in body, name
+        ref = "../jwu-session-init/references/jwu-workflow.md"
+        assert ref in body and (skill.parent / ref).samefile(workflow), name
+    for guard in ("точный текст, получателя и видимость", "не повторяй полный проход",
+                  "наличие браузера", "отдельного согласия на них", "зоне трекера"):
+        assert guard in shared.lower()
+    for name in ("start-job", "todo"):
+        assert "jwu_query" in (tmp_path / f"jwu-{name}/SKILL.md").read_text()
+
+
 def test_removed_install_target_is_rejected_without_writes(client_homes):
     result = CliRunner().invoke(app, ["install", "--for", "jwu-hermes"])
     assert result.exit_code == 2, result.output
@@ -68,7 +97,13 @@ def test_exact_bundle_resources_and_installed_file_contents(tmp_path, core_bundl
     dest = tmp_path / "skills"
     assert {name for name, _ in install_skills(dest, target=target)} == EXPECTED_SKILLS
     installed_files = {p.relative_to(dest).as_posix(): p for p in dest.rglob("*") if p.is_file()}
-    assert set(installed_files) == expected_files
+    workflow = "jwu-session-init/references/jwu-workflow.md"
+    assert set(installed_files) == expected_files | {workflow}
+    shared = bundle.parent / "jwu-workflow.md"
+    assert installed_files[workflow].read_bytes() == shared.read_bytes()
+    init = installed_files["jwu-session-init/SKILL.md"].read_text()
+    assert "references/jwu-workflow.md" in init
+    assert "jwu_project_rules(workspace=SLUG, tags=[...])" in init
     for rel, source in source_files.items():
         assert installed_files[rel].read_bytes() == source.read_bytes(), rel
         if source.name == "SKILL.md":
@@ -79,6 +114,38 @@ def test_exact_bundle_resources_and_installed_file_contents(tmp_path, core_bundl
     for name in ("jwu-orchestrator", "jwu-session-init", "jwu-close-job", "jwu-review-queue"):
         body = source_files[f"{name}/SKILL.md"].read_text()
         assert not any(token in body for token in ("session_mailbox", "archive_worker", "worker_relay.py"))
+
+
+@pytest.mark.parametrize("target", ["claude", "cursor", "codex"])
+def test_shared_workflow_is_independent_of_local_installation(tmp_path, monkeypatch, core_bundles_only, target):
+    from jwu.core import workspaces
+    from jwu.core.store import Store
+
+    rules = []
+    for slug in ("synthetic-north", "synthetic-south"):
+        root = tmp_path / slug
+        root.mkdir()
+        monkeypatch.setenv("HOME", str(root))
+        monkeypatch.setenv("JWU_DB_PATH", str(root / "state.db"))
+        with Store(root / "state.db") as store:
+            ws = workspaces.create(store, slug)
+            store.use_workspace(ws.id)
+            store.add_rule(slug, global_=True)
+            store.add_rule(f"{slug}-local")
+        dest = root / "skills"
+        install_skills(dest, target=target)
+        text = (dest / "jwu-session-init/references/jwu-workflow.md").read_text()
+        assert slug not in text and str(root) not in text
+        rules.append(text)
+    assert rules[0] == rules[1]
+    assert not re.search(
+        r"(?i)https?://|[\w.+-]+@[\w.-]+\.[a-z]{2,}|(?:/Users/|/home/|~/|[a-z]:\\)"
+        r"|\b(?:[a-z0-9-]+\.)+[a-z]{2,}\b|\b(?:\d{1,3}\.){3}\d{1,3}\b"
+        r"|\b[a-z0-9_.-]+/[a-z0-9_.-]+\b"
+        r"|(?:\bses_[a-z0-9]+|\b(?:PLAN|[A-Z]{2,12})-\d+\b|#\d+\b|\b[0-9a-f]{12,40}\b)"
+        r"|\b(?:ghp_|sk-|xox[baprs]-)[\w-]+",
+        rules[0],
+    )
 
 
 @pytest.mark.parametrize("target", ["claude", "cursor", "codex"])

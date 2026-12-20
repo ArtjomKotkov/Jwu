@@ -113,6 +113,8 @@ def install_skills(dest: Path, *, target: str = "claude") -> list[tuple[str, str
         raise FileNotFoundError(f"Пакет скиллов {target} пуст")
     files = [(source, path) for entry in entries
              for source, path in _skill_files(entry, dest / entry.name)]
+    shared = resources.files("jwu") / "skill_bundles" / "jwu-workflow.md"
+    files.append((shared, dest / "jwu-session-init" / "references" / shared.name))
     results = [(entry.name, "обновлён" if (dest / entry.name / "SKILL.md").exists()
                 else "добавлен") for entry in entries]
     for source, path in files:

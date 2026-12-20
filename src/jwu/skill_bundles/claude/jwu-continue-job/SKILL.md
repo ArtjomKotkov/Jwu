@@ -3,6 +3,9 @@ name: jwu-continue-job
 description: Use when continuing an existing jwu «работа (job)» — an open one whose state is not in the current context (new session, after /clear or compaction, returning later) or REOPENING a closed one (вернули с тестов, ревьюер снова написал, сборка опять красная): «продолжим работу по …», «на чём остановились», «что по PROJ-124», «переоткрой работу», «вернули задачу — продолжаем», «/jwu-continue-job [KEY|#id]». Restores state from the job log and handoff, checks the agreed plan and tests before restoring worktrees or a stand, then resumes the first unfinished step. New goal → jwu-start-job; goal done → jwu-close-job.
 ---
 
+При прямом и связанном вызове пройди **jwu-session-init** только при отсутствии актуальной привязки и правил цели.
+Если они уже есть, не открывай инит повторно. При необходимости прочитай только нужный раздел `../jwu-session-init/references/jwu-workflow.md` (исходник: `../../jwu-workflow.md`).
+
 # jwu: продолжить или переоткрыть работу (job)
 
 При возобновлении, перед тестами и коммитом пройди раздел «Сверка рабочей копии и результата» в **jwu-session-init**.
