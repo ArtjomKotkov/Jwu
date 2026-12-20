@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+from contextlib import closing, contextmanager
+import sqlite3
 from typing import TYPE_CHECKING, Iterator, Optional
 
 if TYPE_CHECKING:
@@ -25,6 +27,34 @@ def mcp_store(workspace: Optional[str] = None) -> "Store":
     from .mcp_server import _store_only
 
     return _store_only(workspace)
+
+
+@contextmanager
+def mcp_read_config(workspace: str) -> Iterator["Config"]:
+    """Прочитать конфиг явного воркспейса без миграций, отметок сессии и записи в БД."""
+    from .core.config import db_path
+    from .core.store import Store
+    from .core.workspaces import config_for_workspace
+
+    class ReadSettings:
+        workspace_settings = Store.workspace_settings
+        get_workspace_secret = Store.get_workspace_secret
+
+        def __init__(self, conn: sqlite3.Connection) -> None:
+            self.conn = conn
+
+    with closing(sqlite3.connect(db_path().resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only=ON")
+        conn.execute("BEGIN")
+        row = conn.execute(
+            "SELECT id FROM workspaces WHERE slug=? AND archived=0", (workspace,)
+        ).fetchone()
+        if row is None:
+            raise ValueError("Нужен точный slug активного воркспейса")
+        from types import SimpleNamespace
+
+        yield config_for_workspace(ReadSettings(conn), SimpleNamespace(id=row["id"]))
 
 
 def bot_senders(store: "Store") -> Iterator[tuple["Workspace", "Config", object, str]]:

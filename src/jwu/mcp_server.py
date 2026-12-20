@@ -74,8 +74,13 @@ mcp = FastMCP("jwu", instructions=(
     "и точного выбора «Закоммитить и запушить». Согласие на коммит не разрешает пуш. Не git push. "
     "Тесты, сборки и прочие долгие прогоны — "
     "в фоне с таймаутом и под наблюдением: 5 минут без нового вывода — зависание, останови и разбери. "
-    "Несколько чтений подряд или выжимка из большого ответа — одним скриптом jwu_query (методы — "
-    "jwu_query_help): в контекст придёт только итог."))
+    + (
+        "Используй только инструменты, доступные в каталоге харнесса. Для общего процесса "
+        "определи воркспейс через jwu_resolve_workspace по фактической папке чата."
+        if os.environ.get("JWU_MCP_SHARED") == "1"
+        else "Если jwu_query и jwu_query_help доступны в каталоге харнесса, "
+             "можно использовать их для объединения чтений и сокращения вывода."
+    )))
 
 _mcp_tool = mcp.tool
 
@@ -87,6 +92,8 @@ def _settled_tool(*args, **kwargs):
     без этого держала блокировку БД до конца сессии — демон и другие сессии получали
     «database is locked». Вызов прошёл — недописанное дописываем, упал — откатываем.
     """
+    annotations = kwargs.get("annotations")
+    read_only = getattr(annotations, "readOnlyHint", False) is True
     register = _mcp_tool(*args, **kwargs)
 
     def wrap(fn):
@@ -96,16 +103,55 @@ def _settled_tool(*args, **kwargs):
             started = time.monotonic()
             result = None
             try:
+                if not read_only and os.environ.get("JWU_MCP_SHARED") == "1":
+                    _shared_mcp_check(fn, a, kw)
                 result = await fn(*a, **kw)
                 ok = True
                 return result
             finally:
                 Store.settle_all(ok)
-                _measure(fn.__name__, kw, result, ok, started)
+                if not read_only:
+                    _measure(fn.__name__, kw, result, ok, started)
 
         return register(tool)
 
     return wrap
+
+
+def _shared_mcp_check(fn, args, kwargs):
+    """Safety checks for clients sharing one server across workspaces and chats."""
+    import inspect
+
+    params = inspect.signature(fn).bind(*args, **kwargs)
+    params.apply_defaults()
+    k = params.arguments
+    name = fn.__name__
+    if name != "jwu_workspace_create" and "workspace" in k:
+        ws = _registry().get_workspace_by_slug(k["workspace"] or "")
+        if ws is None or ws.archived:
+            raise ValueError("Укажите точный slug активного воркспейса")
+    if name.startswith("jwu_git_") and "path" in k:
+        by_job = name == "jwu_git_push" and k.get("job_id") and not k["path"]
+        if not by_job and not Path(k["path"] or "").is_absolute():
+            raise ValueError("Нужен абсолютный путь к репозиторию")
+    if name == "jwu_git_commit" and (not k["files"] or not k["user_approved"]):
+        raise ValueError("Подтвердите точные файлы и сообщение коммита")
+    if name == "jwu_git_push" and (k["force"] or not (k["dry_run"] or k["user_approved"])):
+        raise ValueError("Нужно превью и согласие на обычный push без force")
+    if name == "jwu_git_commit_push" and not k["dry_run"] and (
+        not k["expected_plan"] or k["approval"] != "commit_and_push"
+    ):
+        raise ValueError("Нужен подтверждённый общий план commit + push")
+    if name == "jwu_git_worktree_remove" and (
+        not k["job_id"] or not k["resource_id"] or k["delete_branch"]
+        or (k["user_approved"] and not k["preview_token"])
+    ):
+        raise ValueError("Нужны job_id, resource_id, delete_branch=false и точное превью для удаления")
+    if name == "jwu_job_close" and k["cleanup"]:
+        raise ValueError("Уборка ресурсов подтверждается отдельно; закройте работу с cleanup=false")
+    if name in ("jwu_todo", "jwu_todo_refresh", "jwu_todo_take", "jwu_duty_question_take",
+                "jwu_reportbot_draft", "jwu_reportbot_send") and _request_session_name() is None:
+        raise ValueError("Для общего MCP нужны метаданные чата")
 
 
 def _measure(name: str, kwargs: dict, result, ok: bool, started: float) -> None:
@@ -116,7 +162,7 @@ def _measure(name: str, kwargs: dict, result, ok: bool, started: float) -> None:
         chars = len(json.dumps(result, ensure_ascii=False, default=str)) if result is not None else 0
         ws = (result.get("workspace") if isinstance(result, dict) else "") or kwargs.get("workspace") or ""
         inner = result.get("calls") if name == "jwu_query" and isinstance(result, dict) else None
-        toolstats.record(name, session=_SESSION_NAME or f"pid:{os.getpid()}", workspace=str(ws),
+        toolstats.record(name, session=_request_session_name() or _SESSION_NAME or f"pid:{os.getpid()}", workspace=str(ws),
                          ms=int((time.monotonic() - started) * 1000), chars=chars, ok=ok,
                          inner_calls=len(inner or []), raw_chars=sum(c.get("chars", 0) for c in inner or []))
         toolstats.start_flusher(lambda: Store(str(db_path())))
@@ -189,8 +235,9 @@ def _store_only(workspace: Optional[str] = None) -> Store:
     store = _stores.get(ws.id)
     if store is None:
         store = _stores[ws.id] = Store(str(db_path()), ws.id)
-        try:   # сессия видна на доске с первого вызова jwu, а не только после /jwu-todo
-            _session_name(store)
+        try:   # прежняя регистрация для отдельного MCP-процесса на сессию
+            if _request_session_name() is None:
+                _session_name(store)
         except Exception:  # noqa: BLE001
             pass
     return store
@@ -3187,14 +3234,40 @@ async def jwu_job_ports(job_id: int, names: list[str], workspace: Optional[str] 
     return _stamp({"ports": ports, "docker": jobspace.docker_names(job)}, _resolve(workspace))
 
 
-# Имя для доски и статистики живёт в процессе. В общем MCP оно не идентифицирует клиента.
+# Запасное имя только для харнессов с отдельным MCP-процессом на чат.
 _SESSION_NAME = ""
+
+
+def _request_session_name() -> str | None:
+    """Имя из метаданных запроса общего MCP. ID должен подставлять харнесс."""
+    import hashlib
+    import re
+
+    try:
+        meta = mcp.get_context().request_context.meta
+    except (ValueError, LookupError):
+        return None
+    fields = meta.model_dump() if meta is not None else {}
+    for key, prefix in (("ai.opencode/sessionID", "oc"), ("jwu/sessionID", "mcp")):
+        if key not in fields:
+            continue
+        value = fields[key]
+        if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,160}", value):
+            raise ValueError("Некорректный ID сессии MCP")
+        return prefix + "-" + hashlib.sha256(value.encode()).hexdigest()[:24]
+    return None
 
 
 def _session_name(store: "Store", explicit: str = "") -> str:
     global _SESSION_NAME
     from .core import todo as todo_mod
 
+    caller = _request_session_name()
+    if caller is not None:
+        if explicit.strip() and explicit.strip() != caller:
+            raise ValueError("Нельзя использовать имя другого чата")
+        todo_mod.heartbeat(store, caller, pid=os.getpid(), cwd=str(Path.cwd()))
+        return caller
     if explicit.strip():
         _SESSION_NAME = explicit.strip()
     if not _SESSION_NAME:   # воркер оркестратора: имя на доске = имя сессии для сообщений
@@ -3252,10 +3325,26 @@ async def jwu_todo(session: str = "", refresh: Optional[bool] = None,
     так что jwu_todo_take(numbers) берёт ровно то, что показано. markdown — готовый вывод:
     показывай его КАК ЕСТЬ — с приоритетом и статусом у каждого пункта и в этом порядке
     (в работе выше не начатого, дальше по приоритету); не переписывай и не сокращай.
-    refresh: None — обновить сам, если синку больше 30 мин; True — обновить сейчас (пользователь
+    В общем MCP с ID чата имя берётся из запроса, refresh=False по умолчанию. Обновить —
+    отдельным jwu_todo_refresh. В отдельном процессе refresh=None — обновить сам, если синку
+    больше 30 мин; True — обновить сейчас (пользователь
     попросил «обнови», «свежее», «сходи в сеть»); False — только кеш. Обновление — синк через
     демон (один на все сессии, до нескольких минут), без демона — синк этого контура.
     """
+    if _request_session_name() is not None:
+        if refresh is True:
+            raise ValueError("Для синхронизации доски используйте jwu_todo_refresh")
+        refresh = False
+    return await _todo(session, refresh, workspace)
+
+
+@mcp.tool()
+async def jwu_todo_refresh(workspace: str) -> dict:
+    """Обновить кеш доски и показать результат. Только по явной просьбе о синхронизации."""
+    return await _todo("", True, workspace)
+
+
+async def _todo(session: str, refresh: Optional[bool], workspace: Optional[str]) -> dict:
     from .core import jobspace
     from .core import todo as todo_mod
     from .core.service import _read_identity
@@ -3329,6 +3418,11 @@ async def jwu_todo_take(numbers: Optional[list[int]] = None, group: str = "", se
 
     if group and group not in todo_mod.groups():
         raise ValueError(f"group: {', '.join(todo_mod.groups())}")
+    if _request_session_name() is not None:
+        if for_worker.strip():
+            raise ValueError("В общем MCP можно брать только для своего чата")
+        if group or not numbers or len(numbers) != len(keys or []) or not all(k.strip() for k in keys):
+            raise ValueError("Передайте пары numbers и keys из снимка своего чата")
     store = _store_only(workspace)
     caller = _session_name(store, session)
     session = for_worker.strip() or caller
@@ -3801,6 +3895,118 @@ async def jwu_addons() -> dict:
     from .core import addons
 
     return {"addons": addons.describe()}
+
+
+@mcp.tool()
+async def jwu_resolve_workspace(directory: str) -> dict:
+    """Определить воркспейс по абсолютному каталогу клиента, без активного воркспейса по умолчанию."""
+    path = Path(directory).expanduser()
+    if not path.is_absolute() or not path.is_dir():
+        return {"source": "invalid_directory"}
+    path = path.resolve()
+    store = _registry()
+    try:
+        hit = ws_mod.workspace_for_path(store, path, strict=True)
+    except ws_mod.WorkspaceError:
+        return {"source": "ambiguous"}
+    if not hit or hit[0].archived:
+        return {"source": "unbound"}
+    ws, root = hit
+    tags = [t for row in store.workspace_paths(ws.id) if row.path == root for t in row.tags]
+    return {"source": "cwd", "directory": str(path), "matched_path": root,
+            "workspace": ws.slug, "provider": ws.provider, "tags": tags, "version": _version()}
+
+
+@mcp.tool()
+async def jwu_project_rules(workspace: str, tag: str = "", offset: int = 0) -> dict:
+    """Правила воркспейса и подтверждённого тега порциями; next_offset — следующая страница."""
+    if offset < 0:
+        raise ValueError("offset должен быть неотрицательным")
+    store = _store_only(workspace)
+    rows = sorted(store.list_rules(tag=tag), key=lambda r: r.id)[offset:offset + 21]
+    return {"workspace": workspace, "tag": tag, "rules": [r.model_dump() for r in rows[:20]],
+            "next_offset": offset + 20 if len(rows) > 20 else None}
+
+
+@mcp.tool()
+async def jwu_worklog_zone(workspace: str) -> dict:
+    """Прочитать часовой пояс трекинга, ничего не менять."""
+    return await jwu_worklog_timezone(workspace=workspace)
+
+
+@mcp.tool()
+async def jwu_worklog_preview(workspace: str, items: list[dict], start: str, on: str, tz: str) -> dict:
+    """Построить превью цепочки ворклогов без записи."""
+    return await jwu_worklog_chain(items, start, on=on, tz=tz, workspace=workspace, dry_run=True)
+
+
+@mcp.tool()
+async def jwu_attachments_list(workspace: str, key: str) -> dict:
+    """Перечислить вложения задачи без скачивания."""
+    return await jwu_attachments(key=key, workspace=workspace, download=False)
+
+
+@mcp.tool()
+async def jwu_pr_attachments_list(workspace: str, pr_id: int, project: str = "", repo: str = "") -> dict:
+    """Перечислить вложения PR без скачивания."""
+    return await jwu_pr_attachments(pr_id=pr_id, project=project, repo=repo, workspace=workspace, download=False)
+
+
+@mcp.tool()
+async def jwu_job_handoff_preview(workspace: str, job_id: int, offline: bool = False) -> dict:
+    """Черновик передачи работы без сохранения заметок."""
+    return await jwu_job_handoff(job_id=job_id, offline=offline, workspace=workspace, save=False)
+
+
+@mcp.tool()
+async def jwu_job_reconcile_preview(workspace: str, job_id: int, resource_ids: list[int]) -> dict:
+    """Превью сверки ресурсов работы без записи."""
+    return await jwu_job_reconcile(job_id=job_id, resource_ids=resource_ids, workspace=workspace, dry_run=True)
+
+
+@mcp.tool()
+async def jwu_sweep_preview(workspace: str) -> dict:
+    """Инвентаризация ресурсов без уборки."""
+    return await jwu_sweep(workspace=workspace, apply=False)
+
+
+@mcp.tool()
+async def jwu_voice_profile_read(workspace: str) -> dict:
+    """Прочитать существующий профиль без создания файла."""
+    from .core import voice
+
+    store = _store_only(workspace)
+    slug = _resolve(workspace).slug
+    path = voice.profile_path(slug)
+    if path.is_symlink() or path.parent.is_symlink():
+        raise ValueError("Путь профиля не должен быть символической ссылкой")
+    exists = path.is_file()
+    return {"exists": exists, "profile_md": path.read_text(encoding="utf-8") if exists else "",
+            "profile_path": str(path), "corpus": voice.corpus_stats(slug),
+            "agent": store.workspace_settings(store.workspace_id).get(voice.AGENT_SETTING) or voice.DEFAULT_AGENT}
+
+
+@mcp.tool()
+async def jwu_pr_review_history_cached(workspace: str, project: str, repo: str, pr_id: int,
+                                       max_chars: int = 5000) -> dict:
+    """История только из локального кеша, без импорта, обновления связей и сети."""
+    from .core import reviewhist
+
+    store = _store_only(workspace)
+    if not project.strip() or not repo.strip() or pr_id <= 0:
+        raise ValueError("Нужен точный PR")
+    result = reviewhist.history(store, reviewhist.PRRef(pr_id, project, repo),
+                               max_chars=max_chars, ensure=False)
+    return {**result, "cached": True, "project": project, "repo": repo, "pr_id": pr_id}
+
+
+@mcp.tool()
+async def jwu_board_identity() -> dict:
+    """Имя чата для доски без регистрации и чтения БД."""
+    name = _request_session_name()
+    if name is None:
+        raise ValueError("Нужны метаданные чата")
+    return {"session": name}
 
 
 def _load_addon_mcp() -> None:

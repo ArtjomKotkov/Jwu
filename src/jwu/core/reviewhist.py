@@ -528,9 +528,14 @@ class Issue:
         return min((m["level"] for m in self.members), key=lambda lvl: LEVEL_RANK.get(lvl, 9))
 
 
-def issues(store: "Store", pr: PRRef) -> tuple[list[Issue], list[dict]]:
+def issues(store: "Store", pr: PRRef, *, ensure: bool = True) -> tuple[list[Issue], list[dict]]:
     """Находки PR → проблемы (цепочки) с состоянием; второе — круги PR."""
-    ensure_schema(store.conn)
+    if ensure:
+        ensure_schema(store.conn)
+    elif store.conn.execute(
+        "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('review_rounds', 'review_findings')"
+    ).fetchone()[0] != 2:
+        return [], []
     rows = _findings(store, pr)
     by_id = {r["id"]: r for r in rows}
 
@@ -626,13 +631,13 @@ def _gone_tail(issue: Issue) -> str:
     return f" → нет в круге {_day(rd['ts'])}{at}"
 
 
-def history(store: "Store", pr: PRRef, max_chars: int = MAX_CHARS) -> dict:
+def history(store: "Store", pr: PRRef, max_chars: int = MAX_CHARS, *, ensure: bool = True) -> dict:
     """Выжимка для ревьюера: отклонено и почему · исправлено (проверить регрессию) · открыто.
 
     → {markdown, rounds, counts, rejected_repeats, findings: [{id, state, level, text, file, line, side, label}]}
     Объём ограничен ``max_chars``: не влезшее и мелкое в «исправлено»/«снято» — счётчиками.
     """
-    cache = issues(store, pr)
+    cache = issues(store, pr, ensure=ensure)
     found, rounds = cache
     name = f"{pr.project}/{pr.repo} " if pr.project or pr.repo else ""
     if not rounds:
