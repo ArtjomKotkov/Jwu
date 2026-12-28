@@ -226,6 +226,9 @@ def test_quiet_route_isolates_legacy_workspace_chat_and_pair(store):
     np.deliver(store, pair, "first", prefs=prefs, now=datetime(2026, 11, 2, 23))
     queue = store.get_workspace_meta(np.HELD_META)
     assert "fixture" not in queue and "secondary" not in queue
+    assert np.queue_counts(store, pair) == (2, 1)
+    assert np.queue_counts(store, a) == (2, 2)
+    assert np.queue_counts(store, None) == (2, 2)
     assert np.flush(store, a) == 0
     home = store.workspace_id
     store.use_workspace(store.create_workspace("other").id)
@@ -238,6 +241,24 @@ def test_quiet_route_isolates_legacy_workspace_chat_and_pair(store):
     assert np.flush(store, pair.swapped()) == 1
     assert "first" in b.sent[0][0] and "legacy" not in b.sent[0][0]
     assert np.held(store) == [{"ts": "01:00", "text": "legacy"}]
+
+
+def test_unrouted_count_is_visible_in_status_without_sending(store, monkeypatch):
+    from typer.testing import CliRunner
+    from jwu.cli import main
+    from jwu.core import bot
+
+    message = '[{"text":"private reminder","ts":"01:00"}]'
+    store.set_workspace_meta(np.HELD_META, message)
+    ws = store.get_workspace_by_slug("work")
+    text = bot._cmd_status(store, ws, Tg())
+    assert "Без подтверждённого получателя: 1" in text and "private reminder" not in text
+    monkeypatch.setattr(main, "_open_store", lambda: Store(store.path))
+    res = CliRunner().invoke(main.app, ["--workspace", "work", "notify", "status", "--json"])
+    assert res.exit_code == 0, res.exception
+    info = json.loads(res.stdout)
+    assert info["unrouted"] == info["held"] == 1
+    assert "private reminder" not in res.stdout and store.get_workspace_meta(np.HELD_META) == message
 
 
 def test_filter_note_participate_and_mentions():

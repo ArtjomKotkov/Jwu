@@ -2561,14 +2561,24 @@ def notify_settings(
 @notify_app.command("status")
 def notify_status(json_out: bool = typer.Option(False, "--json", help="Вывести JSON.")) -> None:
     """Настроены ли уведомления в этом воркспейсе и какие события уходят."""
+    from ..core import notifyprefs
+
     with _open_store() as store:
         ws = _resolve_workspace(store)
+        local_ops.select_workspace(store, ws.id)
         cfg = workspaces.config_for_workspace(store, ws)
         token = bool(telegram_token(cfg))
         chat = cfg.telegram.chat_id
+        sender = notify.notifier_from_config(cfg)
+        try:
+            held, unrouted = notifyprefs.queue_counts(store, sender)
+        finally:
+            if sender is not None:
+                sender.close()
     info = {
         "workspace": ws.slug, "chat_id": chat, "token": token,
         "enabled": bool(chat and token),
+        "held": held, "unrouted": unrouted,
         "kinds": list(notify.DEFAULT_KINDS) + ["new_mention"],
     }
     if json_out:
@@ -2581,6 +2591,8 @@ def notify_status(json_out: bool = typer.Option(False, "--json", help="Выве�
         console.print(f"[yellow]Уведомления выключены[/yellow] — не задано: {', '.join(missing)}. "
                       f"Настроить: [cyan]jwu configure --non-interactive --telegram-chat <id> "
                       f"--telegram-token <token>[/cyan]")
+    if held:
+        console.print(f"Отложено уведомлений: {held}. Без подтверждённого получателя: {unrouted}.")
     console.print("События: " + ", ".join(
         notify.NOTABLE_KINDS.get(k, k) for k in notify.DEFAULT_KINDS) + ", 📣 упоминание")
 
@@ -5510,22 +5522,11 @@ def git_channels(ctx: typer.Context,
     selected = [item.strip() for item in value.split(",")] if value is not None else []
     if len(set(selected)) != len(selected) or any(c not in gp.GRANT_VIA for c in selected):
         _policy_fail(gp.PolicyError("Допустимы cli, dashboard, telegram без повторов."))
+    options = dict(all_active=all_active, add=selected if add is not None else None,
+                   replace=selected if channels is not None else None)
     with (_open_store() if all_active else _store()) as store:
-        def preview():
-            spaces = store.list_workspaces() if all_active else [local_ops.current_workspace(store)]
-            result = []
-            for ws in spaces:
-                if not ws or ws.archived:
-                    raise gp.PolicyError("Нет активного воркспейса")
-                before = gp.load_existing(store, ws.id).grant_via
-                after = selected if channels is not None else before + [c for c in selected if c not in before]
-                if value is not None:
-                    gp.validate_channels(after)
-                result.append((ws.id, ws.created_at, ws.slug, before, after))
-            return result
-
         try:
-            rows = preview()
+            rows = gp.channel_preview(store, **options)
             changes = []
             for wid, _, slug, before, after in rows:
                 line = f"{slug}: {', '.join(before)}"
@@ -5541,12 +5542,7 @@ def git_channels(ctx: typer.Context,
                 typer.echo("Telegram использует настроенный маршрут и личный чат. Проверьте настройки бота.")
             if not typer.confirm("Сохранить каналы? Сами запросы не будут одобрены.", default=False):
                 raise typer.Exit(code=1)
-            with store.job_write():
-                if preview() != rows:
-                    raise gp.PolicyError("Список проектов или каналов изменился. Повторите просмотр.")
-                for wid, after in changes:
-                    store.use_workspace(wid)
-                    gp.edit_channels_locked(store, gp.load_existing(store), after, source="cli")
+            gp.apply_channel_preview(store, rows, **options)
         except gp.PolicyError as exc:
             _policy_fail(exc)
     typer.echo("Каналы согласования Git сохранены.")

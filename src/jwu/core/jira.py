@@ -339,7 +339,7 @@ class JiraClient:
     def __exit__(self, *exc: object) -> None:
         self.close()
 
-    def _send(self, send: "Callable[[], httpx.Response]") -> httpx.Response:
+    def _send(self, send: "Callable[[], httpx.Response]", *, retry_login: bool = True) -> httpx.Response:
         """Выполнить запрос, при протухшей сессии — перелогиниться и повторить ОДИН раз.
 
         Сессия Jira (JSESSIONID) живёт ограниченное время, а процесс jwu — долго:
@@ -348,6 +348,7 @@ class JiraClient:
         в порядке — «ключ протух». Здесь это лечится само: 401 при сессионной
         авторизации означает «сессию пора переустановить», а не «креды неверны».
 
+        Создание ворклога после отказа требует нового согласования, без автоповтора.
         Повтор ровно один: если и после логина 401, дело в самих кредах, и второй
         круг только зациклит. При PAT-авторизации перелогиниться нечем — 401
         отдаётся сразу, с подсказкой, что токен пора обновить.
@@ -357,6 +358,8 @@ class JiraClient:
         except httpx.HTTPError as exc:  # сетевые ошибки
             raise JiraError(f"Сеть/Jira недоступна: {exc}") from exc
         if resp.status_code == 401 and self._session_login is not None:
+            if not retry_login:
+                raise JiraError("401: сессия Jira истекла, обновите авторизацию", 401)
             self._login(*self._session_login)
             try:
                 resp = send()
@@ -383,8 +386,8 @@ class JiraClient:
         self._raise_for(resp)
         return resp.json()
 
-    def _post(self, path: str, json_body: dict, params: dict | None = None) -> dict:
-        resp = self._send(lambda: self._client.post(path, json=json_body, params=params))
+    def _post(self, path: str, json_body: dict, params: dict | None = None, *, retry_login: bool = True) -> dict:
+        resp = self._send(lambda: self._client.post(path, json=json_body, params=params), retry_login=retry_login)
         self._raise_for(resp)
         return resp.json() if resp.content else {}
 
@@ -451,12 +454,28 @@ class JiraClient:
             body["comment"] = comment
         if started:
             body["started"] = started
-        return self._post(f"/api/2/issue/{key}/worklog", body)
+        return self._post(f"/api/2/issue/{key}/worklog", body, retry_login=False)
 
     def worklogs(self, key: str) -> list[dict]:
         """Все worklog-записи задачи (значения из /issue/{key}/worklog)."""
-        data = self._get(f"/api/2/issue/{key}/worklog")
-        return data.get("worklogs", []) or []
+        path = f"/api/2/issue/{key}/worklog"
+        logs = []
+        seen = set()
+        total = None
+        while True:
+            page = self._page(path, "worklogs", len(logs), 100)
+            if total is not None and total != page["total"]:
+                raise JiraError("Число ворклогов изменилось во время чтения")
+            total = page["total"]
+            for row in page["items"]:
+                if "id" in row:
+                    ident = str(row["id"])
+                    if ident in seen:
+                        raise JiraError("Jira повторила ворклог при чтении страниц")
+                    seen.add(ident)
+            logs.extend(page["items"])
+            if page["next"] is None:
+                return logs
 
     def add_comment(self, key: str, body: str) -> dict:
         """Добавить комментарий к задаче (``POST /issue/{key}/comment``).
@@ -621,6 +640,11 @@ class JiraClient:
         if not isinstance(data, dict):
             raise JiraError("Jira: неверный формат страницы")
         rows, total, start = data.get(field), data.get("total"), data.get("startAt")
+        if field == "worklogs" and offset == 0 and set(data) == {field} and isinstance(rows, list):
+            # Старые версии Jira возвращают список целиком без метаданных страницы.
+            if not all(isinstance(row, dict) for row in rows):
+                raise JiraError("Неверный формат ворклогов")
+            return {"items": rows, "offset": 0, "total": len(rows), "next": None}
         identity = "key" if field == "issues" else "id"
         if (type(start) is not int or start != offset or type(total) is not int or total < 0
                 or not isinstance(rows, list) or len(rows) > limit
@@ -629,6 +653,10 @@ class JiraClient:
                 or (rows and start + len(rows) > total) or (not rows and start < total)):
             raise JiraError(f"Jira: неполная или неверная страница {field}, offset={offset}")
         end = start + len(rows)
+        if field == "worklogs":
+            size = data.get("maxResults", limit)
+            if type(size) is not int or len(rows) > size or ("isLast" in data and data["isLast"] is not (end == total)):
+                raise JiraError("Неверные границы страницы ворклогов")
         return {"items": rows, "offset": start, "total": total, "next": end if end < total else None}
 
     def search_page(self, jql: str, *, offset: int = 0, limit: int = 50,

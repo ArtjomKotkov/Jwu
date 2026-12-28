@@ -21,6 +21,8 @@ from fractions import Fraction
 from typing import TYPE_CHECKING, Iterable
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from .jira import JiraError
+
 if TYPE_CHECKING:
     from .store import Store
 
@@ -199,12 +201,8 @@ def read_day(clients, targets, day, end_day):
         scopes.update(dict.fromkeys(keys, scope))
         keys.extend(issue.key for issue in client.search(jql, fields="summary"))
         for key in dict.fromkeys(keys):
-            # worklogs() discards pagination metadata. Never infer absence from a partial page.
-            data = client._get(f"/api/2/issue/{key}/worklog")
-            rows = data["worklogs"]
-            if not isinstance(rows, list) or data.get("startAt", 0) or data.get("total", len(rows)) != len(rows):
-                raise ChainError("Получен неполный список ворклогов")
-            for row in rows:
+            for row in client.worklogs(key):
+                worklog_id = checked_id(str(row["id"]))
                 if row["author"][field] != me[field]:
                     continue
                 if not _parse_jira_dt(row["started"]):
@@ -213,18 +211,18 @@ def read_day(clients, targets, day, end_day):
                 if type(seconds) is not int or seconds <= 0:
                     raise ChainError("Некорректная длительность ворклога")
                 existing.setdefault(key, []).append({
-                    "scope": scope, "id": checked_id(str(row["id"])), "started": row["started"],
+                    "scope": scope, "id": worklog_id, "started": row["started"],
                     "seconds": seconds, "time": row.get("timeSpent", ""),
                     "comment": row.get("comment") or "",
                 })
     return scopes, existing
 
 
-def _confirm(store: Store, key: str, worklog_id: str) -> None:
+def _finish(store: Store, key: str, outcome: str) -> None:
     with store.job_write():
         if store.get_workspace_meta(key) != "unknown":
             raise ChainError("Состояние ворклога изменилось. Обновите сверку.")
-        store.write_workspace_meta_locked(key, "done:" + worklog_id)
+        store.write_workspace_meta_locked(key, outcome)
 
 
 def record_chain(store: Store, chain, scopes, existing, result, send, *, dry_run, reconcile_id=None):
@@ -234,13 +232,13 @@ def record_chain(store: Store, chain, scopes, existing, result, send, *, dry_run
     for item in chain:
         scope = scopes[item.key]
         key = operation_key(item, scope)
-        operations.append(key)
         saved = store.get_workspace_meta(key)
+        operations.append((key, saved))
         matches = [e["id"] for e in existing.get(item.key, [])
                    if e.get("scope") == scope and _parse_jira_dt(e["started"]) == _parse_jira_dt(item.started)
                    and e["seconds"] == item.seconds and e["comment"] == item.comment]
         state = "new"
-        if saved is not None:
+        if saved not in (None, "rejected"):
             state = "confirmed" if saved.startswith("done:") and matches == [saved[5:]] else "unknown"
         elif matches:
             state = "existing"
@@ -253,7 +251,7 @@ def record_chain(store: Store, chain, scopes, existing, result, send, *, dry_run
                 raise ChainError("Нужен один неизвестный ворклог с единственным точным совпадением ID в Jira")
             result["reconcile_id"] = reconcile_id
             if not dry_run:
-                _confirm(store, key, reconcile_id)
+                _finish(store, key, "done:" + reconcile_id)
                 check.update(status="confirmed", worklog_id=reconcile_id)
             return
         if state in ("unknown", "existing") and not result["failed"]:
@@ -261,17 +259,26 @@ def record_chain(store: Store, chain, scopes, existing, result, send, *, dry_run
                                 "error": "Сверьте запись в Jira вручную. Не повторяйте отправку."}
     if dry_run or result["failed"]:
         return
-    for item, key, check in zip(chain, operations, checked):
+    for item, (key, saved), check in zip(chain, operations, checked):
         if check["status"] == "confirmed":
             continue
         try:
             with store.job_write():
-                if store.get_workspace_meta(key) is not None:
+                if store.get_workspace_meta(key) != saved:
                     raise ChainError("Другой вызов уже начал запись")
                 store.write_workspace_meta_locked(key, "unknown")
-            response = send(item.key, item.time, comment=item.comment or None, started=item.started)
+            try:
+                response = send(item.key, item.time, comment=item.comment or None, started=item.started)
+            except JiraError as exc:
+                if exc.status_code not in (400, 401, 403, 404, 422):
+                    raise
+                _finish(store, key, "rejected")
+                check["status"] = "rejected"
+                result["failed"] = {"key": item.key, "from": item.start_local,
+                                    "error": f"Jira отклонила запись ({exc}). Согласуйте новое превью перед отправкой."}
+                break
             worklog_id = checked_id(str(response.get("id") or ""))
-            _confirm(store, key, worklog_id)
+            _finish(store, key, "done:" + worklog_id)
         except Exception as exc:
             check["status"] = "unknown"
             result["failed"] = {"key": item.key, "from": item.start_local,

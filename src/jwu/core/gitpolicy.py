@@ -601,6 +601,30 @@ def validate_channels(channels):
         raise PolicyError("Выберите cli или dashboard, при необходимости добавьте telegram. Без повторов.")
 
 
+def channel_preview(store, *, all_active, add=None, replace=None):
+    spaces = store.list_workspaces() if all_active else [store.get_workspace(store.workspace_id)]
+    result = []
+    for ws in spaces:
+        if not ws or ws.archived:
+            raise PolicyError("Нет активного воркспейса")
+        before = load_existing(store, ws.id).grant_via
+        after = replace if replace is not None else before + [c for c in add or [] if c not in before]
+        if add is not None or replace is not None:
+            validate_channels(after)
+        result.append((ws.id, ws.created_at, ws.slug, before, after))
+    return result
+
+
+def apply_channel_preview(store, rows, *, all_active, add=None, replace=None):
+    with store.job_write():
+        if channel_preview(store, all_active=all_active, add=add, replace=replace) != rows:
+            raise PolicyError("Список проектов или каналов изменился. Повторите просмотр.")
+        for wid, _, _, before, after in rows:
+            if set(before) != set(after):
+                store.use_workspace(wid)
+                edit_channels_locked(store, load_existing(store), after, source="cli")
+
+
 def edit_channels_locked(store, config: Policy, channels: list[str], *, source: str) -> None:
     """Update only the delivery channels after the caller revalidates its preview."""
     if not store.conn.in_transaction or source not in ("cli", "dashboard"):

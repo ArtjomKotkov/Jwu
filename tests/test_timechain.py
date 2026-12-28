@@ -139,10 +139,10 @@ class _Svc:
         from jwu.core.models import Issue
         return [Issue(key="C-3")]
 
-    def _get(self, path):
+    def worklogs(self, key):
         row = {"id": "42", "author": self.myself(), "timeSpentSeconds": 3600,
                "started": "2026-09-30T09:00:00.000+0300"}
-        return {"worklogs": [row] if "/C-3/" in path else []}
+        return [row] if key == "C-3" else []
 
     def add_worklog(self, key, time, *, comment=None, started=None):
         if key == self.fail_on:
@@ -180,6 +180,7 @@ def test_service_chain_stops_on_first_failure(tmp_path):
                                  {"key": "C-3", "time": "1h"}], start="10:00", day="2026-09-30", dry_run=False)
         assert [w["key"] for w in res["written"]] == ["A-1"]
         assert res["failed"]["key"] == "B-2" and "403" in res["failed"]["error"]
+        assert res["checks"][1]["status"] == "unknown"  # «403» в тексте не подтверждает ответ Jira
         assert [k for k, *_ in svc.logged] == ["A-1"]            # C-3 не трекнут — цепочка не рвётся молча
     finally:
         store.close()

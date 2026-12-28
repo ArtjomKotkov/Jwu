@@ -8,6 +8,35 @@ from typer.testing import CliRunner
 from jwu.core import addons
 
 
+def test_addon_uses_active_typer_workspace(tmp_path, monkeypatch):
+    import typer
+    from jwu import addon_api
+    from jwu.core.store import Store
+
+    db = tmp_path / "addons.sqlite"
+    monkeypatch.setenv("JWU_DB_PATH", str(db))
+    with Store(db) as store:
+        other = store.create_workspace("other")
+    cli = typer.Typer()
+
+    @cli.callback()
+    def root(workspace: str = typer.Option(..., "--workspace")):
+        pass
+
+    @cli.command()
+    def run():
+        with addon_api.cli_write_state() as state:
+            assert state.workspace_id == other.id
+            state.set_workspace_meta("example:enabled", "1")
+        with addon_api.cli_read_state() as state:
+            assert state.get_workspace_meta("example:enabled") == "1"
+
+    result = CliRunner().invoke(cli, ["--workspace", "other", "run"])
+    assert result.exit_code == 0, result.exception
+    with addon_api.read_state("work") as state:
+        assert not state.get_workspace_meta("example:enabled")
+
+
 class _EP:
     def __init__(self, name, module=None, error=None, version="1.0"):
         self.name, self._module, self._error = name, module, error

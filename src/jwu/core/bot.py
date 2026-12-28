@@ -61,7 +61,7 @@ def _freshness(state, section=None):
     return line
 
 
-def _cmd_status(store: "Store", ws: "Workspace") -> str:
+def _cmd_status(store: "Store", ws: "Workspace", sender=None) -> str:
     from . import addons
     from .daemon import SingleInstance, pass_in_progress
 
@@ -76,6 +76,11 @@ def _cmd_status(store: "Store", ws: "Workspace") -> str:
         "🔄 " + _freshness(health),
     ]
     from . import notifyprefs
+    held, unrouted = notifyprefs.queue_counts(store, sender)
+    if held:
+        lines.append(f"Отложено уведомлений: {held}.")
+    if unrouted:
+        lines.append(f"Без подтверждённого получателя: {unrouted}. Сохранены без отправки.")
     unknown = notifyprefs.unknown_count(store)
     if unknown:
         lines.append(f"Сводок тихих часов без подтверждения: {unknown}. Проверьте чат.")
@@ -333,7 +338,7 @@ def handle_command(text: str, *, store: "Store", ws: "Workspace", login: str,
             return f"⏳ Синк уже идёт (начат {fmt_ago(running)}) — пришлю итог следующего прохода."
         return "🔄 Синк запущен — по окончании пришлю итог." if on_sync() else "🔄 Синк уже идёт — пришлю итог следующего прохода."
     if cmd == "/status":
-        return _cmd_status(store, ws)
+        return _cmd_status(store, ws, sender)
     if cmd == "/mentions":
         return _cmd_mentions(store, links)
     if cmd == "/tasks":

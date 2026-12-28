@@ -38,6 +38,15 @@ def service(monkeypatch):
     return svc
 
 
+def test_daily_worklogs_include_last_page(service):
+    service.jira._get.side_effect = [
+        {"startAt": 0, "total": 2, "worklogs": [{"id": "1", "author": {"name": "other"}}]},
+        {"startAt": 1, "total": 2, "worklogs": [
+            {"id": "2", "author": {"name": "alice"}, "started": "2026-09-30T10:00:00.000+0000"}]},
+    ]
+    assert service.my_worklogs_on(["A-1"], "2026-09-30")["A-1"][0]["id"] == "2"
+
+
 def command(*args):
     result = CliRunner().invoke(cli.app, [*args, "--json"])
     assert result.exit_code == 0, (result.output, result.exception)

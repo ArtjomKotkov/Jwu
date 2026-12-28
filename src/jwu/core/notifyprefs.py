@@ -238,6 +238,14 @@ def held(store: "Store") -> list[dict]:
         return []
 
 
+def queue_counts(store: "Store", sender) -> tuple[int, int]:
+    """Всего отложено и сколько нельзя отправить текущему получателю."""
+    pending = held(store)
+    route = delivery_route(store.workspace_id, sender)
+    ready = sum(1 for item in pending if route and item.get("route") == route)
+    return len(pending), len(pending) - ready
+
+
 def unknown_count(store: "Store") -> int:
     """Сводки без подтверждения, включая отправляемые сейчас. Тексты не читаем."""
     pattern = store.workspace_meta_key(UNKNOWN_PREFIX) + "*"

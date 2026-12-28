@@ -31,9 +31,8 @@ class Tracker:
     def search(self, *args, **kwargs):
         return []
 
-    def _get(self, path):
-        return {"worklogs": [row for server, key, row in self.rows
-                             if server == self.base_url and path == f"/api/2/issue/{key}/worklog"]}
+    def worklogs(self, key):
+        return [row for server, issue, row in self.rows if server == self.base_url and issue == key]
 
     def add_worklog(self, key, time, *, comment, started):
         row = {"author": self.myself(), "started": started, "comment": comment,
@@ -252,18 +251,16 @@ def test_local_confirmation_failure(services, monkeypatch):
     assert len(a.tasks_client.rows) == 1
 
 
-def test_missing_confirmation_or_partial_page(services, monkeypatch):
+def test_missing_confirmation(services, monkeypatch):
     a, b = services
     tracker = a.tasks_client
     monkeypatch.setattr(tracker, "add_worklog", lambda *args, **kwargs: {})
     assert run(a)["failed"]
     assert run(b, preview=True)["checks"][0]["status"] == "unknown"
-    monkeypatch.setattr(b.tasks_client, "_get", lambda path: {"total": 1, "worklogs": []})
-    assert run(b, start="12:00")["failed"]
     assert not tracker.rows
 
 
-@pytest.mark.parametrize("method", ["myself", "search", "_get"])
+@pytest.mark.parametrize("method", ["myself", "search", "worklogs"])
 def test_failed_check_blocks_write(services, monkeypatch, method):
     a, _ = services
 

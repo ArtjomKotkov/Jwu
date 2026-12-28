@@ -29,8 +29,8 @@ def _request(write, session):
 
 
 def _cli_workspace():
-    import click
-    return click.get_current_context().find_root().params.get("workspace")
+    from .cli.parameters import get_current_context
+    return get_current_context().find_root().params.get("workspace")
 
 
 class WorkspaceState:
