@@ -1,4 +1,5 @@
 """Only synthetic directories, Docker replies and lsof results."""
+import json
 import os
 import subprocess
 import sys
@@ -54,6 +55,108 @@ def closed(state):
 def run(state, token=None):
     store, job, rid, _, docker = state
     return path_purge.purge(store, job.id, rid, runner=docker, dry_run=token is None, preview_token=token or "")
+
+
+def review_fixture(state, case="valid"):
+    store, _, _, standard, docker = state
+    with store.job_write():
+        job = store.create_assigned_job("review", "reviewer", "review")
+    path = standard.parent / f"review-{job.id}-abc_d123"
+    if case == "wrong-number":
+        path = standard.parent / f"review-{job.uid}-abc_d123"
+    path.mkdir(mode=0o700)
+    if case != "no-pr":
+        store.link_job_pr(job.id, 12, "DEMO", "catalog")
+    if case == "ambiguous":
+        store.link_job_pr(job.id, 12, "DEMO", "other")
+    head = "a" * 40
+    body = "=== demo.py\n    7     7 │ demo\n    8       │-old\n          8 │+new\n"
+    if case == "notes":
+        body = "=== demo.py\nprivate notes 7 │ +demo\n"
+    info = dict(pr=13 if case == "wrong-pr" else 12, files=["other.py" if case == "files" else "demo.py"],
+                head=head, chars=len(body), lines=body.count("\n") + 1)
+    name = "pr-12-abc12345.diff"
+    file = path / name
+    file.write_text("unrelated notes" if case == "foreign" else json.dumps(info) + "\n" + body)
+    file.chmod(0o600)
+    if case == "extra":
+        (path / "notes").write_text("keep")
+    elif case == "hardlink":
+        os.link(file, standard.parent / "keep")
+    elif case == "symlink":
+        file.unlink()
+        file.symlink_to(standard / "run.sh")
+    elif case == "public":
+        path.chmod(0o755)
+    elif case == "public-file":
+        file.chmod(0o644)
+    if case != "no-summary":
+        revision = head[:10] + ("b" if case == "wrong-head" else "")
+        summary = {"repo": f"other-catalog#12 на {revision}", "project": f"OTHER/catalog#12 на {revision}",
+                   "unrelated": f"catalog#12 на deadbeef00, other#13 на {revision}"}
+        store.add_job_record(job.id, summary.get(case, f"catalog#12 на {revision}"), "summary")
+    if case == "no-identity":
+        rid = store.add_job_resource(job.id, "path", str(path), {"relation":"owned"}, session="reviewer")
+    else:
+        rid = jobspace.register_resource(store, job.id, "path", str(path), relation="owned", session="reviewer")
+    if case == "replaced":
+        path.rename(standard.parent / "original")
+        path.mkdir(mode=0o700)
+    if case == "changed":
+        file.write_text(json.dumps(info) + "\n" + body.replace("demo", "edit"))
+    store.close_job(job.id, session="reviewer", lifecycle_token=job.lifecycle_token)
+    return store, store.get_job(job.id), rid, path, docker
+
+
+@pytest.mark.skipif(not hasattr(os.stat_result, "st_birthtime"), reason="requires recorded birth time")
+def test_review_diff_follow_then_reconcile(state, monkeypatch):
+    from jwu.core import cleanup_recovery as recovery
+    store, job, rid, path, docker = review_fixture(state)
+    monkeypatch.setattr(jobcleanup, "_run", docker)
+    assert recovery.inspect_resource(store, job, rid)["entries"] == 1
+    args = store, job.id, "reviewer", [rid], recovery.scope(store, job)
+    with job_access.actor("reviewer", job.lifecycle_token):
+        preview = recovery.follow(*args)
+        assert preview["can_apply"] and path.is_dir()
+        assert preview["planned"][0]["preview"]["planned"][0]["entries"] == ["pr-12-abc12345.diff"]
+        result = recovery.follow(*args, dry_run=False, preview_token=preview["preview_token"])
+        assert result["complete"] and not result["blocked"], result
+        assert not path.exists() and not store.job_resources(job.id)
+        assert store.get_job(job.id).records and state[3].is_dir()
+
+
+@pytest.mark.parametrize("case", ["wrong-number", "no-pr", "ambiguous", "wrong-pr", "foreign",
+                                  "extra", "hardlink", "symlink", "public", "public-file", "no-summary",
+                                  "wrong-head", "no-identity", "replaced", "changed", "notes",
+                                  "files", "repo", "project", "unrelated"])
+def test_reject_unproven_review_path(state, case):
+    fixture = review_fixture(state, case)
+    store, job, rid, path, _ = fixture
+    with job_access.actor("reviewer", job.lifecycle_token):
+        preview = run(fixture)
+        assert not preview["can_apply"] and not preview["preview_token"], case
+        assert path.is_dir() and store.job_resources(job.id)[0]["id"] == rid
+
+
+@pytest.mark.skipif(not hasattr(os.stat_result, "st_birthtime"), reason="requires recorded birth time")
+def test_review_path_rechecks_preview(state):
+    fixture = review_fixture(state)
+    store, job, rid, path, _ = fixture
+    with job_access.actor("reviewer", job.lifecycle_token):
+        preview = run(fixture)
+        assert preview["can_apply"], preview
+        (path / "other").write_text("keep")
+        assert run(fixture, preview["preview_token"])["blocked"]
+        assert len(list(path.iterdir())) == 2 and store.job_resources(job.id)
+
+
+def test_registration_path_hint_uses_internal_id(state):
+    _, job, _, path, _ = state
+    assert not path_purge.registration_warning(job, "path", str(path), "owned")
+    assert not path_purge.registration_warning(job, "path", str(path.parent), "attached")
+    assert not path_purge.registration_warning(job, "volume", "one", "owned")
+    for other in (path.parent / "scratch", path.parent / f"jwu-job{job.id}", path.parent.parent / path.name):
+        assert path.name in path_purge.registration_warning(job, "path", str(other), "owned")
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS metadata")

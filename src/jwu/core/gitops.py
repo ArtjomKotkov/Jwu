@@ -72,9 +72,12 @@ class Ctx:
     server: str = ""
     origin_target: str = ""
     removal_attempt: str | None = None
+    ambiguous_origin: bool = False
 
     def require_write(self, *, creating: bool = False, removing_job_worktree: bool = False) -> None:
         """Recheck before admission and each write. SQLite cannot fence an already running Git."""
+        if self.ambiguous_origin:
+            raise GitOpError("У origin несколько URL. Нельзя однозначно определить сервер для записи.")
         try:
             current = _job_of(self.store, self.root, strict=True, removal_attempt=self.removal_attempt)
             # jobspace authorizes creation from the main checkout, with the destination job on ctx.
@@ -197,16 +200,20 @@ def context(store: "Store", path: str, *, runner: Runner = _run, notify: Optiona
         policy.repos.append(gp.Repo(remote=info["remote"], name=info["remote"].split("/")[-1],
                                     target=info.get("target", "")))
         policy = gp.save(store, policy)
-    server = _policy_server(policy, runner, info["root"], info["remote"])
+    server = _policy_server(policy, runner, info["root"], info["remote"], allow_read=True)
     return Ctx(store=store, path=path, root=info["root"], remote=info["remote"], branch=info["branch"],
                head=info["head"], where="job" if job_id else gp.where_of(store, info["root"]), policy=policy,
-               job_id=job_id, runner=runner, notify=notify, server=server, origin_target=info.get("target", ""))
+               job_id=job_id, runner=runner, notify=notify, server=server or "", ambiguous_origin=server is None,
+               origin_target=info.get("target", ""))
 
 
-def _policy_server(policy, runner, root, remote):
-    if not any(repo.remote.startswith("@") for repo in policy.repos):
-        return ""
+def _policy_server(policy, runner, root, remote, *, allow_read=False):
     code, urls = runner(["git", "-C", root, "remote", "get-url", "--all", "origin"])
+    if not any(repo.remote.startswith("@") for repo in policy.repos):
+        if not remote and code == 2:
+            return ""  # Repository without origin.
+        if allow_read and not code and len(urls.splitlines()) > 1:
+            return None
     if code or len(urls.splitlines()) != 1 or gp.remote_slug(urls.strip()) != remote:
         raise GitOpError("Не подтверждён сервер origin для Git-политики")
     return gp.remote_server(urls.strip())
@@ -224,14 +231,16 @@ NOTIFIED = gp.NOTIFIED
 
 
 def gate(ctx: Ctx, op: str, *, branch: str = "", user_approved: bool = False, detail: str = "",
-         record_block: bool = True, server: str = "", call: str = "", read_only: bool = False,
+         record_block: bool = True, server: str | None = None, call: str = "", read_only: bool = False,
          removing_job_worktree: bool = False) -> gp.Decision:
     """Решение политики + журнал. Не пустили — :class:`Blocked` (git не трогаем)."""
     if not read_only:
         ctx.require_write(creating=op == "worktree_create",
                           removing_job_worktree=op == "worktree" and removing_job_worktree)
     branch = branch or ctx.branch
-    d = gp.decide(ctx.policy, op, remote=ctx.remote, branch=branch, where=ctx.where, server=server or ctx.server)
+    # A verified local push target ("") can differ from the origin fetch host.
+    server = ctx.server if server is None else server
+    d = gp.decide(ctx.policy, op, remote=ctx.remote, branch=branch, where=ctx.where, server=server)
     what = f"{gp.OP_TITLES.get(op, op)} в {ctx.remote or ctx.root}:{branch}"
 
     def block(reason: str, ask: str, retry: str = "", grant_id: Optional[int] = None) -> Blocked:
@@ -250,14 +259,16 @@ def gate(ctx: Ctx, op: str, *, branch: str = "", user_approved: bool = False, de
                     f"Покажи пользователю, что именно будет сделано ({detail or what}), и спроси меню «да / нет».",
                     "после «да» повтори вызов с user_approved=True")
     if d.level == "grant":
-        grant = gp.consume_grant(ctx.store, remote=ctx.remote, branch=branch, op=op, head=ctx.head, policy=ctx.policy,
-                                 detail=detail, job_id=ctx.job_id)
+        if ctx.ambiguous_origin:
+            raise GitOpError("У origin несколько URL. Нельзя однозначно определить сервер для допуска.")
+        target = dict(remote=ctx.remote, branch=branch, op=op, head=ctx.head, detail=detail or what,
+                      job_id=ctx.job_id, where=ctx.where, server=server)
+        grant = gp.consume_grant(ctx.store, policy=ctx.policy, **target)
         if grant:
             gp.audit(ctx.store, op=op, decision="allow:grant", remote=ctx.remote, branch=branch, rule=d.rule,
                      detail=f"{call}:допуск #{grant['id']}" if call else detail, job_id=ctx.job_id)
             return d
-        req = gp.request_grant(ctx.store, remote=ctx.remote, branch=branch, op=op, head=ctx.head,
-                               detail=detail or what, job_id=ctx.job_id)
+        req = gp.request_grant(ctx.store, **target)
         delivery = gp.notify_grant(ctx.store, req, ctx.notify if "telegram" in ctx.policy.grant_via else None,
                                    rule=d.rule)
         if delivery == "dropped":
@@ -273,16 +284,17 @@ def gate(ctx: Ctx, op: str, *, branch: str = "", user_approved: bool = False, de
         elif delivery == "failed":
             via.append("кнопка в Telegram-боте (сразу не ушло — демон jwu попробует ещё, "
                        f"всего {gp.NOTIFY_ATTEMPTS} попытки)")
-        if "cli" in ctx.policy.grant_via:
-            via.append(f"в своём терминале: `! jwu git grant {req['id']}`")
+        ws = ctx.store.get_workspace(ctx.store.workspace_id)
+        if "cli" in ctx.policy.grant_via and ws and not ws.archived:
+            via.append(f"в своём терминале: `jwu -W {ws.slug} git grant {req['id']}`")
         dashboard_reason = gp.dashboard_block(req, ctx.policy)
         if not dashboard_reason:
-            via.append(f"Dashboard → Git → запрос #{req['id']}")
+            via.append(f"Dashboard → Согласования → запрос #{req['id']}")
         if not via or (len(via) == 1 and delivery in ("unknown", "failed") and "telegram" in ctx.policy.grant_via):
             raise block(f"{what} — нет подтверждённого канала допуска для запроса #{req['id']}",
                         f"Сообщи пользователю: {dashboard_reason} Проверьте доступность каналов допуска.",
                         grant_id=int(req["id"]))
-        raise block(f"{what} — нужен допуск пользователя, «да» в чате не хватает ({d.rule})",
+        raise block(f"{what} — нужен допуск пользователя, запрос #{req['id']}, «да» в чате не хватает ({d.rule})",
                     "Нужен допуск: " + " или ".join(via) + ". Сам выдать допуск ты не можешь и не пытайся. "
                     f"Скажи это пользователю одной строкой и сразу жди ответа: jwu_git_grant_wait({req['id']}, timeout=150) — "
                     "вернётся, как только он ответит (pending — время вызова вышло, вызови ещё раз).",
@@ -295,18 +307,20 @@ def gate(ctx: Ctx, op: str, *, branch: str = "", user_approved: bool = False, de
 
 
 def gate_all(ctx: Ctx, checks: list[tuple[str, str]], *, user_approved: bool, detail: str,
-             server: str = "") -> None:
+             server: str | None = None) -> None:
     """Check denials and missing permissions before consuming any one-shot grants."""
+    server = ctx.server if server is None else server
+
     def priority(check):
         op, branch = check
-        level = gp.decide(ctx.policy, op, remote=ctx.remote, branch=branch, where=ctx.where, server=server or ctx.server).level
+        level = gp.decide(ctx.policy, op, remote=ctx.remote, branch=branch, where=ctx.where, server=server).level
         if level == "deny":
             return 0
         if level == "ask" and not user_approved:
             return 1
         if level == "grant" and not gp.available_grant(
                 ctx.store, remote=ctx.remote, branch=branch, op=op, head=ctx.head,
-                policy=ctx.policy, detail=detail, job_id=ctx.job_id):
+                policy=ctx.policy, detail=detail, job_id=ctx.job_id, where=ctx.where, server=server):
             return 2
         return 3
 

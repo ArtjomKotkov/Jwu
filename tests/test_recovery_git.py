@@ -107,6 +107,8 @@ def test_generation_changes_after_staging(store, tmp_path, monkeypatch):
         calls.append(cmd[3:])
         if cmd[3] == "rev-parse" and cmd[-1] == "HEAD":
             return 0, ctx.head
+        if cmd[3:] == ["remote", "get-url", "--all", "origin"]:
+            return 0, "https://example.org/team/app.git"
         if cmd[3] == "symbolic-ref":
             return 0, ctx.branch
         if cmd[3] == "add":

@@ -129,6 +129,8 @@ def _text(req: dict) -> str:
     what = gp.OP_TITLES.get(req["op"], req["op"])
     lines = [f"🔐 <b>Нужен допуск: {html.escape(what)}</b>",
              f"{html.escape(req['remote'] or '?')} → <code>{html.escape(req['branch'])}</code>"]
+    if req.get("where"):
+        lines.append(f"Копия: {html.escape(req['where'])} · сервер: {html.escape(req['server'] or 'локальный')}")
     if req.get("head_sha"):
         lines.append(f"HEAD: <code>{html.escape(req['head_sha'])}</code>")
     if req.get("detail"):
@@ -175,7 +177,8 @@ def notify(store: "Store", req: dict) -> bool:
     ws = store.get_workspace(store.workspace_id)
     head = f"<i>воркспейс {html.escape(ws.slug)}</i>\n" if ws else ""
     wait = f"\n<i>ждёт ответа {max(1, policy.request_ttl // 60)} мин, потом истечёт</i>"
-    if req["workspace_id"] != store.workspace_id or not ws or ws.archived:
+    if (req["workspace_id"] != store.workspace_id or not ws or ws.archived or not gp.grant_preview_safe(req)
+            or gp._context_block(req, policy)):
         return False
     snapshot = gp.grant_snapshot(req, policy)
     text = head + _text(req) + wait
@@ -188,7 +191,8 @@ def notify(store: "Store", req: dict) -> bool:
             with store.job_write():
                 _, sender, route, pinned = stack.enter_context(_destination(store, req["id"]))
                 row = gp._grant_row(store, req["id"])
-                if row["status"] != "requested" or gp.grant_snapshot(row, gp.load(store)) != snapshot:
+                if (row["status"] != "requested" or gp.grant_snapshot(row, gp.load(store)) != snapshot
+                        or gp.notify_failures(store, req["id"]) >= gp.NOTIFY_ATTEMPTS):
                     return False
                 bound = store.get_workspace_meta(key)
                 if not route or (bound != route and (bound or not (pinned or req.get("new")))):
@@ -216,6 +220,10 @@ def resend_pending(store: "Store", *, now: Optional[datetime] = None) -> int:
     try:
         for ws in store.list_workspaces():
             store.use_workspace(ws.id)
+            policy = gp.load(store)
+            if "telegram" not in policy.grant_via:
+                gp.expire_requests(store, policy)
+                continue
             for req in gp.pending_grants(store):
                 try:
                     created = datetime.fromisoformat(req["created_at"].replace("Z", "+00:00"))

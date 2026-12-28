@@ -1,4 +1,5 @@
 import { el, link, pill, box, sheet, icon, brand } from './dom.js'
+import { pickWorkspace } from './inbox.js'
 
 const levels = { allow: 'Разрешено', ask: 'Спросить', grant: 'Допуск', deny: 'Запрещено' }
 const colors = { allow: 'green', ask: 'blue', grant: 'orange', deny: 'red' }
@@ -42,15 +43,49 @@ function confirm(ctx, title, details, label, action, payload) {
   ctx.dialog(title, div('stack', details, button))
 }
 
+function confirmDecision(ctx, row, allow, label, details, card) {
+  const error = el('small', {role:'alert'})
+  const submit = el('button', {class:'primary', onclick:async () => {
+    if (submit.disabled || !card.isConnected) return
+    submit.disabled = true
+    const checked = await ctx.checkInbox()
+    const dialog = submit.closest('dialog')
+    if (!dialog?.open) return
+    if (!checked || !card.isConnected || ctx.queue.stale || error.textContent) return validate(true)
+    const payload = {kind:row.kind, id:row.id, snapshot:row.snapshot, allow}
+    try {
+      const result = await ctx.post('decide', payload, row.ws)
+      ctx.notify(states[result.status] || 'Решение записано')
+    } catch (e) {
+      ctx.notify(e.message)
+    }
+    if (submit.isConnected) {
+      dialog.close()
+      if (ctx.data.local) await ctx.refresh()
+      else await ctx.checkInbox()
+    }
+  }}, label)
+  function validate(failed = false) {
+    if (submit.isConnected && (failed || !card.isConnected || ctx.queue.stale)) {
+      submit.disabled = true
+      error.textContent = 'Запрос изменился или недоступен. Закройте окно и проверьте карточку заново.'
+    }
+  }
+  ctx.queue.validate = validate
+  ctx.dialog(`${label} · ${row.workspaceName} · ${row.ws}`, div('stack', details, error, submit))
+}
+
 function request(ctx, row) {
   const pending = row.status === 'pending'
   const badge = pending ? `До ${time(row.until)}` : states[row.status] || row.status
-  const fields = [
+  const fields = () => [
     ['Запрос', `${row.kind.toUpperCase()} #${row.id}`],
     row.op && ['Операция', row.op],
+    row.server && ['Сервер Git', row.server],
     row.remote && ['Репозиторий', row.remote],
+    row.where && ['Копия', row.where === 'job' ? 'Рабочая копия' : row.where === 'main' ? 'Основная папка' : row.where],
     row.branch && ['Ветка', row.branch],
-    row.job && ['Работа', link(`#${row.job}`, 'job', ctx.ws, String(row.job))],
+    row.job && ['Работа', link(`#${row.job}`, 'job', row.ws, String(row.job))],
     row.head && ['HEAD', row.head],
     pending && row.rule && ['Правило Git', row.rule],
     pending && row.binding && ['Привязка', row.binding],
@@ -64,38 +99,107 @@ function request(ctx, row) {
   const decide = (allow) => {
     const label = allow ? 'Разрешить' : 'Отклонить'
     return el('button', { class: allow ? 'primary' : 'red', onclick: () =>
-      confirm(ctx, `${label} · ${ctx.ws}`, [el('b', {}, row.title), el('pre', {}, row.detail), sheet(fields), badge],
-        label, 'decide', { kind: row.kind, id: row.id, snapshot: row.snapshot, allow }) }, label)
+      confirmDecision(ctx, row, allow, label,
+        [el('b', {}, row.title), el('pre', {}, row.detail), sheet(fields()), badge], card) }, label)
   }
-  const space = ctx.current
+  const space = ctx.spaces.find(s => s.slug === row.ws)
   const color = { pending: 'orange', denied: 'red', granted: 'green', used: 'green' }[row.status] || 'blue'
-  const editable = ctx.writable && row.snapshot
+  const editable = ctx.writable && row.kind === 'git' && row.snapshot
   const result = row.status === 'used' ? results[row.result] || 'Результат неизвестен' : states[row.decision]
   const summary = [row.via, result !== badge && result].filter(Boolean).join(' · ')
-  return el('article', { class: 'panel request' },
+  const card = el('article', { class: 'panel request' },
     div('flex wrap', link([space?.providerKey && el('span', { class: 'contour', title: space.provider,
       'aria-label': space.provider }, brand(space.providerKey)),
-      space?.name || ctx.ws], 'overview', ctx.ws),
+      `${row.workspaceName || space?.name || row.ws} · ${row.ws}`], 'overview', row.ws),
       row.created && el('time', {}, time(row.created)), el('span', { class: 'end' }, pill(badge, color))),
     el('h3', {}, row.title), row.detail && el('p', {}, row.detail),
-    fold(`${row.kind.toUpperCase()} #${row.id} · Подробности`, sheet(fields)),
+    fold(`${row.kind.toUpperCase()} #${row.id} · Подробности`, sheet(fields())),
+    row.kind === 'git' && link('Политики Git · '+row.ws,'policies',row.ws,'','textlink'),
     pending ? div('flex controls wrap', el('small', { class: 'grow' },
       row.reason || (editable ? 'Dashboard' : 'Режим чтения')),
       editable ? [decide(false), decide(true)] : null)
       : summary && el('small', {}, summary))
+  return card
 }
 
 function inbox(ctx) {
   const history = ctx.item === 'history'
-  const rows = ctx.data.requests
-  const active = rows.filter(r => r.status === 'pending').sort((a,b) =>
-    Date.parse(a.created) - Date.parse(b.created))
-  const past = rows.filter(r => r.status !== 'pending')
-  const shown = history ? past : active
-  return el('div', {}, el('nav', {},
-    link(`Активные · ${active.length}`, 'inbox', ctx.ws, '', history ? '' : 'active'),
-    link(`История · ${past.length}`, 'inbox', ctx.ws, 'history', history ? 'active' : '')),
-    div('stack', shown.length ? shown.map(r => request(ctx, r)) : history ? 'История пуста' : 'Нет ожидающих запросов'))
+  const nav = el('nav', {class:'inbox-tabs'})
+  const scope = div('inbox-scope flex wrap')
+  const warning = el('p', {role:'alert', hidden:true}, 'Не удалось обновить очередь. Данные могут устареть. ',
+    el('button', {onclick:()=>ctx.checkInbox()}, 'Повторить'))
+  const list = div('stack')
+  let cards = new Map()
+  const queue = ctx.queue = {
+    error() {
+      queue.stale = true
+      warning.hidden = false
+      for (const b of list.querySelectorAll('button')) b.disabled = true
+      queue.validate?.()
+    },
+    update({data, writable}) {
+      const active = data.requests.filter(r => r.status === 'pending').sort((a,b) =>
+        Date.parse(a.created) - Date.parse(b.created))
+      const past = data.requests.filter(r => r.status !== 'pending')
+      const spaces = data.spaces || ctx.spaces
+      const selected = spaces.find(s => s.slug === ctx.ws) || (spaces.length === 1 && spaces[0])
+      const events = selected ? link(`Уведомления · ${selected.unread}`, 'events', selected.slug) :
+        spaces.length > 0 && el('a', {href:'#', onclick:event=>{
+          event.preventDefault()
+          pickWorkspace(ctx,'events',spaces)
+        }}, 'Уведомления')
+      const anchor = window.scrollY > 0 && [...list.children].find(node => node.getBoundingClientRect().bottom > 0)
+      const top = anchor && anchor.getBoundingClientRect().top
+      nav.replaceChildren(link(`Активные · ${active.length}`, 'inbox', ctx.ws, '', history ? '' : 'active'),
+        link(`История · ${past.length}`, 'inbox', ctx.ws, 'history', history ? 'active' : ''))
+      if (events) nav.append(events)
+      const note = selected ? `Уведомления только для ${selected.name} · ${selected.slug}.` :
+        'Для уведомлений выберите воркспейс.'
+      scope.replaceChildren(el('small',{},data.local ?
+        `Общая очередь недоступна. Показаны согласования только для ${ctx.ws}. ${note}` :
+        `Согласования всех доступных воркспейсов. ${note}`))
+      if (data.local && spaces.length > 1) scope.append(el('button',{
+        onclick:()=>pickWorkspace(ctx,'inbox',spaces)},'Сменить воркспейс'))
+      const next = new Map()
+      const shown = history ? past : active
+      const changedAccess = ctx.writable !== writable
+      if (changedAccess && ctx.roleBadge) {
+        ctx.roleBadge.className = writable ? 'pill orange' : 'pill muted'
+        ctx.roleBadge.textContent = writable ? 'Владелец' : 'Чтение'
+      }
+      ctx.data = data
+      ctx.writable = writable
+      // Keep a card (and any confirmation attached to it) only for the
+      // exact same preview, including workspace, binding and server ticket.
+      for (const row of shown) {
+        const key = JSON.stringify([row.ws,row.kind,row.id])
+        const old = cards.get(key)
+        const preview = JSON.stringify(row)
+        const same = old && !changedAccess && old.preview === preview
+        const card = same ? old.card : request(ctx,row)
+        if (!same && old?.card.querySelector('details').open) card.querySelector('details').open = true
+        next.set(key,{card,preview})
+      }
+      for (const [key,{card}] of cards) if (next.get(key)?.card !== card) card.remove()
+      if (!shown.length) list.replaceChildren(history ? 'История пуста' : 'Нет ожидающих запросов')
+      else {
+        if (!cards.size) list.replaceChildren()
+        let before = list.firstChild
+        for (const {card} of next.values()) {
+          if (card !== before) list.insertBefore(card,before)
+          before = card.nextSibling
+        }
+      }
+      cards = next
+      if (queue.stale) for (const b of list.querySelectorAll('button')) b.disabled = false
+      queue.stale = false
+      warning.hidden = true
+      queue.validate?.()
+      if (anchor?.isConnected) window.scrollBy(0,anchor.getBoundingClientRect().top - top)
+    },
+  }
+  queue.update(ctx)
+  return div('inbox',nav,scope,warning,list)
 }
 
 function editLevel(ctx, row, target, scope) {
@@ -167,16 +271,72 @@ function overrides(ctx,ops,target,scope) {
   return Object.entries(ops).map(([op,level]) => operation(ctx,{op,title:op,level,source:null},target,scope))
 }
 
+function channels(ctx) {
+  const {ws} = ctx
+  const command = `jwu -W ${ws} git channels`
+  const {channels:before, channelEditor:snapshot} = ctx.data
+  const editable = ctx.writable && typeof snapshot === 'string' && snapshot.length > 0
+  const names = {cli:'Терминал', dashboard:'Dashboard', telegram:'Telegram'}
+  const format = items => items.map(id=>names[id] || id).join(', ')
+  const inputs = Object.keys(names).map(value=>el('input',{
+    type:'checkbox', value, checked:before.includes(value), disabled:!editable, onchange:validate,
+  }))
+  const selected = () => inputs.filter(input=>input.checked).map(input=>input.value)
+  const error = el('small',{role:'alert',hidden:true},'Оставьте хотя бы один локальный канал: Терминал или Dashboard.')
+  const save = el('button',{disabled:true,onclick:preview},'Изменить каналы')
+  function validate() {
+    const after = selected()
+    error.hidden = after.includes('cli') || after.includes('dashboard')
+    save.disabled = !editable || !error.hidden || (after.length === before.length && after.every(id=>before.includes(id)))
+  }
+  function preview() {
+    validate()
+    if (save.disabled || !ctx.isCurrent()) return
+    const after = selected()
+    const submit = el('button',{class:'primary',onclick:async()=>{
+      if (submit.disabled || !ctx.isCurrent() || !submit.closest('dialog')?.open) return
+      submit.disabled = save.disabled = true
+      for (const input of inputs) input.disabled = true
+      let message
+      try {
+        const result = await ctx.post('policy',{target:'channels',before,after,snapshot},ws)
+        if (!result.ok || !Array.isArray(result.channels)) throw Error()
+        message = `Каналы Git · ${ws}: ${format(result.channels)}`
+      } catch {
+        message = 'Изменение каналов не подтверждено. Сверьте текущие настройки перед повтором.'
+      }
+      if (ctx.isCurrent() && save.isConnected) {
+        ctx.notify(message)
+        submit.closest('dialog')?.close()
+        await ctx.refresh()
+      }
+    }},'Сохранить каналы')
+    ctx.dialog('Изменить каналы Git?',div('stack',
+      sheet([['Воркспейс',`${ctx.current.name} · ${ws}`],['Сейчас',format(before)],['После изменения',format(after)]]),
+      div('brief','При включённом Dashboard подтверждать Git-запросы смогут все клиенты и плагины с доступом к административному серверу. Изменение каналов само по себе не одобряет запросы.'),
+      submit))
+  }
+  return el('section',{class:'panel stack git-channels'},el('h3',{},'Где подтверждать Git-запросы'),
+    div('flex wrap',inputs.map(input=>el('label',{class:'check'},input,names[input.value]))),
+    el('small',{},'Telegram использует текущий маршрут. Чтобы включить или настроить бота, откройте настройки в терминале.'),
+    editable ? [error,save] : [
+      el('small',{},'Просмотр в терминале: ',el('code',{},command)),
+      el('small',{},'Владелец может заменить набор каналов: ',el('code',{},`${command} --set cli,dashboard`)),
+      el('small',{},'Добавить Telegram к текущим каналам: ',el('code',{},`${command} --add telegram`)),
+    ])
+}
+
 function policies(ctx) {
   const d = ctx.data
   return el('div', {}, el('h2', {}, `Права · ${ctx.current?.name || ctx.ws}`),
+    channels(ctx),
     muted(`Защита Git ${d.guard ? 'включена' : 'выключена'} · Базовые уровни воркспейса`),
     check(ctx),
     box(...d.operations.map(row => operation(ctx, row,'workspace','Базовый уровень воркспейса'))),
     muted('Приоритет: правила репозитория → правила воркспейса → операции репозитория → базовые уровни.'),
     link('Согласования', 'inbox', ctx.ws, '', 'textlink'),
-    fold('Параметры допуска Git', sheet([['Каналы', d.channels.join(', ')],
-      ['Срок запроса', `${d.request_ttl} с`], ['Срок допуска', `${d.grant_ttl} с`], ['Привязка', d.bind]])),
+    fold('Параметры допуска Git', sheet([['Срок запроса', `${d.request_ttl} с`],
+      ['Срок допуска', `${d.grant_ttl} с`], ['Привязка', d.bind]])),
     div('stack policy-groups', d.rules.map((r,i) => box(div('policy-heading',
       el('b', {}, `${r.scope} · ${r.name}${r.enabled ? '' : ' · выключено'}`),
       el('small',{},`Ветки: ${r.branch} · ключ: ${r.key} · где: ${r.where === 'any' ? 'везде' : r.where}`)),

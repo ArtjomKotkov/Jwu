@@ -13,6 +13,7 @@ def route(tmp_path, monkeypatch):
         dest = store.get_workspace_by_slug("work")
         src = store.create_workspace("demo")
         store.use_workspace(src.id)
+        gp.save(store, gp.Policy(grant_via=["telegram", "cli"]))
         store.set_workspace_settings(dest.id, {"telegram.chat_id": "42"})
         store.set_workspace_secret(dest.id, "telegram.token", "123:fake")
         sent = []

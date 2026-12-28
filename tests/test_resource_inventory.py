@@ -529,6 +529,23 @@ def test_container_with_matching_cross_job_prefix_stays_registered(state):
     assert store.job_resources(peer.id) == before
 
 
+def test_registration_returns_warning_in_cli_and_mcp(state, tmp_path, monkeypatch):
+    store, job, _ = state
+    ws = store.get_workspace(store.workspace_id)
+    path = tmp_path.resolve() / 'review-export'
+    path.mkdir(mode=0o700)
+    monkeypatch.setattr(mcp, '_resolve', lambda workspace: ws)
+    monkeypatch.setattr(mcp, '_store_only', lambda workspace: store)
+    result = asyncio.run(mcp.jwu_job_resource(job.id, 'path', str(path), workspace=ws.slug, relation='owned'))
+    assert result['ok'] and result['compose_project'] in result['warning']
+    monkeypatch.setattr(cli, '_store', lambda: nullcontext(store))
+    cmd = ['-W', ws.slug, 'job', 'resource', str(job.id), '--kind', 'path', '--ref', str(path),
+           '--relation', 'owned']
+    reply = CliRunner().invoke(cli.app, cmd)
+    assert reply.exit_code == 0 and result['warning'] in ' '.join(reply.output.split()), reply.output
+    assert len(store.job_resources(job.id)) == 1
+
+
 @pytest.mark.parametrize('tool', ['resource', 'ports'])
 def test_mcp_resource_writes_require_the_exact_workspace_before_write(state, tmp_path, monkeypatch, tool):
     store, job, docker = state

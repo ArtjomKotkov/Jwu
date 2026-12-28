@@ -56,6 +56,7 @@ async function checkWorkspaceSync(browser,engine) {
 async function check(engine,width) {
   const browser=await engine.launch(engine===chromium?{channel:'chrome'}:{})
   try {
+    await require('./inbox.cjs')(browser,width)
     await checkWorkspaceSync(browser,engine)
     const page=await browser.newPage({viewport:{width,height:840}})
     page.setDefaultTimeout(4000)

@@ -49,6 +49,12 @@ def as_job(store, path):
     return job
 
 
+def enable_telegram(store):
+    policy = gp.load(store)
+    policy.grant_via = ["telegram", "cli"]
+    gp.save(store, policy)
+
+
 def expected(plan):
     return {key: plan[key] for key in ("expected_head", "expected_remote_sha", "expected_destination")}
 
@@ -162,16 +168,86 @@ def test_mcp_commit_preview_and_stale_file(store, repo, monkeypatch, shared):
 @pytest.mark.parametrize("available", [True, False])
 def test_dashboard_only_requires_available_channel(store, repo, available):
     policy = gp.Policy(grant_via=["dashboard"], ops={"push": "grant"})
-    if not available:
-        policy.rules.append(gp.Rule(where="job", ops={"push": "deny"}))
+    policy.rules.append(gp.Rule(where="job", ops={"push": "deny"}))
     gp.save(store, policy)
     with pytest.raises(go.Blocked) as exc:
-        go.gate(go.context(store, str(repo)), "push")
+        go.gate(go.context(store, str(repo)), "push", detail="x" * (4096 if available else 4097))
     assert ("jwu_git_grant_wait" in exc.value.ask_user) is available
     if available:
         assert "Dashboard" in exc.value.ask_user
     else:
         assert "нет подтверждённого канала" in exc.value.reason
+
+
+@pytest.mark.parametrize("where", ["main", "job"])
+def test_dashboard_uses_verified_origin_and_copy_through_commit(store, repo, where):
+    from jwu.web import access
+
+    ws = store.get_workspace(store.workspace_id)
+    if where == "job":
+        as_job(store, repo)
+    policy = gp.Policy(ops={"commit": "deny"}, repos=[
+        gp.Repo(remote="@*.test/proj/*", rules=[
+            gp.Rule(name="review", where=where, branch=["dev*"], ops={"commit": "grant"}),
+            gp.Rule(ops={"commit": "deny"}),
+        ]),
+    ])
+    gp.save(store, policy)
+    (repo / "a.txt").write_text("review me\n")
+
+    def context(host):
+        sh(repo, "remote", "set-url", "origin", f"https://user:private@{host}/proj/app.git")
+        return go.context(store, str(repo), notify=lambda *_: pytest.fail("Telegram is opt-in"))
+
+    def commit(ctx):
+        return go.commit(ctx, "test change", files=["a.txt"])
+
+    def blocked(host):
+        with pytest.raises(go.Blocked) as exc:
+            commit(context(host))
+        assert f"Dashboard → Согласования → запрос #{exc.value.grant_id}" in exc.value.ask_user
+        assert f"jwu -W {ws.slug} git grant {exc.value.grant_id}" in exc.value.ask_user
+        return exc.value.grant_id
+
+    first = blocked("one.test")
+    second = blocked("two.test")
+    assert first != second and blocked("one.test") == first
+    inbox = access.view(store, ws, "inbox", "", session="owner", writable=True)["requests"]
+    row = next(item for item in inbox if item["id"] == first)
+    assert (row["where"], row["server"]) == (where, "one.test")
+    assert row["rule"] == "репозиторий @*.test/proj/* · review: grant"
+    assert row["detail"].startswith(gp.PROXY_GRANT_PREFIX)
+    assert "private" not in str(inbox) + store.get_workspace_meta(f"grant.context.{first}")
+    payload = dict(kind="git", id=first, snapshot=row["snapshot"], allow=True)
+    for extra in (dict(where=where), dict(server="one.test"), dict(id=second)):
+        with pytest.raises(ValueError):
+            access.decide(store, ws, {**payload, **extra}, session="owner")
+    assert access.decide(store, ws, payload, session="owner")["status"] == "granted"
+    assert blocked("two.test") == second
+    assert gp.grant_status(store, first)["status"] == "granted"
+    assert commit(context("one.test"))["committed"]
+    assert gp.grant_status(store, first)["status"] == "used"
+    assert gp.grant_status(store, second)["status"] == "pending"
+    assert sh(repo, "show", "HEAD:a.txt") == "review me"
+
+
+def test_server_binding_without_server_rules_and_ambiguous_origin(store, repo):
+    sh(repo, "remote", "set-url", "origin", "git@one.test:proj/app.git")
+    with pytest.raises(go.Blocked) as first:
+        go.gate(go.context(store, str(repo)), "tag", detail="v1")
+    sh(repo, "remote", "set-url", "origin", "git@two.test:proj/app.git")
+    with pytest.raises(go.Blocked) as second:
+        go.gate(go.context(store, str(repo)), "tag", detail="v1")
+    assert first.value.grant_id != second.value.grant_id
+    sh(repo, "remote", "set-url", "--add", "origin", "git@three.test:proj/app.git")
+    ambiguous = go.context(store, str(repo))
+    assert go.status(ambiguous)["branch"] == "develop"
+    with pytest.raises(go.GitOpError, match="origin"):
+        go.gate(ambiguous, "tag", detail="v1")
+    with pytest.raises(go.GitOpError, match="origin"):
+        go.switch(ambiguous, "other", create=True)
+    assert sh(repo, "branch", "--show-current") == "develop"
+    assert len(gp.pending_grants(store)) == 2
 
 
 def test_patch_recheck_preserves_new_claim(store, repo, monkeypatch):
@@ -384,6 +460,7 @@ def test_push_grant_exact_destination(store, repo, monkeypatch):
 
 
 def test_push_to_develop_needs_grant_not_just_yes(store, repo):
+    enable_telegram(store)
     as_job(store, repo)
     ctx = go.context(store, str(repo))
     sent = []
@@ -393,7 +470,7 @@ def test_push_to_develop_needs_grant_not_just_yes(store, repo):
     with pytest.raises(go.Blocked) as e:
         reviewed_push(ctx, user_approved=True)                 # «да» не хватает
     b = e.value.to_dict()
-    assert b["blocked"] == "grant" and b["grant_id"] and "jwu git grant" in b["ask_user"] and len(sent) == 1
+    assert b["blocked"] == "grant" and b["grant_id"] and "jwu -W work git grant" in b["ask_user"] and len(sent) == 1
     with pytest.raises(go.Blocked):                      # повтор — тот же запрос, без второго уведомления
         reviewed_push(ctx, user_approved=True)
     assert len(sent) == 1
@@ -595,6 +672,7 @@ def test_status_and_log(store, repo):
 
 
 def test_grant_without_bot_does_not_claim_sent(store, repo):
+    enable_telegram(store)
     as_job(store, repo)
     ctx = go.context(store, str(repo))
     ctx.notify = lambda st, req: False                   # бот у воркспейса не настроен
@@ -602,11 +680,72 @@ def test_grant_without_bot_does_not_claim_sent(store, repo):
     go.commit(ctx, "six", user_approved=True)
     with pytest.raises(go.Blocked) as e:
         reviewed_push(ctx, user_approved=True)
-    assert "Telegram" not in e.value.ask_user and "jwu git grant" in e.value.ask_user
+    assert "Telegram" not in e.value.ask_user and "jwu -W work git grant" in e.value.ask_user
 
 
 class DeliveryRejected(RuntimeError):
     delivery_unknown = False
+
+
+@pytest.mark.parametrize("fallback", ["dashboard", "cli"])
+def test_delivery_limit_keeps_other_channels_live(store, repo, monkeypatch, fallback):
+    from jwu.core import gitgrant
+    from jwu.web import access
+
+    policy = gp.load(store)
+    policy.grant_via = ["telegram", fallback]
+    gp.save(store, policy)
+    attempts = []
+
+    def rejected(st, req):
+        attempts.append(req["id"])
+        raise DeliveryRejected("private")
+
+    monkeypatch.setattr(gitgrant, "notify", rejected)
+    ctx = go.context(store, str(repo), notify=rejected)
+    with pytest.raises(go.Blocked) as exc:
+        go.gate(ctx, "tag", detail="v1")
+    gid = exc.value.grant_id
+    for _ in range(gp.NOTIFY_ATTEMPTS + 1):
+        assert gitgrant.resend_pending(store) == 0
+    with pytest.raises(go.Blocked) as again:
+        go.gate(ctx, "tag", detail="v1")
+    assert again.value.grant_id == gid and "Telegram" not in again.value.ask_user
+    assert attempts == [gid] * gp.NOTIFY_ATTEMPTS
+    assert gp.grant_status(store, gid)["status"] == "pending"
+    if fallback == "cli":
+        gp.answer_grant(store, gid, via="cli", allow=True)
+    else:
+        ws = store.get_workspace(store.workspace_id)
+        row, = access.view(store, ws, "inbox", "", session="owner", writable=True)["requests"]
+        access.decide(store, ws, dict(kind="git", id=gid, snapshot=row["snapshot"], allow=True), session="owner")
+    go.gate(ctx, "tag", detail="v1")
+    assert gp.grant_status(store, gid)["status"] == "used"
+
+
+def test_disable_telegram_stops_pending_retries(store, repo, monkeypatch):
+    from jwu.core import gitgrant
+
+    enable_telegram(store)
+    attempts = []
+
+    def rejected(st, req):
+        attempts.append(req["id"])
+        raise DeliveryRejected()
+
+    monkeypatch.setattr(gitgrant, "notify", rejected)
+    with pytest.raises(go.Blocked) as exc:
+        go.gate(go.context(store, str(repo), notify=rejected), "tag")
+    req, = gp.pending_grants(store)
+    policy = gp.load(store)
+    policy.grant_via = ["cli", "dashboard"]
+    gp.save(store, policy)
+    assert gitgrant.resend_pending(store) == 0
+    assert gp.notify_grant(store, req, rejected) == "skipped"
+    assert attempts == [exc.value.grant_id]
+    assert gp.grant_status(store, req["id"])["status"] == "pending"
+    with pytest.raises(gp.PolicyError, match="выключен"):
+        gp.answer_grant(store, req["id"], via="telegram", allow=True)
 
 
 @pytest.mark.parametrize("daemon_first", [False, True])
@@ -614,6 +753,7 @@ class DeliveryRejected(RuntimeError):
 def test_unknown_grant_delivery_never_replayed(store, repo, monkeypatch, daemon_first, marked):
     from jwu.core import gitgrant
 
+    enable_telegram(store)
     as_job(store, repo)
     ctx = go.context(store, str(repo))
     attempts = []
@@ -651,6 +791,7 @@ def test_grant_notify_failure_logged_and_resent_by_daemon(store, repo, monkeypat
     """Явный отказ из сессии — ошибка в журнале, запрос досылает демон, один раз."""
     from jwu.core import gitgrant
 
+    enable_telegram(store)
     as_job(store, repo)
     ctx = go.context(store, str(repo))
 
@@ -679,6 +820,9 @@ def test_grant_request_dropped_after_three_failed_sends(store, repo, monkeypatch
     """Бот не отвечает: три попытки (сессия + демон), дальше запрос снят — копии в чате не множатся."""
     from jwu.core import gitgrant
 
+    policy = gp.load(store)
+    policy.grant_via = ["telegram"]
+    gp.save(store, policy)
     as_job(store, repo)
     ctx = go.context(store, str(repo))
 

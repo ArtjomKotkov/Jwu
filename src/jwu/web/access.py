@@ -28,20 +28,31 @@ def _ticket(session, snapshot):
 
 
 def _git_request(store, row, config, session):
+    row = git.grant_record(store, row)
     state = git.grant_status(store, row["id"])
     deadline = datetime.fromisoformat(row["created_at"]) + timedelta(seconds=config.request_ttl)
-    decision = git.decide(config, row["op"], remote=row["remote"], branch=row["branch"])
-    reason = git.dashboard_block(row, config)
+    try:
+        decision = git.grant_decision(row, config)
+        rule = f"{decision.rule}: {decision.level}"
+        reason = git.dashboard_block(row, config)
+    except git.PolicyError:
+        # A legacy direct grant could contain an unknown operation.
+        rule = ""
+        reason = "Не удалось проверить операцию Git. Решение недоступно."
     if CHANNEL not in config.grant_via:
         reason += " Каналы Git: " + ", ".join(v for v in config.grant_via if v in git.GRANT_VIA) + "."
     title = f'{row["op"]} · {row["remote"]} · {row["branch"]}'
     detail = text(row["detail"], 4096)
-    if not reason and (text(title, 1600) != title or detail != row["detail"] or any(
+    server = row.get("server", "")
+    if not reason and (text(title, 1600) != title or detail != row["detail"]
+                       or text(rule) != rule or text(server) != server or any(
             text(row[k]) != row[k] for k in ("op", "remote", "branch", "head_sha"))):
         reason = "Нельзя подтвердить запрос с неполным превью."
     exact = git._exact_grant(row["op"], row["detail"])
     binding = "HEAD, детали и работа" if exact else (
         "HEAD" if config.grant_bind == "head" and row["head_sha"] else "Без привязки к HEAD")
+    if row.get("where") and not exact:
+        binding += ", детали"
     return {
         "kind": "git", "id": row["id"], "status": state["status"],
         "decision": state["decision"], "result": state.get("result"),
@@ -50,7 +61,8 @@ def _git_request(store, row, config, session):
         "title": text(title, 1600), "binding": binding, "ttl": config.grant_ttl,
         "op": text(row["op"]), "remote": text(row["remote"]), "branch": text(row["branch"]),
         "detail": detail, "head": text(row["head_sha"]), "job": row["job_id"],
-        "rule": text(f"{decision.rule}: {decision.level}"), "reason": reason,
+        "where": row.get("where", ""), "server": text(server),
+        "rule": text(rule), "reason": reason,
         "snapshot": _ticket(session, git.grant_snapshot(row, config))
         if session and not reason and state["status"] == "pending" else None,
     }
@@ -104,8 +116,8 @@ def _effective(config, item):
     ]}
 
 
-def _editor_token(ws, config, session):
-    data = json.dumps(["levels", ws.id, ws.created_at, ws.slug, asdict(config)], sort_keys=True)
+def _editor_token(ws, config, session, purpose="levels"):
+    data = json.dumps([purpose, ws.id, ws.created_at, ws.slug, asdict(config)], sort_keys=True)
     return hmac.new(session.encode(), data.encode(), hashlib.sha256).hexdigest()
 
 
@@ -134,6 +146,7 @@ def view(store, ws, page, item, *, session, writable, editor=False):
     return {
         "effective": _effective(config, item),
         "editor": _editor_token(ws, config, session) if writable and editor and session else "",
+        "channelEditor": _editor_token(ws, config, session, "channels") if writable and editor and session else "",
         "guard": config.guard, "channels": [text(v) for v in config.grant_via],
         "request_ttl": config.request_ttl, "grant_ttl": config.grant_ttl,
         "bind": text(config.grant_bind), "rules": rules, "repos": repos,
@@ -163,15 +176,30 @@ def decide(store, ws, payload, *, session):
         raise ValueError("Запрос истёк или уже обработан.")
     row = git._grant_row(store, payload["id"])
     request = _git_request(store, row, config, session)
-    if not request["snapshot"] or not hmac.compare_digest(payload["snapshot"].encode(), request["snapshot"].encode()):
+    snapshot = git.grant_snapshot(row, config)
+    if (not request["snapshot"] or request["snapshot"] != _ticket(session, snapshot)
+            or not hmac.compare_digest(payload["snapshot"].encode(), request["snapshot"].encode())):
         raise ValueError(request["reason"] or "Запрос изменился.")
     answer = git.answer_grant(store, row["id"], allow=payload["allow"], via=CHANNEL,
-                              expected_snapshot=git.grant_snapshot(row, config))
+                              expected_snapshot=snapshot, check_route=lambda: _scope(store, ws))
     return {"ok": True, "status": answer["status"]}
 
 
 def policy(store, ws, payload, *, session, editor=False):
     if editor and session and isinstance(payload, dict) and "target" in payload:
+        if payload["target"] == "channels":
+            if (payload.keys() != {"target", "before", "after", "snapshot"}
+                    or not isinstance(payload["snapshot"], str)):
+                raise ValueError("Нужен точный выбор каналов.")
+            with store.job_write():
+                _scope(store, ws)
+                config = git.load_existing(store, ws.id)
+                token = _editor_token(ws, config, session, "channels")
+                if (payload["before"] != config.grant_via
+                        or not hmac.compare_digest(payload["snapshot"].encode(), token.encode())):
+                    raise ValueError("Политика изменилась. Обновите страницу.")
+                git.edit_channels_locked(store, config, payload["after"], source="dashboard")
+            return {"ok": True, "channels": config.grant_via}
         if (payload.keys() != {"target", "op", "before", "after", "snapshot"}
                 or not all(isinstance(v, str) for v in payload.values())):
             raise ValueError("Некорректный запрос редактора")

@@ -7,11 +7,11 @@
 
 ## Установка
 
-Для Jwu 4.4.2 нужны Python 3 версии 3.10 или новее и [pipx](https://pipx.pypa.io).
+Для Jwu 4.4.3 нужны Python 3 версии 3.10 или новее и [pipx](https://pipx.pypa.io).
 В каталоге с проверенным пакетом выполните:
 
 ```bash
-pipx install ./jwu-4.4.2-py3-none-any.whl
+pipx install ./jwu-4.4.3-py3-none-any.whl
 jwu --help
 ```
 
@@ -140,7 +140,7 @@ jwu install --for opencode --core-only
 ## OpenCode V2
 
 Установщик выбирает `OPENCODE_CONFIG_DIR`, затем `$XDG_CONFIG_HOME/opencode`,
-по умолчанию `~/.config/opencode`. Базовый комплект 4.4.2 содержит 32 скилла
+по умолчанию `~/.config/opencode`. Базовый комплект 4.4.3 содержит 32 скилла
 в `skills/`, 10 агентов в `agents/` и общий регламент `jwu-rules.md`.
 Модель и доступы к проекту настраивает владелец в клиенте.
 

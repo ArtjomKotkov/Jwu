@@ -98,6 +98,14 @@ def test_remote_policy_uses_destination_before_any_update(repo):
     assert git(repo, "rev-parse", "@{upstream}") == git(remote, "rev-parse", "topic")
 
 
+def test_multiple_urls_still_allow_status_but_not_writes(repo):
+    git(repo, "remote", "set-url", "--add", "origin", "https://other.test/example/project.git")
+    result = proxy(repo, "status", "--short")
+    assert result.returncode == 0 and result.stdout == git(repo, "status", "--short")
+    assert proxy(repo, "switch", "-c", "other").returncode != 0
+    assert git(repo, "branch", "--show-current") == b"develop\n"
+
+
 def test_push_ask_is_bound_to_actual_tip(repo):
     args = ("push", "origin", "HEAD:review/one")
     def snapshot():
@@ -113,15 +121,27 @@ def test_push_ask_is_bound_to_actual_tip(repo):
     assert git(repo.parent / "origin.git", "rev-parse", "review/one") == git(repo, "rev-parse", "HEAD")
 
 
-def test_grant_owner(repo):
+@pytest.mark.parametrize("channel", ["cli", "dashboard"])
+def test_grant_owner(repo, channel):
+    from jwu.web import access
+
     p = proxy(repo, "push", "origin", "develop")
     assert p.returncode
     with Store(db_path()) as store:
         store.use_workspace(store.get_workspace_by_slug("team").id)
         req, = gp.pending_grants(store)
         assert req["op"] == "push" and req["branch"] == "develop"
-        gp.answer_grant(store, req["id"], allow=True, via="cli",
-                        expected_snapshot=gp.grant_snapshot(req, gp.load(store)))
+        assert f"запрос #{req['id']}" in p.stderr.decode()
+        assert req["where"] == "main" and req["server"] == ""
+        if channel == "cli":
+            gp.answer_grant(store, req["id"], allow=True, via="cli",
+                            expected_snapshot=gp.grant_snapshot(req, gp.load(store)))
+        else:
+            ws = store.get_workspace(store.workspace_id)
+            item, = access.view(store, ws, "inbox", "", session="owner", writable=True)["requests"]
+            assert item["detail"] == req["detail"] and item["detail"].startswith(gp.PROXY_GRANT_PREFIX)
+            payload = dict(kind="git", id=req["id"], allow=True, snapshot=item["snapshot"])
+            assert access.decide(store, ws, payload, session="owner")["status"] == "granted"
     p = proxy(repo, "push", "origin", "develop")
     assert p.returncode == 0, p.stderr
     with Store(db_path()) as store:

@@ -4772,10 +4772,11 @@ def job_resource(
     relation: Optional[str] = typer.Option(None, "--relation", help="owned (свой) или attached (подключённый)."),
 ) -> None:
     """Записать ресурс в реестр работы. Закрытие не удаляет ресурсы."""
-    from ..core import jobspace
+    from ..core import jobspace, path_purge
 
     with _store() as store:
-        if local_ops.get_job(store, job_id) is None:
+        job = local_ops.get_job(store, job_id)
+        if job is None:
             err.print(f"[red]Работа #{job_id} не найдена.[/red]")
             raise typer.Exit(code=1)
         try:
@@ -4784,6 +4785,8 @@ def job_resource(
             err.print(str(exc), markup=False)
             raise typer.Exit(code=1) from exc
     console.print(f"Запомнил за работой #{job_id}: {kind} {ref}")
+    if warning := path_purge.registration_warning(job, kind, ref, relation):
+        err.print(warning, markup=False)
 
 
 @job_app.command("reconcile")
@@ -5460,10 +5463,72 @@ def _answer_git_request(store, request, *, deny):
         raise gp.PolicyError("Нет активного воркспейса")
     _emit_json({"workspace": ws.slug, "request": request, "op": row["op"], "remote": row["remote"],
                 "branch": row["branch"], "head": row["head_sha"], "detail": row["detail"],
+                "where": row.get("where"), "server": row.get("server"),
                 "job": row["job_id"], "grant_seconds": current.grant_ttl, "expires_in": state["expires_in"]})
     if not typer.confirm("Отказать?" if deny else "Выдать разовый допуск на показанный запрос?", default=False):
         raise typer.Exit(code=1)
     return gp.answer_grant(store, request, allow=not deny, via="cli", expected_snapshot=snapshot)
+
+
+@git_app.command("channels")
+def git_channels(ctx: typer.Context,
+                 channels: Optional[str] = typer.Option(None, "--set", help="Заменить список: cli,dashboard,telegram."),
+                 add: Optional[str] = typer.Option(None, "--add", help="Добавить каналы через запятую, сохранив остальные."),
+                 all_active: bool = typer.Option(False, "--all-active", help="Показать все активные или добавить им каналы.")) -> None:
+    """Где подтверждать Git-запросы. Без --set и --add показывает текущие каналы."""
+    from ..core import gitpolicy as gp
+
+    single = explicit_workspace(ctx.find_root())
+    if single == all_active or (all_active and (channels is not None or _WORKSPACE_ARG)):
+        raise typer.BadParameter("Для одного проекта укажите -W, для просмотра или добавления всем — --all-active.")
+    if channels is not None and add is not None:
+        raise typer.BadParameter("Выберите --set или --add.")
+    value = channels if channels is not None else add
+    if value is not None and not _owner_terminal():
+        _policy_fail(gp.PolicyError("Нужен отдельный терминал владельца"))
+    selected = [item.strip() for item in value.split(",")] if value is not None else []
+    if len(set(selected)) != len(selected) or any(c not in gp.GRANT_VIA for c in selected):
+        _policy_fail(gp.PolicyError("Допустимы cli, dashboard, telegram без повторов."))
+    with (_open_store() if all_active else _store()) as store:
+        def preview():
+            spaces = store.list_workspaces() if all_active else [local_ops.current_workspace(store)]
+            result = []
+            for ws in spaces:
+                if not ws or ws.archived:
+                    raise gp.PolicyError("Нет активного воркспейса")
+                before = gp.load_existing(store, ws.id).grant_via
+                after = selected if channels is not None else before + [c for c in selected if c not in before]
+                if value is not None:
+                    gp.validate_channels(after)
+                result.append((ws.id, ws.created_at, ws.slug, before, after))
+            return result
+
+        try:
+            rows = preview()
+            changes = []
+            for wid, _, slug, before, after in rows:
+                line = f"{slug}: {', '.join(before)}"
+                if set(before) != set(after):
+                    line += f" → {', '.join(after)}"
+                    changes.append((wid, after))
+                typer.echo(line)
+            if not changes:
+                return
+            if any("dashboard" in after for _, after in changes):
+                typer.echo("Решения доступны всем клиентам и плагинам сервера с правами владельца Dashboard.")
+            if any("telegram" in after for _, after in changes):
+                typer.echo("Telegram использует настроенный маршрут и личный чат. Проверьте настройки бота.")
+            if not typer.confirm("Сохранить каналы? Сами запросы не будут одобрены.", default=False):
+                raise typer.Exit(code=1)
+            with store.job_write():
+                if preview() != rows:
+                    raise gp.PolicyError("Список проектов или каналов изменился. Повторите просмотр.")
+                for wid, after in changes:
+                    store.use_workspace(wid)
+                    gp.edit_channels_locked(store, gp.load_existing(store), after, source="cli")
+        except gp.PolicyError as exc:
+            _policy_fail(exc)
+    typer.echo("Каналы согласования Git сохранены.")
 
 
 @git_app.command("grant-route")

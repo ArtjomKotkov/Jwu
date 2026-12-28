@@ -114,7 +114,7 @@ def _policies(ctx, live):
         checks.append(('push', branch))
     policy = gp.load_existing(ctx.store)
     decisions = [gp.decide(policy, op, remote=ctx.remote, branch=b, where='job',
-                           server=live['push_server'] if op == 'push' else '') for op, b in checks]
+                           server=live['push_server'] if op == 'push' else ctx.server) for op, b in checks]
     for d in sorted(decisions, key=lambda d: d.level != 'deny'):
         if d.level not in ('allow', 'ask'):
             raise go.Blocked(d.op, d.level, d.rule, f'{d.op} {d.branch}: {d.level}',

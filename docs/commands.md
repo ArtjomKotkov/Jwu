@@ -197,6 +197,7 @@ jwu -W atlas worklog-chain --on today --start 10:00 --item 'AT-124|30m|Пров�
 | [Задачи, PR и учёт времени](tasks-and-prs.md) | `issue`, `comment`, `prs`, `pr-create`, `pr-edit`, `pr-review`, `pr-reviewers`, `pr-comment`, `pr-task`, `worklogs` |
 | [История ревью](review-history.md) | `review queue`, `review history`, `review compare`, `review misses`, `review fate` |
 | [Git](git.md) | `git policy`, `git repo`, `git rule`, `git grant`, `git local-merge`, `git commit-push`, `git log` |
+| [Каналы согласования Git](git.md#где-подтверждать-git-запросы) | `jwu -W atlas git channels`, `jwu git channels --all-active` |
 | [Интеграции](integrations.md) и [аддоны](addons.md) | `confluence`, `zephyr`, `ssh`, `addons list` |
 | [Профиль и наблюдение за агентами](agents.md) | `voice`, `statusline`, `stats tools`, `workspace chat-target` |
 

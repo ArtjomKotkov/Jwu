@@ -354,7 +354,9 @@ def local_merge(store, path, source, target, *, dry_run=True, expected_source=""
     if dry_run or not result["ok"] or result["kind"] == "already-up-to-date":
         return result
 
-    ctx = go.Ctx(store, path, str(git.root), remote, target_branch, target_sha, "main", gp.load_existing(store))
+    policy = gp.load_existing(store)
+    ctx = go.Ctx(store, path, str(git.root), remote, target_branch, target_sha, "main", policy,
+                 notify=notify, server=go._policy_server(policy, _runner, str(git.root), remote))
     detail = (f"{gp.LOCAL_MERGE_GRANT_PREFIX}{src} ({source_sha}) → {dst} ({target_sha}); "
               f"{result['kind']}; {git.root}; {result['mode']}; plan {result['plan_id']}")
     checks = [("local_merge", target_branch)]
@@ -365,7 +367,9 @@ def local_merge(store, path, source, target, *, dry_run=True, expected_source=""
     def recheck():
         check_source()
         main, current_remote, resource = _repo(store, path, source)
-        if (main.root, current_remote, resource) != (git.root, remote, rid):
+        if ((main.root, current_remote, resource) != (git.root, remote, rid)
+                or gp.load_existing(store) != policy
+                or go._policy_server(policy, _runner, str(main.root), current_remote) != ctx.server):
             raise go.GitOpError("Репозиторий или привязка работы изменились")
         if (_tip(git, src), _tip(git, dst)) != (source_sha, target_sha):
             raise go.GitOpError("Ветки не обновлены: изменились SHA")

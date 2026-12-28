@@ -1476,7 +1476,7 @@ async def jwu_git_push(path: str = "", force: bool = False, dry_run: bool = Fals
     branch, work_branch, expected_head, expected_remote_sha и expected_destination. Передай три expected_* без изменений.
     В режиме PR path и force запрещены. В обычном режиме force — только --force-with-lease при расхождении.
     Под политикой: ask — user_approved после «да»; grant (develop, release* …) — «да» мало,
-    нужен допуск пользователя (запрос уходит в бот; ask_user скажет как); deny — никогда.
+    нужен допуск владельца через разрешённый канал из ask_user (терминал, Dashboard или Telegram); deny — никогда.
     Отказ — ответ {ok: false, blocked, reason, ask_user, retry}: сделай, что в ask_user."""
     from .core import gitops
 
@@ -1580,8 +1580,8 @@ async def jwu_git_undo(path: str = "", ref: str = "", user_approved: bool = Fals
 async def jwu_git_grant_wait(grant_id: int, timeout: int = 150, workspace: Optional[str] = None) -> dict:
     """Git: ждать ответа пользователя на запрос допуска (grant_id из отказа «нужен допуск»).
 
-    Смотрит раз в несколько секунд и возвращается сразу, как только пользователь ответил кнопкой
-    в боте или `jwu git grant` — до timeout секунд (не больше 240). status: granted — повтори
+    Смотрит раз в несколько секунд и возвращается, как только владелец ответил в Dashboard,
+    терминале или Telegram — до timeout секунд (не больше 240). status: granted — повтори
     только тот же заблокированный вызов после сверки; used — допуск израсходован, сверь result и
     фактическое состояние без повтора. denied — отказал; expired — время вышло;
     revoked — канал отключён политикой; dropped — бот не ответил;
@@ -3382,7 +3382,10 @@ async def jwu_job_resource(job_id: int, kind: str, ref: str, workspace: Optional
     relation: owned (создан работой) или attached (подключённый). Укажите workspace явно.
 
     kind: container | volume | network | image | compose | path | worktree. Для path/worktree
-    укажи канонический абсолютный путь. Для своего контейнера предпочтителен полный ID;
+    укажи канонический абсолютный путь. Для своих временных данных, включая диффы ревью,
+    создай приватный каталог с точным именем compose_project из jwu_job_resources прямо под
+    разрешённым временным корнем. Проверь warning: регистрация не гарантирует уборку.
+    Для своего контейнера предпочтителен полный ID;
     при регистрации по имени Jwu запомнит ID обнаруженного контейнера.
     Для worktree принимается только существующая связанная
     копия исходного репозитория, зарегистрированного в этом воркспейсе. Действует общий лимит работы. Docker-ресурсы
@@ -3403,7 +3406,11 @@ async def jwu_job_resource(job_id: int, kind: str, ref: str, workspace: Optional
                                          session=_executor_session())
     except jobspace.JobSpaceError as exc:
         raise ValueError(str(exc)) from exc
-    return _stamp({"ok": True, "id": rid, **jobspace.docker_names(job)}, _resolve(workspace))
+    from .core import path_purge
+    result = {"ok": True, "id": rid, **jobspace.docker_names(job)}
+    if warning := path_purge.registration_warning(job, kind, ref, relation):
+        result["warning"] = warning
+    return _stamp(result, _resolve(workspace))
 
 
 @mcp.tool()

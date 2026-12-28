@@ -313,6 +313,8 @@ def _jwu_verdict(argv: list[str]) -> Optional[Verdict]:
     if len(argv) > 2 and argv[1] in ("-W", "--workspace"):
         words = [a for a in argv[3:] if not a.startswith("-")]
     if words[:1] == ["git"]:
+        if words[1:] == ["channels"] and all(a == "--all-active" for a in argv[argv.index("channels") + 1:]):
+            return Verdict(True)
         rest = tuple(words[1:3])
         if any(rest[:len(r)] == r for r in _JWU_READ_GIT):
             return Verdict(True)

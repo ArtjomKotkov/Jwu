@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import pwd
+import re
 import secrets
 import sqlite3
 import stat
@@ -23,6 +24,28 @@ def _roots():
     tmp = Path("/private/tmp" if sys.platform == "darwin" else "/tmp")
     home = Path(pwd.getpwuid(os.geteuid()).pw_dir)
     return (home / "work/.tmp-work", tmp / "opencode", tmp)
+
+
+def registration_warning(job, kind, ref, relation):
+    """Tracking a path does not automatically make it eligible for removal."""
+    if kind != "path" or relation != "owned":
+        return ""
+    path = Path(ref)
+    expected = jobspace.compose_project(job.uid)
+    if path.parent not in _roots() or path.name != expected:
+        return (f"Путь зарегистрирован, но не подходит для обычной уборки. "
+                f"Для новых файлов используйте отдельный каталог {expected} прямо под разрешённым "
+                "временным корнем. Не присваивайте существующую папку. Для старого диффа ревью "
+                "после закрытия нужна отдельная проверка происхождения.")
+    return ""
+
+
+def _review_path(path, job, row):
+    """Recognize a candidate only. The original directory and its sole diff are checked by fd."""
+    return bool(re.fullmatch(rf"review-{job.id}-[a-z0-9_]{{8}}", path.name)
+            and len(job.prs) == 1 and job.prs[0].pr_id > 0 and job.prs[0].project and job.prs[0].repo
+            and row["meta"].get("relation") == "owned" and row["meta"].get("closed_at")
+            and row["meta"].get("directory"))
 
 
 def _target(store, number, rid):
@@ -46,7 +69,8 @@ def _guard(store, job, row, rows):
     from .job_transfer import pending_operations
 
     path = resource_paths.canonical(row["ref"])
-    if path.parent not in _roots() or path.name != jobspace.compose_project(job.uid):
+    if path.parent not in _roots() or (
+            path.name != jobspace.compose_project(job.uid) and not _review_path(path, job, row)):
         raise Keep("Не подтверждён временный каталог jwu-job<UID> под разрешённым корнем.")
     jobremoval._canonical(path)
     resource_inventory._check_paths(store, row)
@@ -128,6 +152,72 @@ class _ScratchNative(jobremoval._Native):
         return allowed
 
 
+def _numbered_export(diff, files):
+    """Recognize the numbered text emitted by diffmap._numbered_block."""
+    if not diff.endswith("\n") or "\0" in diff:
+        return False
+    headers = []
+    numbered = False
+    for line in diff[:-1].split("\n"):
+        if line.startswith("=== "):
+            headers.append(line[4:].partition(" (было ")[0])
+        elif not headers:
+            return False
+        elif line == "        ⋮":
+            continue
+        elif re.match(r"^ *(?:[0-9]+ +[0-9]+ │ |[0-9]+ {7}│-|[0-9]+ │\+)", line):
+            numbered = True
+        else:
+            return False
+    return numbered and headers == files
+
+
+def _review_diff(scan, fd, node, mount, job, row):
+    """Recover the old single-PR export only, never a general review-* tree."""
+    registered = datetime.fromisoformat(row["created_at"])
+    closed = datetime.fromisoformat(row["meta"]["closed_at"])
+    born = getattr(node, "st_birthtime", None)
+    if (not born or not closed.tzinfo or registered > closed or stat.S_IMODE(node.st_mode) != 0o700
+            or node.st_ctime > registered.timestamp()):
+        raise Keep("Не подтверждены приватность и время регистрации каталога ревью.")
+    names = os.listdir(fd)
+    pr = job.prs[0]
+    if len(names) != 1 or not re.fullmatch(rf"pr-{pr.pr_id}-[a-z0-9_]{{8}}\.diff", names[0]):
+        raise Keep("Ожидается только один дифф связанного PR.")
+    name = names[0]
+    with jobremoval._open_node(fd, name, scan.native, mount) as (_, file, _):
+        if (stat.S_IMODE(file.st_mode) != 0o600 or file.st_nlink != 1
+                or not born <= getattr(file, "st_birthtime", 0) <= file.st_ctime <= registered.timestamp()
+                or not born <= file.st_mtime <= registered.timestamp()):
+            raise Keep("Не подтверждено происхождение файла ревью.")
+        item, raw = scan.file(fd, name, mount, payload_limit=8 * 1024 * 1024, key="worktree:" + name)
+        if scan.receipt["worktree:" + name][0] != jobremoval._stamp(file):
+            raise Keep("Файл ревью изменился во время проверки.")
+    header, _, body = raw.partition(b"\n")
+    try:
+        if len(header) > 65536:
+            raise ValueError
+        info = json.loads(header.decode("utf-8"))
+        diff = body.decode("utf-8")
+        if (not isinstance(info, dict) or type(info.get("pr")) is not int or info["pr"] != pr.pr_id
+                or not isinstance(info.get("files"), list) or not info["files"]
+                or not all(isinstance(f, str) and f for f in info["files"])
+                or not isinstance(info.get("head"), str) or not re.fullmatch("[a-f0-9]{40}", info["head"])
+                or type(info.get("chars")) is not int or info["chars"] != len(diff)
+                or type(info.get("lines")) is not int or info["lines"] != diff.count("\n") + 1
+                or not _numbered_export(diff, info["files"])):
+            raise ValueError
+        reference = re.compile(rf"(?<![\w./-])(?:{re.escape(pr.project)}/)?{re.escape(pr.repo)}"
+                               rf"#{pr.pr_id} на ([a-f0-9]{{8,40}})\b")
+        if not any(r.kind == "summary" and datetime.fromisoformat(r.ts) <= registered
+                   and any(info["head"].startswith(oid) for oid in reference.findall(r.text))
+                   for r in job.records):
+            raise ValueError
+    except (ValueError, TypeError, RecursionError):
+        raise Keep("Не удалось сопоставить дифф с PR и ревизией в журнале до регистрации.") from None
+    return {name: item}
+
+
 def _snapshot(path, job, row):
     native = _ScratchNative()
     scan = jobremoval._Scan(native)
@@ -136,7 +226,12 @@ def _snapshot(path, job, row):
         with jobremoval._open_node(parent, path.name, native, mount, directory=True) as (fd, node, meta):
             _check_origin(job, row, node)
             native.private = not node.st_mode & 0o077
-            files, _ = scan.tree(fd, mount)
+            if path.name == jobspace.compose_project(job.uid):
+                files, _ = scan.tree(fd, mount)
+            elif _review_path(path, job, row):
+                files = _review_diff(scan, fd, node, mount, job, row)
+            else:
+                raise Keep("Не подтверждён тип временного каталога.")
             if ".git" in files or any(Path(name).name == "HEAD" and name[:-4] + "objects" in files for name in files):
                 raise Keep("Обнаружены данные Git.")
             tree = {name: (*scan.receipt["worktree:" + name], value[2]) for name, value in files.items()}
@@ -350,9 +445,15 @@ def purge(store, job_id, resource_id, *, dry_run=True, preview_token="", runner=
                     or current.lifecycle_token != job.lifecycle_token or registration != row or rows != resources):
                 raise Keep("Работа или реестр изменились во время проверки.")
             _guard(store, current, registration, resources)
-            digest = jobcleanup._hash([str(store.path), store.workspace_id, current.uid, current.lifecycle_token,
-                                       current.closing_session, current.assigned_key, rows, cleanup_instructions.scope(store),
-                                       repr(anchor), tree, host])  # Darwin mountpoint is bytes.
+            if path.name != jobspace.compose_project(job.uid) and (
+                    current.prs != job.prs or current.records != job.records):
+                raise Keep("Привязка PR или журнал изменились во время проверки.")
+            proof = [str(store.path), store.workspace_id, current.uid, current.lifecycle_token,
+                     current.closing_session, current.assigned_key, rows, cleanup_instructions.scope(store),
+                     repr(anchor), tree, host]
+            if path.name != jobspace.compose_project(job.uid):
+                proof.append([pr.model_dump() for pr in current.prs])
+            digest = jobcleanup._hash(proof)
             if dry_run:
                 _checked_tree(path, anchor, tree)
                 token = secrets.token_hex(32)

@@ -104,9 +104,6 @@ def test_no_implicit_executor(seeded, tmp_path, monkeypatch):
 
 
 def test_lost_response_and_restart(seeded):
-    policy = gitpolicy.load(seeded)
-    policy.grant_via.append("dashboard")
-    gitpolicy.save(seeded, policy)
     gitpolicy.request_grant(seeded, remote="example/app", branch="topic", op="tag", detail="v1", head="abc")
     view = {"page":"inbox", "ws":"work"}
     with Dashboard(seeded.path, ["work"], True) as server:

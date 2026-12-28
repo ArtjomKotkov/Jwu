@@ -1,4 +1,4 @@
-"""Dashboard sees the same grants as Telegram; it has no implicit channel."""
+"""Dashboard shares Git grants with the terminal and optional Telegram channel."""
 
 import asyncio
 import json
@@ -65,6 +65,7 @@ def test_query_only_expiry_and_workspace(db, monkeypatch):
 
 def test_no_channel_spoof_and_telegram_history(db):
     store, ws = db
+    git.save(store, git.Policy(grant_via=["telegram", "cli"]))
     row = request(store)
     item = read(db)["requests"][0]
     assert item["snapshot"] is None and "telegram" in item["reason"]
@@ -195,7 +196,7 @@ def test_concurrent_previews_cannot_overwrite(db):
 def enabled(db):
     store, _ = db
     config = git.load(store)
-    config.grant_via.append("dashboard")
+    config.grant_via.append("telegram")
     git.save(store, config)
     return git.request_grant(store, remote="example/app", branch="topic", op="tag",
                              detail="v1.0", head="abc")
@@ -207,11 +208,11 @@ def answer(db, allow=True):
     return {"kind": "git", "id": row["id"], "snapshot": row["snapshot"], "allow": allow}
 
 
-def test_opt_in_only_no_direct_or_self_enable(db):
+def test_default_channels_no_direct_dashboard_or_self_enable(db):
     store, _ = db
     for config in (git.Policy(), git.default_policy(), git.load(store), git.from_toml("[git]")):
-        assert config.grant_via == ["telegram", "cli"]
-    assert git.DEFAULT_SETTINGS["grant_via"] == ["telegram", "cli"]
+        assert config.grant_via == ["cli", "dashboard"]
+    assert git.DEFAULT_SETTINGS["grant_via"] == ["cli", "dashboard"]
     with pytest.raises(git.PolicyError):
         git.from_toml("[git.grant.via]\ndashboard = false")
     with pytest.raises(ValueError):
@@ -298,6 +299,115 @@ def test_dashboard_expiry_and_revocation(db, monkeypatch):
     assert not git.consume_grant(store, remote="example/app", branch="topic", op="tag", head="abc")
 
 
+def test_context_required_for_server_rule_and_checked_on_consumption(db):
+    store, _ = db
+    policy = git.Policy(grant_bind="none", repos=[
+        git.Repo(remote="@git.*/example/*", rules=[git.Rule(where="job", ops={"tag": "deny"})]),
+    ])
+    git.save(store, policy)
+    target = dict(remote="example/app", branch="topic", op="tag", head="abc",
+                  detail='jwu_git: tag 123\nserver=git.test where=main')
+    legacy = git.request_grant(store, **target)
+    current = dict(target, where="main", server="git.test")
+    row = git.request_grant(store, **current)
+    another = git.request_grant(store, **dict(current, server="git.other"))
+    assert git.request_grant(store, **current)["id"] == row["id"]
+    items = {r["id"]: r for r in read(db)["requests"]}
+    assert len(items) == 3
+    old = items[legacy["id"]]
+    assert not old["snapshot"] and "сервер" in old["reason"]
+    assert not old["where"] and not old["server"]
+    assert items[another["id"]]["server"] == "git.other"
+    payload = dict(kind="git", id=row["id"], allow=True, snapshot=items[row["id"]]["snapshot"])
+    access.decide(*db, payload, session="owner")
+    for changed in (dict(where="job"), dict(server="git.other"), dict(detail="other"), dict(head="def")):
+        assert not git.consume_grant(store, **{**current, **changed})
+    assert not git.consume_grant(store, **target)
+    assert git.consume_grant(store, **current)["id"] == row["id"]
+    assert not git.consume_grant(store, **current)
+
+
+@pytest.mark.parametrize("change", ["before", "after", "deleted", "deleted_before"])
+def test_context_cannot_be_replaced_during_or_after_decision(db, monkeypatch, change):
+    store, ws = db
+    target = dict(remote="example/app", branch="topic", op="tag", head="abc", where="main", server="git.test")
+    row = git.request_grant(store, **target)
+    key = f"grant.context.{row['id']}"
+    payload = answer(db)
+    original = git.answer_grant
+
+    def replace_context():
+        with Store(store.path, ws.id) as other, other.job_write():
+            if change.startswith("deleted"):
+                other.conn.execute("DELETE FROM meta WHERE key=?", (other.workspace_meta_key(key),))
+            else:
+                other.write_workspace_meta_locked(key, other.get_workspace_meta(key).replace("git.test", "other.test"))
+
+    if change.endswith("before"):
+        def replace_then_answer(*args, **kwargs):
+            replace_context()
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(git, "answer_grant", replace_then_answer)
+        with pytest.raises(git.PolicyError, match="изменились"):
+            access.decide(*db, payload, session="owner")
+        assert not read(db)["requests"][0]["snapshot"]
+        assert git.grant_status(store, row["id"])["status"] == "pending"
+    else:
+        access.decide(*db, payload, session="owner")
+        replace_context()
+        assert git.grant_status(store, row["id"])["status"] == "revoked"
+    assert not git.consume_grant(store, **target)
+    assert not git.consume_grant(store, **dict(target, server="other.test"))
+
+
+def test_changed_server_policy_blocks_existing_request_on_all_channels(db):
+    store, _ = db
+    config = git.Policy(grant_via=["cli", "dashboard", "telegram"])
+    git.save(store, config)
+    row = git.request_grant(store, remote="example/app", branch="topic", op="tag",
+                            head="abc", where="main", server="git.test")
+    payload = answer(db)
+    config.repos.append(git.Repo("@git.test/*", rules=[
+        git.Rule(name="production", where="main", ops={"tag": "deny"})]))
+    current = git.save(store, config)
+    item, = read(db)["requests"]
+    assert "production: deny" in item["rule"] and "deny" in item["reason"] and not item["snapshot"]
+    with pytest.raises(ValueError):
+        access.decide(*db, payload, session="owner")
+    for via in current.grant_via:
+        with pytest.raises(git.PolicyError, match="deny"):
+            git.answer_grant(store, row["id"], allow=True, via=via,
+                             expected_snapshot=git.grant_snapshot(row, current))
+
+
+def test_default_channels_cannot_both_answer_the_same_request(db):
+    store, ws = db
+    row = git.request_grant(store, remote="example/app", branch="topic", op="tag",
+                            head="abc", where="main", server="git.test")
+    snapshot = git.grant_snapshot(row, git.load(store))
+    payload = answer(db)
+    barrier = Barrier(2, timeout=10)
+
+    def decide(channel):
+        with Store(store.path, ws.id) as other:
+            barrier.wait()
+            try:
+                if channel == "cli":
+                    return git.answer_grant(other, row["id"], via=channel, allow=False,
+                                            expected_snapshot=snapshot)["status"]
+                return access.decide(other, ws, payload, session="owner")["status"]
+            except ValueError:
+                return None
+
+    with ThreadPoolExecutor(2) as pool:
+        results = list(pool.map(decide, ["cli", "dashboard"]))
+    assert results in (["denied", None], [None, "granted"])
+    current = git._grant_row(store, row["id"])
+    assert current["via"] == ("cli" if results[0] else "dashboard")
+    assert [entry["decision"] for entry in git.audit_log(store)] == [f"grant:{current['status']}"]
+
+
 def test_changed_request_and_disabled_channel_reject_old_confirmation(db):
     store, ws = db
     row = enabled(db)
@@ -319,9 +429,15 @@ def test_changed_request_and_disabled_channel_reject_old_confirmation(db):
     assert git.grant_status(store, row["id"])["status"] == "pending"
 
 
-def test_telegram_callback_races_dashboard(db, monkeypatch):
+@pytest.mark.parametrize("bound", [False, True])
+def test_telegram_callback_races_dashboard(db, monkeypatch, bound):
     store, ws = db
-    row = enabled(db)
+    if bound:
+        git.save(store, git.Policy(grant_via=["cli", "dashboard", "telegram"]))
+        row = git.request_grant(store, remote="example/app", branch="topic", op="tag",
+                                head="abc", where="main", server="git.test")
+    else:
+        row = enabled(db)
     payload = answer(db, allow=False)
     messages = []
     sender = SimpleNamespace(chat_id="42", token="fixture", close=lambda: None,

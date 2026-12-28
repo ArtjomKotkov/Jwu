@@ -2,6 +2,7 @@ import {el, route, link, box, pill, icon, brand, localTime} from './dom.js'
 import {render as board, showPhotos} from './board.js'
 import {render as work} from './work.js'
 import {render as access} from './access.js'
+import {pickWorkspace, readInbox, watchInbox} from './inbox.js'
 import {render as overview, home, sync, sshProfiles, freshness, sourcesPanel, telegramPanel, watchSync} from './overview.js'
 
 const main = document.querySelector('main')
@@ -91,6 +92,7 @@ function timingHint() {
 }
 let connected = false
 let cachedHome
+let stopInbox
 
 function notify(message, duration=6000) {
   toast.textContent = message
@@ -105,6 +107,7 @@ function dialog(title, content) {
 }
 
 function login(message = '') {
+  stopInbox?.()
   stopLoading()
   generation++
   cachedHome = undefined
@@ -353,7 +356,8 @@ function installed({data}) {
       pill(a.active?'Включён':a.state,a.active?'green':'muted')))))
 }
 
-function events({ws,data,current}) {
+function events(ctx) {
+  const {ws,data,current,spaces} = ctx
   let onlyNew = false
   const list = box()
   const toggle = el('button',{onclick:()=>{onlyNew=!onlyNew;draw()}})
@@ -365,8 +369,10 @@ function events({ws,data,current}) {
         el('small',{},m.author)),m.seen ? null : pill('Новое'))) : ['Нет уведомлений']))
   }
   draw()
-  return el('div',{},el('nav',{},link(`Активные · ${current.pending}`,'inbox',ws),link('История','inbox',ws,'history'),
+  return el('div',{},el('nav',{class:'inbox-tabs'},link('Активные','inbox',ws,'','events-active'),link('История','inbox',ws,'history'),
     link(`Уведомления · ${current.unread}`,'events',ws,'','active')),
+  el('div',{class:'flex wrap'},el('small',{},`Уведомления только для ${current.name} · ${ws}`),
+    spaces.length > 1 && el('button',{onclick:()=>pickWorkspace(ctx,'events',spaces)},'Сменить воркспейс')),
   el('div',{class:'flex wrap tools'},toggle,el('small',{class:'end'},'Последние 100 упоминаний')),list)
 }
 
@@ -378,7 +384,6 @@ function header(spaces, current, ctx) {
   const global = ['home','addons','resources','system','global','inbox','events','access'].includes(parent) || page === 'access'
   const contour = s => el('span',{class:'contour',title:s.provider,'aria-label':s.provider},brand(s.providerKey))
   const choices = current ? [current] : spaces
-  const count = choices.reduce((sum,s) => sum+s.pending,0)
   const errors=choices.filter(s=>s.failed?.length)
   const warning=errors.length ? el('button',{class:'sync-alert',title:'Ошибки синхронизации',
     'aria-label':'Ошибки синхронизации',onclick:()=>dialog('Ошибки синхронизации',box(errors.map(s=>
@@ -390,7 +395,7 @@ function header(spaces, current, ctx) {
     const label = [tab(p), active && el('span',{class:'end'},parent === page ? '✓' : 'К списку')]
     if (p === 'addons') return link(label,'addons','','',active?'active':'')
     if (p === 'settings') return link(label,'tasks',current.slug,'settings',active?'active':'')
-    if (p === 'global') return link(label,'rules',choices[0].slug,'global',active?'active':'')
+    if (p === 'global') return choices.length ? link(label,'rules',choices[0].slug,'global',active?'active':'') : null
     if (p === 'home' || choices.length === 1) {
       return link(label,p,p === 'home' ? '' : choices[0].slug,'',active ? 'active' : '')
     }
@@ -399,15 +404,12 @@ function header(spaces, current, ctx) {
       dialog(tabs[p][0],box(spaces.map(s => link([contour(s),s.name],p,s.slug,'','row'))))
     }},label)
   }
-  const inbox = entry('inbox')
-  inbox.className = 'inbox-icon'
-  inbox.setAttribute('aria-label', `Согласования: ${count}`)
-  inbox.title = `Согласования · ${count}`
-  inbox.replaceChildren(icon(tabs.inbox[1]), ...(count ? [el('b',{},count)] : []))
+  const inbox = link(icon(tabs.inbox[1]),'inbox',current?.slug || '','','inbox-icon')
   const menu = global ? ['resources','system','addons','global','policies'] :
     ['overview','tasks','jobs','plans','config','rules','policies','settings']
   const title = global ? 'Jwu' : link([contour(current),current.name],'overview',current.slug,'','workspace-title')
-  document.title = `Jwu · ${current ? current.name+' / ' : ''}${tabs[parent][0]}`
+  document.title = `Jwu · ${current && (page!=='inbox' || ctx.data.local) ? current.name+' / ' : ''}${tabs[parent][0]}`
+  ctx.roleBadge = pill(writable ? 'Владелец' : 'Чтение', writable ? 'orange' : 'muted')
   return el('div',{class:'local'},el('h1',{},title),
     !global ? sync(ctx,current) : page === 'home' && el('button',{class:'sync',title:'Обновить локальные данные',
       'aria-label':'Обновить локальные данные',onclick:refresh},
@@ -415,7 +417,7 @@ function header(spaces, current, ctx) {
     !global && freshness(ctx,current),warning,inbox, el('details',{class:'switch'},el('summary',{'aria-label':current?'Раздел воркспейса':'Раздел'},
       el('span',{},tab(parent))),el('div',{class:'panel'},entry('home'), !global && el('hr'),menu.map(entry),
       global && [el('hr'),el('small',{},'Воркспейсы'),spaces.map(s=>link([contour(s),s.name],'overview',s.slug)),
-      el('hr'),pill(writable ? 'Владелец' : 'Чтение', writable ? 'orange' : 'muted'),
+      el('hr'),ctx.roleBadge,
       !embedded && el('button',{onclick:()=>login()},'Выйти')])))
 }
 
@@ -458,6 +460,7 @@ function savePreferences(ws,values) {
 async function refresh(clicked=Date.now()) {
   if (typeof clicked!=='number') clicked=Date.now()
   if (!embedded && !key) return login()
+  stopInbox?.()
   const rev = ++generation
   boardChatView=undefined
   modal.close()
@@ -466,6 +469,7 @@ async function refresh(clicked=Date.now()) {
   startLoading(()=>stage,main.childElementCount ? 200 : 0)
   try {
     const routeNow = currentRoute()
+    const isCurrent = () => rev===generation && routeNow===currentRoute()
     const useCache = embedded && cachedHome && Date.now()-cachedHome.time < 30000 &&
       !routeNow.startsWith('#home') && cachedHome.value.data.spaces.some(s=>routeNow.split('/')[1]===encodeURIComponent(s.slug))
     const summary = useCache ? cachedHome.value : await request('view', {page:'home', directory:routeNow ? '' : directory})
@@ -475,7 +479,7 @@ async function refresh(clicked=Date.now()) {
     if (!currentRoute() && summary.data.context) return go('overview', summary.data.context)
     let [page, ws, item = ''] = currentRoute().slice(1).split('/').map(decodeURIComponent)
     let current = spaces.find(s => s.slug === ws)
-    if (page==='addons') {
+    if (page==='addons' || (page==='inbox' && !current)) {
       ws=''
       current=undefined
     } else if (!current || !Object.hasOwn(screens, page)) {
@@ -487,17 +491,29 @@ async function refresh(clicked=Date.now()) {
     upcomingBoard=undefined
     const reuse=current && page==='tasks' && !item && prepared?.ws===ws && prepared.success===current.success &&
       Date.now()-prepared.start<10000 && prepared.writable===summary.writable
-    const {data, writable} = current || page==='addons' ? (reuse && await prepared.result) || await request('view', {ws, page:page === 'config' ? 'overview' : page,
-      item: page === 'tasks' && item === 'settings' ? '' : item}) : summary
+    let view = summary
+    if (page==='inbox') {
+      try { view = await readInbox(request) }
+      catch (error) {
+        if (rev!==generation || !spaces.length) throw error
+        current ||= spaces[0]
+        ws = current.slug
+        view = await readInbox(request,current)
+      }
+    } else if (current || page==='addons') {
+      view = (reuse && await prepared.result) || await request('view', {ws, page:page === 'config' ? 'overview' : page,
+        item: page === 'tasks' && item === 'settings' ? '' : item})
+    }
+    const {data, writable} = view
     if (rev !== generation) return
     const post = async (action, payload, slug = ws) => {
-      if (rev !== generation || !(writable || action==='plan' && data.canManagePlans && slug===ws))
+      if (!isCurrent() || !(ctx.writable || action==='plan' && data.canManagePlans && slug===ws))
         throw Error('Обновите страницу и проверьте доступ.')
       cachedHome = undefined
       upcomingBoard=undefined
       return request(action, {ws:slug, payload})
     }
-    const render = current || page==='addons' ? screens[page] : home
+    const render = page === 'home' ? home : screens[page]
     if (current && data.syncJob) current.syncJob=data.syncJob
     const read = async (page, item) => (await request('view', {page, item, ws})).data
     if (current && !preferences.has(ws)) {
@@ -519,13 +535,13 @@ async function refresh(clicked=Date.now()) {
       photos.set(ws,images)
       refresh()
     }
-    const ctx = {page, ws, item, data, writable, read, post, refresh:()=>{cachedHome=undefined;return refresh()},
+    const ctx = {page, ws, item, data, writable, spaces, read, post, isCurrent, refresh:()=>{cachedHome=undefined;return refresh()},
       syncStatus:async (slug,id='')=>(await request('view',{page:'sync-status',ws:slug,item:id})).data,
       syncFinished:slug=>{
         cachedHome=undefined
         upcomingBoard=undefined
         const route=currentRoute().split('/')
-        if ((route[0]==='#home' || !route[0] || route[1]===encodeURIComponent(slug)) && !modal.open &&
+        if (page!=='inbox' && (route[0]==='#home' || !route[0] || route[1]===encodeURIComponent(slug)) && !modal.open &&
             !main.querySelector('input:focus,textarea:focus,select:focus')) refresh()
       },
       rolePanel,go, notify, dialog, preferences:preferences.get(ws), savePreferences:values=>savePreferences(ws,values),
@@ -563,8 +579,8 @@ async function refresh(clicked=Date.now()) {
       ctx.lookupBoardChats(data.cards.filter(c=>c.group!=='reply').flatMap(c=>
         c.jobs.filter(j=>j.status==='active').map(j=>String(j.id))))
     }
-    if (page === 'inbox') body.querySelector('nav')?.append(link(`Уведомления · ${current.unread}`,'events',ws))
     main.replaceChildren(header(spaces, current, ctx), body)
+    stopInbox = watchInbox(ctx,summary,main,request,isCurrent)
     if(embedded) {
       displayedRoute=page==='home'?route('home'):route(page,ws,item)
       if(restorePosition?.route===displayedRoute) {

@@ -75,7 +75,13 @@ async function check(engine, width, prototype) {
     assert.doesNotMatch(await page.innerText('main'), /SECRET_WORKSPACE/)
     fs.mkdirSync('test-results', {recursive:true})
     async function visit(hash) {
-      await page.evaluate(h => {location.hash = h}, hash)
+      await page.evaluate(h => {
+        if (location.hash === '#'+h) return
+        return new Promise(resolve => {
+          window.addEventListener('hashchange', () => resolve(), {once:true})
+          location.hash = h
+        })
+      }, hash)
       await page.waitForFunction(h => location.hash === '#'+h && document.querySelector('main:not([aria-busy]) .local'), hash)
       const body = await page.innerText('main')
       assert.doesNotMatch(body, /SECRET_|Не удалось открыть/)
@@ -123,7 +129,9 @@ async function check(engine, width, prototype) {
     await page.getByText('Отклонить', {exact:true}).click()
     await page.locator('dialog button.red,dialog button.primary').click()
     await page.getByText('Нет ожидающих запросов').waitFor()
-    assert.match(await visit('inbox/work/history'), /Отклонено/)
+    await page.getByText('История · 2',{exact:true}).click()
+    await page.locator('nav a.active').filter({hasText:'История · 2'}).waitFor()
+    assert.match(await page.innerText('main'), /Отклонено/)
     await visit('policies/work/')
     await page.getByRole('button',{name:/Запретить:/}).first().click()
     await page.locator('dialog button.primary').click()

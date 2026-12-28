@@ -51,7 +51,13 @@
 }
 #policyLevel{display:block;width:100%;margin-top:5px;text-overflow:ellipsis}
 #policyPreview{line-height:1.55}
-nav:has(a[href="#events"]){flex-wrap:wrap;white-space:normal}
+nav:has(a[href="#events"]),nav.inbox-tabs{flex-wrap:wrap;white-space:normal}
+.inbox-scope{margin:-8px 0 16px}
+.inbox-scope,.inbox .request a,.inbox .request h3{overflow-wrap:anywhere}
+.git-channels h3{margin:0}
+.git-channels .check{min-height:32px}
+.git-channels button{justify-self:start}
+.git-channels code{overflow-wrap:anywhere}
 .local .switch>div{max-height:74dvh;overflow:auto}
 .stack-actions{display:grid;gap:8px}
 .stack-actions{font-size:12px;grid-template-columns:minmax(0,1fr)}

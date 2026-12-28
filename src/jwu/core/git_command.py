@@ -79,7 +79,7 @@ def _authorize(ctx, decisions, snapshot, call, *, read_only=False):
                           "snapshot": digest, "rule": d.rule, "detail": detail}, ensure_ascii=False), file=sys.stderr)
         raise ValueError("Нужно согласие в чате на показанное действие")
     gitops.gate(ctx, d.op, branch=d.branch, user_approved=d.level == "ask",
-                detail=detail, server=snapshot.get("server", ""), call=call, read_only=read_only,
+                detail=detail, call=call, read_only=read_only,
                 record_block=not read_only)
 
 

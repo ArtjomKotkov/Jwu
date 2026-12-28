@@ -268,7 +268,14 @@ class Dashboard(ThreadingHTTPServer):
             with _ViewStore(self.path, read_only=True) as store:
                 store.conn.execute("PRAGMA query_only = ON")
                 store.conn.execute("BEGIN")
-                if page == "home":
+                if page in ("inbox-all", "inbox-status"):
+                    from . import inbox
+
+                    if slug or item:
+                        raise ValueError("Для общей очереди не указывайте воркспейс или номер.")
+                    data = inbox.view(store, self._spaces(store), self.owner, self.admin,
+                                      summary=page == "inbox-status")
+                elif page == "home":
                     spaces = self._spaces(store)
                     data = home.summary(store, spaces)
                     if self.chat_roles:

@@ -206,6 +206,7 @@ def test_dirty_rebind_needs_worktree_grant_when_configured(linked, monkeypatch):
 
     monkeypatch.setattr(mcp, "_grant_notify", notify)
     policy = gitpolicy.ensure(store)
+    policy.grant_via.append("telegram")
     policy.rules.insert(0, gitpolicy.Rule(name="protected", branch=["review/source"], ops={"worktree": "grant"}))
     gitpolicy.save(store, policy)
     plan = rebind(wt, store, pr_id=7)

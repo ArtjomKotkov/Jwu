@@ -24,6 +24,12 @@ def store(tmp_path):
 GRANT = dict(remote="example/app", branch="topic", op="tag", head="abc")
 
 
+def enable_telegram(store):
+    policy = gp.load(store)
+    policy.grant_via = ["telegram", "cli"]
+    return gp.save(store, policy)
+
+
 def _race(store, fn):
     barrier = Barrier(2, timeout=10)
 
@@ -37,6 +43,7 @@ def _race(store, fn):
 
 
 def test_grant_notification_claim_survives_interruption(store):
+    enable_telegram(store)
     req = gp.request_grant(store, **GRANT)
 
     def interrupted(st, request):
@@ -52,6 +59,7 @@ def test_grant_notification_claim_survives_interruption(store):
 
 
 def test_first_answer_wins_across_channels(store):
+    enable_telegram(store)
     requests = _race(store, lambda peer, _: gp.request_grant(peer, **GRANT))
     assert len({r["id"] for r in requests}) == 1 and sum(r["new"] for r in requests) == 1
     gid = requests[0]["id"]
@@ -234,7 +242,7 @@ def test_toml_roundtrip_and_errors(store):
 
 
 def test_grant_flow_one_shot_and_head_bound(store):
-    pol = gp.ensure(store)
+    pol = enable_telegram(store)
     req = gp.request_grant(store, remote="proj/app", branch="develop", op="push", head="abc", detail="3 коммита")
     assert req["new"] and gp.request_grant(store, remote="proj/app", branch="develop", op="push",
                                            head="abc")["new"] is False
@@ -247,6 +255,92 @@ def test_grant_flow_one_shot_and_head_bound(store):
     assert gp.consume_grant(store, remote="proj/app", branch="develop", op="push", head="abc") is None
     decisions = [a["decision"] for a in gp.audit_log(store)]
     assert "grant:granted" in decisions
+
+
+@pytest.mark.parametrize("partial", [
+    {"where": "main"}, {"server": "git.test"}, {"where": "any", "server": "git.test"},
+    {"where": "job", "server": "git.test"}, {"where": "main", "server": "https://user:password@git.test"},
+])
+def test_incomplete_or_invalid_context_is_never_persisted(store, partial):
+    with pytest.raises(gp.PolicyError):
+        gp.request_grant(store, **GRANT, **partial)
+    assert not gp.pending_grants(store)
+
+
+def test_bound_grant_is_revoked_if_policy_changed_even_with_same_channel(store):
+    target = dict(GRANT, where="main", server="git.test")
+    req = gp.request_grant(store, **target)
+    current = gp.load(store)
+    gp.answer_grant(store, req["id"], allow=True, via="cli", expected_snapshot=gp.grant_snapshot(req, current))
+    assert gp.available_grant(store, **target)
+    current.repos.append(gp.Repo("@git.test/*", ops={"tag": "deny"}))
+    gp.save(store, current)
+    assert gp.grant_status(store, req["id"])["status"] == "revoked"
+    assert not gp.consume_grant(store, **target)
+
+
+@pytest.mark.parametrize("op", ["unknown", "", "git:", "git:!command", "git:status --help", None])
+def test_unknown_operation_cannot_create_a_request(store, op):
+    for create in (gp.request_grant, gp.grant_direct):
+        with pytest.raises(gp.PolicyError):
+            create(store, **dict(GRANT, op=op))
+    assert not store.conn.execute("SELECT 1 FROM git_grants").fetchone()
+    assert not gp.audit_log(store)
+
+
+def test_git_extension_uses_policy_operation_syntax(store):
+    req = gp.request_grant(store, **dict(GRANT, op="git:my-extension"))
+    assert req["op"] == "git:my-extension"
+
+
+@pytest.mark.parametrize("op, detail", [
+    ("sync", "merge origin/main → topic"),
+    ("git:merge", "jwu_git: git:merge abc"),
+    ("commit", "jwu_git: commit abc\none file"),
+    ("push", "push_origin: server=git.test url_sha256=abc"),
+    ("worktree_create", "работа #1: создать копию"),
+])
+def test_bound_grant_is_invisible_to_legacy_matching(store, op, detail):
+    from jwu.core import gitgrant
+
+    gp.save(store, gp.Policy(ops={op: "grant"}, grant_bind="none"))
+    job_id = store.create_job("APP-1", "test").id if op == "worktree_create" else None
+    target = dict(GRANT, op=op, detail=detail, job_id=job_id, where="main", server="git.test")
+    req = gp.request_grant(store, **target)
+    assert gp.request_grant(store, **target)["id"] == req["id"]
+    pending, = gp.pending_grants(store)
+    assert req["detail"] == pending["detail"] == detail
+    assert "[grant-" not in gitgrant._text(pending)
+    gp.answer_grant(store, req["id"], via="cli", allow=True,
+                    expected_snapshot=gp.grant_snapshot(pending, gp.load(store)))
+    raw = store.conn.execute("SELECT * FROM git_grants WHERE id=?", (req["id"],)).fetchone()
+    # 4.4.2: even a branch-wide operation and grant_bind=none require an
+    # exact detail match if either side starts with the native proxy prefix.
+    assert raw["detail"].startswith("jwu_git: [grant-v1:")
+    for candidate in (detail, "", "rebase origin/other → topic", f"jwu_git: {op} abc"):
+        assert gp._exact_grant(op, raw["detail"]) and candidate != raw["detail"]
+    with pytest.raises(gp.PolicyError, match="Зарезервированный"):
+        gp.request_grant(store, **dict(target, detail=raw["detail"]))
+    assert not gp.consume_grant(store, **dict(target, detail=raw["detail"]))
+    assert not gp.consume_grant(store, **dict(target, detail="rebase origin/other → topic"))
+    assert gp.consume_grant(store, **target)["id"] == req["id"]
+    assert gp._grant_row(store, req["id"])["detail"] == detail
+
+
+def test_legacy_answer_or_tampered_header_cannot_activate_bound_request(store):
+    target = dict(GRANT, where="main", server="git.test", detail="v1")
+    req = gp.request_grant(store, **target)
+    with store.job_write():
+        store.conn.execute("UPDATE git_grants SET status='granted', via='cli', expires_at='2999' WHERE id=?",
+                           (req["id"],))
+    assert gp.grant_status(store, req["id"])["status"] == "revoked"
+    assert not gp.consume_grant(store, **target)
+    fresh = gp.request_grant(store, **target)
+    with store.job_write():
+        store.conn.execute("UPDATE git_grants SET detail=? WHERE id=?", ("v1", fresh["id"]))
+    with pytest.raises(gp.PolicyError, match="Контекст"):
+        gp.answer_grant(store, fresh["id"], via="cli", allow=True)
+    assert gp.request_grant(store, **target)["id"] != fresh["id"]
 
 
 def test_grant_expires_and_via_restricted(store):
@@ -341,7 +435,7 @@ def test_memory_export_import_keeps_local_policy(store, tmp_path):
 def test_bot_buttons_answer_grant(store, monkeypatch):
     from jwu.core import gitgrant
 
-    gp.ensure(store)
+    enable_telegram(store)
     req = gp.request_grant(store, remote="proj/app", branch="develop", op="push", head="h", detail="2 коммита")
     monkeypatch.setattr(gitgrant, "_sender", lambda _: SimpleNamespace(chat_id=42, close=lambda: None))
     mk = gitgrant.markup(req, 600, gp.grant_snapshot(req, gp.load(store)))
@@ -362,6 +456,7 @@ def test_bot_buttons_answer_grant(store, monkeypatch):
 def test_grant_button_only_for_private_recipient(store, monkeypatch):
     from jwu.core import bot, gitgrant
 
+    enable_telegram(store)
     calls = []
     sender = SimpleNamespace(chat_id="42", token="fixture", close=lambda: None, answer_callback=lambda *args: calls.append(args),
                              edit=lambda *args, **kw: None, send=lambda *args, **kw: None)
@@ -390,6 +485,7 @@ def test_grant_button_only_for_private_recipient(store, monkeypatch):
 def test_private_grant_delivery_and_lost_reply(store, monkeypatch):
     from jwu.core import bot, gitgrant, notify
 
+    enable_telegram(store)
     deliveries = []
     req = gp.request_grant(store, **GRANT, detail="fixture")
 
@@ -471,7 +567,7 @@ def test_bot_button_answers_grant_of_other_workspace(store, monkeypatch):
     other = store.create_workspace("lab", name="Лаборатория")
     home = store.workspace_id
     store.use_workspace(other.id)
-    gp.ensure(store)
+    enable_telegram(store)
     req = gp.request_grant(store, remote="proj/lab", branch="develop", op="push")
     monkeypatch.setattr(workspaces, "config_for_workspace", lambda store, ws: ws.id)
     foreign = SimpleNamespace(chat_id=42, token="fixture", close=lambda: None)
