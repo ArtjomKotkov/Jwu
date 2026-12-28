@@ -30,7 +30,10 @@ def jira(tmp_path):
             offsets.append(offset)
             return httpx.Response(200, json=pages[offset])
         posts.append(request)
-        return replies.pop(0)
+        reply = replies.pop(0)
+        if isinstance(reply, httpx.HTTPError):
+            raise reply
+        return reply
 
     def run(**kwargs):
         return service.worklog_chain([{"key": "A-1", "time": "1h"}], start="10:00",
@@ -91,6 +94,17 @@ def test_rejection_allows_new_preview_and_separate_write(jira, status):
     assert len(posts) == 2 and offsets == [0, 1] * 3
 
 
+@pytest.mark.parametrize("error", [httpx.ConnectTimeout, httpx.PoolTimeout, httpx.ConnectError])
+def test_connection_failure_allows_new_preview_and_separate_write(jira, error):
+    run, _, _, posts, replies = jira
+    replies.extend([error("offline"), httpx.Response(201, json=MATCH)])
+    failure = run(dry_run=False)
+    assert failure["checks"][0]["status"] == "not_sent"
+    assert "Соединение с Jira не установлено" in failure["failed"]["error"] and not failure["written"]
+    assert run()["checks"][0]["status"] == "new" and len(posts) == 1
+    assert run(dry_run=False)["checks"][0]["worklog_id"] == "3" and len(posts) == 2
+
+
 def test_rejection_does_not_bypass_a_new_match(jira):
     run, pages, _, posts, replies = jira
     replies.append(httpx.Response(403))
@@ -100,10 +114,11 @@ def test_rejection_does_not_bypass_a_new_match(jira):
     assert len(posts) == 1
 
 
-@pytest.mark.parametrize("status", [408, 500, 503, 201])
-def test_uncertain_result_requires_reconciliation(jira, status):
+@pytest.mark.parametrize("reply", [408, 429, 500, 503, 201, httpx.ReadTimeout("lost"), httpx.WriteTimeout("lost"),
+                                   httpx.RemoteProtocolError("lost")])
+def test_uncertain_result_requires_reconciliation(jira, reply):
     run, pages, _, posts, replies = jira
-    replies.append(httpx.Response(status, json={}))
+    replies.append(httpx.Response(reply, json={}) if isinstance(reply, int) else reply)
     assert run(dry_run=False)["checks"][0]["status"] == "unknown"
     assert run(dry_run=False)["failed"]
     pages[0] = {"startAt": 0, "total": 2, "worklogs": [ROW]}

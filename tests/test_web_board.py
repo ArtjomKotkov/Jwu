@@ -385,6 +385,21 @@ def test_existing_jobs_only_offer_links(store):
     assert {j.status for j in store.list_jobs()} == {"paused", "active"}
 
 
+def test_unrelated_write_between_preview_check_and_core_lock(store, monkeypatch):
+    seed(store)
+    preview = view(store)["cards"][0]["preview"]
+    core_take = todo.take
+
+    def race(*args, **kwargs):
+        with Store(store.path, store.workspace_id) as peer:
+            peer.set_meta("stats:fixture", "1")
+        return core_take(*args, **kwargs)
+
+    monkeypatch.setattr(todo, "take", race)
+    assert take(store, preview)["job_id"]
+    assert len(store.list_jobs()) == 1
+
+
 def test_paused_job_created_between_preview_check_and_core_lock(store, monkeypatch):
     seed(store)
     preview = view(store)["cards"][0]["preview"]

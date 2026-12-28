@@ -223,11 +223,40 @@ def _expired(last, now=None):
         return True
 
 
+_BOARD_SECTIONS = {"tasks:mine", "prs:mine", "prs:review", "mentions", "ci"}
+
+
+def _required_sections(row):
+    if row.group == "review":
+        return {"prs:review"}
+    # Даже задача без PR зависит от списка своих веток: при взятии они привязываются к работе.
+    required = {"prs:mine"}
+    if row.issue_key:
+        required.add("tasks:mine")
+    if row.group == "reply":
+        required.add("mentions")
+    if row.group in ("build", "move"):
+        required.add("ci")
+    return required
+
+
 def refresh_reason(board, row, refs, prs, pending, *, point=False):
     if board.syncing_since and not point:
         return "Идёт синхронизация"
-    if board.sync_state.get("failed"):
-        return "Ошибка синхронизации"
+    health = board.sync_state
+    failed = set(health.get("failed", ()))
+    if failed:
+        required = _required_sections(row)
+        if failed - _BOARD_SECTIONS or failed & required:
+            return "Ошибка синхронизации"
+        if not point:
+            sections = health.get("sections", {})
+            for key in required:
+                if key == "prs:mine" and key not in sections and not refs:
+                    continue
+                stamp = sections.get(key, {}).get("success") or health.get("success")
+                if _expired(stamp):
+                    return "Снимок устарел"
     if (not point and (board.stale or _expired(board.synced_at))) or any(ref not in prs for ref in refs):
         return "Снимок устарел"
     return pending_reason(row.issue_key, refs, prs, pending)
@@ -595,12 +624,19 @@ def build(store: "Store", workspace_id: int, login: str, *, session: str = "",
         # Возраст наблюдения меняется при каждом показе и не меняет ревизию действия.
         if pr and pr.ci_warning:
             item.problems.append(pr.ci_warning)
-    stale = _expired(last, now)
+    failed = set(health.get("failed", ()))
+    if failed and failed <= _BOARD_SECTIONS:
+        # При частичном сбое время полного успеха может быть пустым. Для каждой
+        # карточки refresh_reason отдельно проверяет возраст её источников.
+        fresh = _BOARD_SECTIONS - failed
+        last = max([last] + [info["success"] for key, info in health.get("sections", {}).items()
+                             if key in fresh and info.get("success")])
+    stale = _expired(last, now) or bool(failed - _BOARD_SECTIONS)
     from .daemon import pass_in_progress
 
-    running = pass_in_progress(store) or store.pending_board_sync(last)
+    running = pass_in_progress(store) or store.pending_board_sync(health.get("success", ""))
     return Board(items=items, layout=layout, synced_at=last, synced_ago=fmt_ago(last) if last else "ещё не было",
-                 sync_state=health, stale=stale or bool(health.get("failed")), session=session, syncing_since=running or "",
+                 sync_state=health, stale=stale, session=session, syncing_since=running or "",
                  task_base=env.get("web_base", ""), owner=env.get("owner", ""),
                  statuses={"todo": sorted(todo_st), "demo": sorted(demo_st), "qa_failed": sorted(qa_st),
                            "skipped": "сделано / на ревью / на тестах: " + ", ".join(DONE_STATUSES)
@@ -969,6 +1005,7 @@ def take(store: "Store", workspace_id: int, login: str, *, numbers: Iterable[int
     revisions = list(revisions)
     validate_selection(numbers, expected, revisions, group)
     observed = selection_version(store) if expected_version is None else expected_version
+    workspace = store.get_workspace(workspace_id)
     board = build(store, workspace_id, login, session=session if shown_by is None else shown_by, remember=False)
     wanted_keys: list[str] = []
     skipped: list[dict] = []
@@ -1009,8 +1046,11 @@ def take(store: "Store", workspace_id: int, login: str, *, numbers: Iterable[int
     wanted_keys = [k for k in wanted_keys if not (items.get(k) and items[k].group in takers)]
     conn.execute("BEGIN IMMEDIATE")
     try:
-        if point_keys.intersection(wanted_keys):
-            # Other workspaces also advance data_version. Recheck the actual selection under the lock.
+        if point_keys.intersection(wanted_keys) or observed != selection_version(store):
+            # Статистика и другие проекты тоже меняют data_version. Под блокировкой
+            # сверяем выбранные действия, владельцев и связи с PR.
+            if not workspace or workspace.archived or store.get_workspace(workspace_id) != workspace:
+                raise ValueError("Сменился воркспейс доски")
             board = build(store, workspace_id, login, session=session if shown_by is None else shown_by, remember=False)
             fresh = {i.key: i for i in board.items}
             if not conn.in_transaction:
@@ -1020,11 +1060,6 @@ def take(store: "Store", workspace_id: int, login: str, *, numbers: Iterable[int
                     skipped.append({"key": k, "reason": "Пункт изменился при обновлении: покажи доску заново"})
                     wanted_keys = [key for key in wanted_keys if key != k]
             items = fresh
-        elif observed != selection_version(store):
-            skipped.extend({"key": key, "reason": "данные менялись при взятии: покажи доску заново"}
-                           for key in dict.fromkeys(wanted_keys))
-            conn.rollback()
-            return {"taken": taken, "skipped": skipped}
         by_key, by_pr = _taken_index(store)
         mine = store.latest_prs("mine")
         prs = {_pr_ref(p): p for p in store.latest_prs()}

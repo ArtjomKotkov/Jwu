@@ -32,6 +32,10 @@ class JiraError(RuntimeError):
         self.status_code = status_code
 
 
+class WorklogNotSent(JiraError):
+    """Не удалось получить соединение для POST ворклога."""
+
+
 def _describe_error_body(resp: httpx.Response) -> str:
     """Человекочитаемая расшифровка тела ошибки Jira.
 
@@ -386,8 +390,16 @@ class JiraClient:
         self._raise_for(resp)
         return resp.json()
 
-    def _post(self, path: str, json_body: dict, params: dict | None = None, *, retry_login: bool = True) -> dict:
-        resp = self._send(lambda: self._client.post(path, json=json_body, params=params), retry_login=retry_login)
+    def _post(self, path: str, json_body: dict, params: dict | None = None, *, worklog: bool = False) -> dict:
+        def post():
+            if not worklog:
+                return self._client.post(path, json=json_body, params=params)
+            try:
+                return self._client.post(path, json=json_body, params=params, follow_redirects=False)
+            except (httpx.ConnectTimeout, httpx.PoolTimeout, httpx.ConnectError) as exc:
+                raise WorklogNotSent("Соединение с Jira не установлено, ворклог не отправлен") from exc
+
+        resp = self._send(post, retry_login=not worklog)
         self._raise_for(resp)
         return resp.json() if resp.content else {}
 
@@ -454,7 +466,7 @@ class JiraClient:
             body["comment"] = comment
         if started:
             body["started"] = started
-        return self._post(f"/api/2/issue/{key}/worklog", body, retry_login=False)
+        return self._post(f"/api/2/issue/{key}/worklog", body, worklog=True)
 
     def worklogs(self, key: str) -> list[dict]:
         """Все worklog-записи задачи (значения из /issue/{key}/worklog)."""

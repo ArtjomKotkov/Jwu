@@ -84,6 +84,33 @@ def test_take_requires_new_selection_after_next_snapshot(store):
     assert not store.list_jobs()
 
 
+@pytest.mark.parametrize("failed,allowed,blocked", [
+    ("tasks:mine", "P/r#9", "AB-5"),
+    ("prs:mine", "P/r#9", "AB-5"),
+    ("prs:review", "AB-5", "P/r#9"),
+])
+def test_partial_sync_only_blocks_dependent_actions(store, failed, allowed, blocked):
+    _seed(store)
+    ws = store.workspace_id
+    store.set_workspace_meta("sync:state", "")
+    syncstate.record(store, ws, failed=[failed], sections=["tasks:mine", "prs:mine", "prs:review"])
+    board = todo.build(store, ws, "me")
+    rows = {row.key: row for row in board.items}
+    assert not board.stale and "Не обновились" in todo.render_md(board)
+    assert todo.take(store, ws, "me", **select(rows[blocked]))["skipped"][0]["action"] == "refresh"
+    assert todo.take(store, ws, "me", **select(rows[allowed]))["taken"]
+
+
+def test_fresh_section_cannot_revive_expired_review(store):
+    _seed(store)
+    ws = store.workspace_id
+    store.set_workspace_meta("sync:state", json.dumps({"success": "2000-01-01T00:00:00+00:00"}))
+    syncstate.record(store, ws, failed=["mentions"], sections=["tasks:mine", "prs:mine", "mentions"])
+    rows = {row.key: row for row in todo.build(store, ws, "me").items}
+    assert todo.take(store, ws, "me", **select(rows["P/r#9"]))["skipped"][0]["action"] == "refresh"
+    assert todo.take(store, ws, "me", **select(rows["AB-5"]))["taken"]
+
+
 @pytest.mark.parametrize("change_head", [False, True])
 def test_worker_during_daemon_sync_checks_exact_issue_and_pr(store, monkeypatch, change_head):
     from contextlib import nullcontext
@@ -240,7 +267,8 @@ def test_two_connections_compete_after_reading_same_action(store, monkeypatch):
 
     def together(*args, **kwargs):
         snapshot = build(*args, **kwargs)
-        barrier.wait(timeout=10)
+        if not args[0].conn.in_transaction:
+            barrier.wait(timeout=10)
         return snapshot
 
     def take(name):
@@ -337,7 +365,8 @@ def test_take_rejects_replaced_snapshot_via_cli(store, monkeypatch):
     assert json.loads(runner.invoke(cli.app, [*args, item["revision"]]).stdout)["taken"]
 
 
-def test_take_checks_for_concurrent_sync_after_build(store, monkeypatch):
+@pytest.mark.parametrize("unrelated", [True, False])
+def test_take_checks_for_concurrent_sync_after_build(store, monkeypatch, unrelated):
     _seed(store)
     ws = store.workspace_id
     shown = todo.build(store, ws, "me", session="S")
@@ -345,14 +374,22 @@ def test_take_checks_for_concurrent_sync_after_build(store, monkeypatch):
 
     def race(*args, **kw):
         board = build(*args, **kw)
+        if store.conn.in_transaction:
+            return board
         with Store(store.path) as other:
-            run = other.start_sync_run(["prs:mine"])
-            other.finish_sync_run(run, {"prs:mine": 0})
+            if unrelated:
+                other.set_meta("stats:fixture", "1")
+            else:
+                run = other.start_sync_run(["prs:mine"])
+                other.finish_sync_run(run, {"prs:mine": 0})
         return board
 
     monkeypatch.setattr(todo, "build", race)
     result = todo.take(store, ws, "me", **select(shown.items[0]), session="S")
-    assert result["skipped"] and not result["taken"] and not store.list_jobs()
+    if unrelated:
+        assert result["taken"] and not result["skipped"] and len(store.list_jobs()) == 1
+    else:
+        assert result["skipped"] and not result["taken"] and not store.list_jobs()
 
 
 def test_old_session_cannot_pause_reopened_job_or_fake_ownership(store):

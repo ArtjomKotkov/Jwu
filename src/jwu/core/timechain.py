@@ -21,7 +21,7 @@ from fractions import Fraction
 from typing import TYPE_CHECKING, Iterable
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from .jira import JiraError
+from .jira import JiraError, WorklogNotSent
 
 if TYPE_CHECKING:
     from .store import Store
@@ -238,7 +238,7 @@ def record_chain(store: Store, chain, scopes, existing, result, send, *, dry_run
                    if e.get("scope") == scope and _parse_jira_dt(e["started"]) == _parse_jira_dt(item.started)
                    and e["seconds"] == item.seconds and e["comment"] == item.comment]
         state = "new"
-        if saved not in (None, "rejected"):
+        if saved not in (None, "rejected", "not_sent"):
             state = "confirmed" if saved.startswith("done:") and matches == [saved[5:]] else "unknown"
         elif matches:
             state = "existing"
@@ -270,12 +270,16 @@ def record_chain(store: Store, chain, scopes, existing, result, send, *, dry_run
             try:
                 response = send(item.key, item.time, comment=item.comment or None, started=item.started)
             except JiraError as exc:
-                if exc.status_code not in (400, 401, 403, 404, 422):
+                if isinstance(exc, WorklogNotSent):
+                    status, reason = "not_sent", str(exc)
+                elif exc.status_code in (400, 401, 403, 404, 422):
+                    status, reason = "rejected", f"Jira отклонила запись ({exc})"
+                else:
                     raise
-                _finish(store, key, "rejected")
-                check["status"] = "rejected"
+                _finish(store, key, status)
+                check["status"] = status
                 result["failed"] = {"key": item.key, "from": item.start_local,
-                                    "error": f"Jira отклонила запись ({exc}). Согласуйте новое превью перед отправкой."}
+                                    "error": f"{reason}. Согласуйте новое превью перед отправкой."}
                 break
             worklog_id = checked_id(str(response.get("id") or ""))
             _finish(store, key, "done:" + worklog_id)

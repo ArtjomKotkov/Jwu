@@ -39,6 +39,21 @@ def queue(tmp_path, monkeypatch):
             yield db, srv, req, previews["P/a#8"]
 
 
+def test_reviews_available_after_partial_sync_even_without_full_success(queue):
+    db, srv, req, _ = queue
+    db.set_workspace_meta("sync:state", "")
+    syncstate.record(db, db.workspace_id, failed=["mentions"],
+                     sections=["prs:review", "prs:mine", "tasks:mine", "mentions"])
+    data = srv.dispatch("view", dict(ws="demo", page="tasks"))["data"]
+    reviews = [c["preview"] for c in data["cards"] if c["group"] == "review"]
+    assert not data["stale"] and len(reviews) == 3 and all(reviews)
+    req["payload"]["preview"]["reviews"] = reviews
+    assert srv.dispatch("launch-check", req)["title"]
+    syncstate.record(db, db.workspace_id, failed=["prs:review"], sections=["prs:review", "tasks:mine"])
+    with pytest.raises(ValueError):
+        srv.dispatch("launch-check", req)
+
+
 def test_launch_checks_subset_then_worker_claims_on_its_own_board(queue):
     db, srv, req, _ = queue
     selected = req["payload"]["preview"]["reviews"]
