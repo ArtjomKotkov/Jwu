@@ -4,7 +4,7 @@ import re
 import time
 from datetime import datetime
 
-from . import cleanup_instructions, compose_inventory, compose_stop, job_access, jobspace, resource_inventory
+from . import cleanup_instructions, compose_inventory, compose_purge, compose_stop, job_access, jobspace, resource_inventory
 from . import jobcleanup as probe
 from .job_transfer import pending_operations
 from .jobremoval import Keep
@@ -187,6 +187,98 @@ def _target(docker, row, uid, peers):
     return obj, identity, name
 
 
+def _no_builds(docker):
+    # The daemon reports active cache records separately from ordinary containers.
+    cmd = docker.cmd("system", "df", "--format", "{{json .}}")
+    rows = [json.loads(line) for line in probe._read(docker.runner, cmd, _INCOMPLETE).splitlines()]
+    active, = [row["Active"] for row in rows if row["Type"] == "Build Cache"]
+    _require(str(active) == "0", _SHARED)
+
+
+def _not_base(docker, images, target):
+    # Parent is frequently empty with BuildKit. Reject a matching layer
+    # prefix, including a derived image which only changed its configuration.
+    template = '{"Id":{{json .Id}},"Layers":{{json .RootFS.Layers}}}'
+    rows = compose_stop._inspect(docker, "image", template, images, key="Id")
+    for row in rows.values():
+        _require(isinstance(row["Layers"], list) and row["Layers"]
+                 and all(compose_purge._IMAGE_ID.fullmatch(layer) for layer in row["Layers"]))
+    layers = rows[target]["Layers"]
+    _require(all(row["Layers"][:len(layers)] != layers for iid, row in rows.items() if iid != target), _SHARED)
+
+
+def _check_recovered_use(docker, kind, obj, name, *, listed=None):
+    """Recheck build dependencies on recovery and every subsequent stop/purge snapshot."""
+    labels = (obj["Config"] if kind in ("container", "image") else obj)["Labels"]
+    _require(not any(key.startswith(("com.docker.buildx.", "com.docker.buildkit.", "org.mobyproject.buildkit."))
+                     for key in labels) and not name.startswith("buildx_buildkit_"), _SHARED)
+    _no_builds(docker)
+    if kind == "image":
+        images = compose_purge._listing(docker, kind) if listed is None else listed
+        _not_base(docker, images, obj["Id"])
+
+
+def _recovery_observation(store, job, row, runner):
+    kind, ref, meta = row["kind"], row["ref"], row["meta"]
+    docker = probe._Docker(runner)
+    _require(meta["docker"] == [docker.endpoint, docker.daemon, docker.socket],
+             "Текущий Docker-хост не совпадает с записью")
+    listed = compose_purge._listing(docker, kind)
+    identity = ref if kind == "volume" else meta[kind + "_id"]
+    target = "sha256:" + identity if kind == "image" else identity
+    if target not in listed:
+        # A missing immutable ID alone cannot rule out reuse of the registered name.
+        _no_builds(docker)
+        _unique(store, row, identity, ref)
+        resource_inventory._absent_docker(row, runner)
+        docker.check_daemon()
+        return {"state": "absent"}
+
+    obj, identity, name = _target(docker, row, job.uid, _containers(docker))
+    _unique(store, row, identity, name)
+    _check_recovered_use(docker, kind, obj, name, listed=listed)
+    state = "present"
+    if kind == "container":
+        state = "running" if obj["State"]["Running"] else "stopped"
+        if state == "running":
+            _require(obj["Config"].get("StopSignal", "") in ("", "TERM", "SIGTERM", "15"),
+                     "Не подтверждён штатный сигнал SIGTERM для остановки.")
+    docker.check_daemon()
+    return {"state": state, "identity": probe._hash([store.workspace_id, job.uid, row, obj])}
+
+
+def recovery_identity(store, job, row, runner=None):
+    """Observe a lost registration. The digest is evidence only, never a purge token."""
+    from . import cleanup_proof
+
+    try:
+        kind, meta, rid = row["kind"], row["meta"], row["id"]
+        _require(kind in _LOSSES and meta["relation"] == "owned" and row["removed_at"] == ""
+                 and type(rid) is int and rid > 0 and row["job_id"] == job.id)
+        if kind == "volume":
+            _require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]+", row["ref"])
+                     and not probe._FULL_ID.fullmatch(row["ref"])
+                     and datetime.fromisoformat(meta["volume_created_at"].replace("Z", "+00:00")).tzinfo)
+        else:
+            _require(probe._FULL_ID.fullmatch(meta[kind + "_id"]))
+
+        def check_binding():
+            _require(store.job_uid(job.id) == job.uid and cleanup_proof.matches(store, job, row)
+                     and not store.conn.execute("SELECT 1 FROM job_resources WHERE id=?", (rid,)).fetchone()
+                     and not resource_inventory._shared(store, job, row), _SHARED)
+
+        before = resource_inventory._registry(store)
+        check_binding()
+        args = store, job, row, runner or probe._run
+        result = _recovery_observation(*args)
+        _require(_recovery_observation(*args) == result, _CHANGED)
+        check_binding()
+        _require(resource_inventory._registry(store) == before, _CHANGED)
+        return result
+    except (*compose_stop._ERRORS, OverflowError, RuntimeError):
+        raise Keep(_INCOMPLETE) from None
+
+
 def _snapshot(store, job_id, resource_id, runner, stopping):
     before = resource_inventory._registry(store)
     job = store.get_job(job_id)
@@ -209,6 +301,8 @@ def _snapshot(store, job_id, resource_id, runner, stopping):
              "Исходный Docker-хост, daemon или сокет не совпадает.")
     obj, identity, name = _target(docker, row, job.uid, _containers(docker))
     _unique(store, row, identity, name)
+    if row["meta"].get("recovered") is True:
+        _check_recovered_use(docker, kind, obj, name)
     target = name if kind == "volume" else obj["Id"]
     cmd = docker.cmd(kind, "rm", *(["--no-prune"] if kind == "image" else []), target)
     item = {**probe._identity(row), "action": "remove", "docker_id": target, "name": name,

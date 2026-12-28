@@ -198,8 +198,10 @@ def ready(store, job_id: int, session: str, resource_id: int, ids: list[int]) ->
         if previous is not None and previous != sealed:
             raise Keep("отчёт уже зафиксирован; изменившийся отчёт не перезаписывается")
         if previous is None:
+            from . import cleanup_proof
             metadata = {**res["meta"], "ready": sealed}
             store.conn.execute("UPDATE job_resources SET meta = ? WHERE id = ?", (json.dumps(metadata), resource_id))
+            cleanup_proof.remember(store, current, resource_id)
     return {"resource_id": resource_id, "records": sealed["records"]}
 
 

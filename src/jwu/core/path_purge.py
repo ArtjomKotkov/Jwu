@@ -69,15 +69,24 @@ def _guard(store, job, row, rows):
     from .job_transfer import pending_operations
 
     path = resource_paths.canonical(row["ref"])
-    if path.parent not in _roots() or (
-            path.name != jobspace.compose_project(job.uid) and not _review_path(path, job, row)):
+    if "scratch_id" in row["meta"]:
+        from . import scratch
+        scratch.verify_registration(store, job, row)
+    elif path.name != jobspace.compose_project(job.uid) and not _review_path(path, job, row):
         raise Keep("Не подтверждён временный каталог jwu-job<UID> под разрешённым корнем.")
-    jobremoval._canonical(path)
-    resource_inventory._check_paths(store, row)
+    _check_location(store, path, row)
     if pending_operations(store, job, job.closing_session) or jobcleanup._reservation(store, row["id"]):
         raise Keep("Есть незавершённые операции работы.")
     if any(r["kind"] in {"compose", "container", "volume"} and not r["removed_at"] for r in rows):
         raise Keep("Сначала завершите уборку и сверку Compose, контейнеров и томов работы.")
+    return path
+
+
+def _check_location(store, path, row):
+    if path.parent not in _roots():
+        raise Keep("Не подтверждён временный каталог jwu-job<UID> под разрешённым корнем.")
+    jobremoval._canonical(path)
+    resource_inventory._check_paths(store, row)
     for root in path.parents:
         try:
             (root / ".git").lstat()
@@ -95,7 +104,6 @@ def _guard(store, job, row, rows):
             raise Keep("Каталог пересекается с путём workspace или корнем рабочих копий.")
     if resource_paths.overlaps(path, Path(store.path).resolve()):
         raise Keep("В каталоге находится база Jwu.")
-    return path
 
 
 def _check_origin(job, row, node):
@@ -218,17 +226,22 @@ def _review_diff(scan, fd, node, mount, job, row):
     return {name: item}
 
 
-def _snapshot(path, job, row):
+def _snapshot(path, job, row, *, sealing=False):
     native = _ScratchNative()
     scan = jobremoval._Scan(native)
     with _parent(path) as parent:
         mount = native.mount(parent)
         with jobremoval._open_node(parent, path.name, native, mount, directory=True) as (fd, node, meta):
-            _check_origin(job, row, node)
+            managed = "scratch_id" in row["meta"]
             native.private = not node.st_mode & 0o077
-            if path.name == jobspace.compose_project(job.uid):
+            if managed:
+                from . import scratch
+                files = scratch.scan_files(scan, fd, node, mount, row)
+            elif path.name == jobspace.compose_project(job.uid):
+                _check_origin(job, row, node)
                 files, _ = scan.tree(fd, mount)
             elif _review_path(path, job, row):
+                _check_origin(job, row, node)
                 files = _review_diff(scan, fd, node, mount, job, row)
             else:
                 raise Keep("Не подтверждён тип временного каталога.")
@@ -236,13 +249,18 @@ def _snapshot(path, job, row):
                 raise Keep("Обнаружены данные Git.")
             tree = {name: (*scan.receipt["worktree:" + name], value[2]) for name, value in files.items()}
             tree[""] = jobremoval._stamp(node), meta, ""
+        root = os.fstat(parent)
+        anchor = (root.st_dev, root.st_ino, mount)
+        if managed and not sealing:
+            if row["meta"].get("sealed") != jobcleanup._hash([repr(anchor), tree]):
+                raise Keep("Временные файлы не зафиксированы или изменились после фиксации.")
+        if not sealing:
             closed_at = row["meta"].get("closed_at") or next(
                 (r.ts for r in reversed(job.records) if r.kind == "summary"), row["created_at"])
             updated = datetime.fromisoformat(closed_at)
             if not updated.tzinfo or any(stamp[-1] > updated.timestamp() * 1e9 for stamp, _, _ in tree.values()):
                 raise Keep("После закрытия появились изменения во временном каталоге.")
-        root = os.fstat(parent)
-        return (root.st_dev, root.st_ino, mount), tree
+        return anchor, tree
 
 
 def _idle(path):
@@ -445,13 +463,14 @@ def purge(store, job_id, resource_id, *, dry_run=True, preview_token="", runner=
                     or current.lifecycle_token != job.lifecycle_token or registration != row or rows != resources):
                 raise Keep("Работа или реестр изменились во время проверки.")
             _guard(store, current, registration, resources)
-            if path.name != jobspace.compose_project(job.uid) and (
+            review = "scratch_id" not in row["meta"] and path.name != jobspace.compose_project(job.uid)
+            if review and (
                     current.prs != job.prs or current.records != job.records):
                 raise Keep("Привязка PR или журнал изменились во время проверки.")
             proof = [str(store.path), store.workspace_id, current.uid, current.lifecycle_token,
                      current.closing_session, current.assigned_key, rows, cleanup_instructions.scope(store),
                      repr(anchor), tree, host]
-            if path.name != jobspace.compose_project(job.uid):
+            if review:
                 proof.append([pr.model_dump() for pr in current.prs])
             digest = jobcleanup._hash(proof)
             if dry_run:

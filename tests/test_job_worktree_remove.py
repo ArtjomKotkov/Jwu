@@ -56,6 +56,49 @@ def preview(store, copy, job, **kwargs):
     return blocked.value.to_dict()
 
 
+@pytest.mark.parametrize("target", ["copy", "admin"])
+def test_recreated_directory_cannot_pass_as_registered_checkout(checkout, target):
+    from jwu.core import closed_cleanup
+    store, repo, _, job, copy, _, _ = checkout
+    store.add_workspace_path(store.workspace_id, str(repo))
+    path = Path(copy["ref"] if target == "copy" else store.job_worktree(job.id)["meta"]["git_admin"])
+    original = path.with_name(path.name + "-saved")
+    store.close_job(job.id, session="owner", lifecycle_token=job.lifecycle_token)
+    with store.conn:
+        store.conn.execute("DELETE FROM job_resources WHERE id=?", (copy["id"],))
+    with job_access.actor("owner", store.get_job(job.id).lifecycle_token):
+        plan = closed_cleanup.cleanup(store, job.id, "owner")
+        assert plan["can_apply"], plan
+        path.rename(original)
+        path.mkdir()
+        for item in original.iterdir():
+            item.rename(path / item.name)
+        result = closed_cleanup.cleanup(store, job.id, "owner", action="recover", resource_id=copy["id"],
+                                        dry_run=False, preview_token=plan["preview_token"])
+        assert not result.get("recovered") and not result["complete"]
+        assert not store.job_resources(job.id) and path.is_dir()
+
+
+def test_lost_checkout_registration_never_authorizes_removal(checkout):
+    from jwu.core import closed_cleanup
+    store, repo, _, job, copy, _, _ = checkout
+    store.add_workspace_path(store.workspace_id, str(repo))
+    path = Path(copy["ref"])
+    saved = path / "pending.py"
+    saved.write_text("unsaved")
+    store.close_job(job.id, session="owner", lifecycle_token=job.lifecycle_token)
+    with store.conn:
+        store.conn.execute("DELETE FROM job_resources WHERE id=?", (copy["id"],))
+    with job_access.actor("owner", store.get_job(job.id).lifecycle_token):
+        preview = closed_cleanup.cleanup(store, job.id, "owner")
+        assert preview["action"] == "recover" and preview["can_apply"], preview
+        result = closed_cleanup.cleanup(store, job.id, "owner", action="recover", resource_id=copy["id"],
+                                        dry_run=False, preview_token=preview["preview_token"])
+        assert result["recovered"] and not result["complete"]
+        assert not closed_cleanup.cleanup(store, job.id, "owner")["can_apply"]
+        assert saved.read_text() == "unsaved"
+
+
 def test_close_cleanup_with_installed_dependencies(checkout, monkeypatch):
     from jwu.core import closed_cleanup
     store, repo, _, job, copy, _, peer = checkout

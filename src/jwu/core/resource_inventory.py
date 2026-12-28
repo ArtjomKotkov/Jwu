@@ -87,14 +87,26 @@ def _shared(store, job, row):
 
 
 def inventory(store, job):
+    from . import cleanup_proof
+
+    rows, missing = cleanup_proof.snapshot(store, job) if job.status == "done" else (store.job_resources(job.id), [])
     items = []
-    for row in store.job_resources(job.id):
+    for row in rows:
         relation = _relation(row)
         shared = _shared(store, job, row)
         # Docker aliases (name vs ID) cannot be compared just by looking at registry strings.
         same_ref = True if shared else None if row['kind'] in DOCKER_KINDS else False
         items.append({**row, 'relation': relation, 'shared': same_ref})
-    return {**docker_names(job), 'job_id': job.id, 'items': items}
+    result = {**docker_names(job), 'job_id': job.id, 'items': items}
+    if job.status == "done":
+        from . import cleanup_recovery
+        result["orphans"] = cleanup_proof.brief(missing)
+        result["advice"] = cleanup_recovery.advice(store, job, items)
+        if missing:
+            from . import closed_cleanup
+            allowed = {r["id"] for r in closed_cleanup.candidates(items + missing)}
+            result["advice"]["order"] = [rid for rid in result["advice"]["order"] if rid in allowed]
+    return result
 
 
 def registration_meta(kind, relation, *, runner=None, ref=""):

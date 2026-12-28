@@ -4,7 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 
-from . import cleanup_instructions, gitops, job_access, jobreports, job_transfer, resource_inventory
+from . import cleanup_instructions, cleanup_proof, gitops, job_access, jobreports, job_transfer, resource_inventory
 
 
 _ORDER = ("compose", "container", "network", "volume", "image", "port", "report", "path", "worktree")
@@ -100,16 +100,31 @@ def cleanup(store, job_id, session, *, action="next", resource_id=None, preview_
             check_paths=None):
     """Always derive the next target from live registrations. No batch deletion on a stale list."""
     job = _check(store, job_id, session)
-    rows = store.job_resources(job_id)
-    remaining = [{"id": r["id"], "kind": r["kind"], "relation": resource_inventory._relation(r)} for r in rows]
-    result = dict(job_id=job_id, remaining=remaining, complete=not rows, can_apply=False)
-    if not rows:
-        return result
-    choices = candidates(rows)
-    if not choices:
-        return dict(result, reason="Остались подключённые или неподтверждённые ресурсы либо их зависимости.")
+    rows, orphans = cleanup_proof.snapshot(store, job)
     if resource_id is not None and type(resource_id) is not int:
         raise ValueError("Нужен номер регистрации ресурса")
+    if type(dry_run) is not bool:
+        raise ValueError("Нужно логическое значение dry_run.")
+    choices = candidates(rows + orphans)
+    lost = next((r for r in orphans if resource_id in (None, r["id"])), None)
+    if lost:
+        if not dry_run and (action != "recover" or not preview_token or resource_id is None):
+            raise ValueError("Для восстановления нужны точный ID и превью.")
+        if action not in ("next", "recover"):
+            raise ValueError("Сначала проверьте потерянные регистрации.")
+        result = cleanup_proof.recover(store, job, lost, session, dry_run=dry_run,
+                                       preview_token=preview_token, check_paths=check_paths)
+        result["alternative_ids"] = [r["id"] for r in choices if r != lost]
+        return result
+    if action == "recover":
+        raise ValueError("Потерянная регистрация не найдена. Перечитайте реестр.")
+    remaining = [{"id": r["id"], "kind": r["kind"], "relation": resource_inventory._relation(r)}
+                 for r in rows + orphans]
+    result = dict(job_id=job_id, remaining=remaining, complete=not remaining, can_apply=False)
+    if not remaining:
+        return result
+    if not choices:
+        return dict(result, reason="Остались подключённые или неподтверждённые ресурсы либо их зависимости.")
     row = choices[0] if resource_id is None else next((r for r in choices if r["id"] == resource_id), None)
     if row is None:
         raise ValueError("Ресурс недоступен или ещё нужен другим шагам уборки")
@@ -138,7 +153,7 @@ def cleanup(store, job_id, session, *, action="next", resource_id=None, preview_
         return dict(result, reason=blocked or "Порт ещё занят или проверка Docker недоступна")
     if action != "reconcile" and resource_inventory._shared(store, job, row):
         return dict(result, reason="Пересечение с другим ресурсом или бронью")
-    before = [store.workspace_id, job.uid, job.lifecycle_token, session, rows, cleanup_instructions.scope(store)]
+    before = [store.workspace_id, job.uid, job.lifecycle_token, session, rows, orphans, cleanup_instructions.scope(store)]
     if not dry_run:
         digest, _, inner = preview_token.partition(":")
         if not inner or digest != _hash(["closed-cleanup-v1", before, rid, action, inner]):
@@ -168,7 +183,8 @@ def cleanup(store, job_id, session, *, action="next", resource_id=None, preview_
     if dry_run:
         return dict(result, preview_token=digest + ":" + inner, can_apply=True)
     if (_check(store, job_id, session).uid != job.uid
-            or rows != store.job_resources(job_id) or before[-1] != cleanup_instructions.scope(store)):
+            or rows != store.job_resources(job_id) or orphans != cleanup_proof.missing(store, job)
+            or before[-1] != cleanup_instructions.scope(store)):
         raise ValueError("Снимок уборки изменился. Получите новый.")
     outcome = _step(store, job, row, action, apply=True, token=inner, check_paths=check_paths)
     if (action == "purge" and kind not in ("worktree", "report")
@@ -176,7 +192,7 @@ def cleanup(store, job_id, session, *, action="next", resource_id=None, preview_
         check = resource_inventory.reconcile(store, job_id, [rid])
         if check["can_apply"]:
             resource_inventory.reconcile(store, job_id, [rid], apply=True, preview_token=check["preview_token"])
-    current = store.job_resources(job_id)
+    current, lost = cleanup_proof.snapshot(store, job)
     removed = not any(r["id"] == rid for r in current)
     if removed and kind == "worktree" and action == "purge":
         with store.job_write():
@@ -190,5 +206,6 @@ def cleanup(store, job_id, session, *, action="next", resource_id=None, preview_
                 bool(outcome.get("applied") or outcome.get("stopped")))
             store._insert_job_record(job_id, f"Уборка {kind} #{rid}: {action}, подтверждено объектов: {count}. "
                                      + ("Требуется сверка." if outcome.get("reason") else ""))
-    return dict(job_id=job_id, action=action, resource_id=rid, removed=removed, complete=not current,
-                remaining=[r["id"] for r in current], result=outcome)
+    remaining = [r["id"] for r in current + lost]
+    return dict(job_id=job_id, action=action, resource_id=rid, removed=removed, complete=not remaining,
+                remaining=remaining, result=outcome)

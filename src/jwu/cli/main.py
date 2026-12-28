@@ -4765,23 +4765,41 @@ def job_worktree_rebind(
 
 @job_app.command("resource")
 def job_resource(
+    ctx: typer.Context,
     job_id: int = typer.Argument(..., help="ID работы."),
     kind: str = typer.Option(..., "--kind", "-k", help="container | volume | network | image | compose | path | worktree.",
                              click_type=click.Choice(["container", "volume", "network", "image", "compose", "path", "worktree"])),
     ref: str = typer.Option(..., "--ref", "-r", help="Имя/id ресурса, имя compose-проекта или путь каталога."),
     relation: Optional[str] = typer.Option(None, "--relation", help="owned (свой) или attached (подключённый)."),
+    scratch: str = typer.Option("", "--scratch", help="create: выделить временные файлы; seal: сверить SHA-256."),
+    files: Optional[list[str]] = typer.Option(None, "--file", help="Имя нового файла; можно повторять."),
+    hashes: Optional[str] = typer.Option(None, "--hashes", help="JSON: имя каждого временного файла → SHA-256."),
+    lifecycle_token: str = typer.Option("", "--lifecycle-token", envvar="JWU_LIFECYCLE_TOKEN"),
 ) -> None:
     """Записать ресурс в реестр работы. Закрытие не удаляет ресурсы."""
     from ..core import jobspace, path_purge
 
+    managed = scratch or files or hashes is not None
+    if managed and (not explicit_workspace(ctx) or not lifecycle_token):
+        raise typer.BadParameter("Для временных файлов нужны явный --workspace и версия работы.")
     with _store() as store:
         job = local_ops.get_job(store, job_id)
         if job is None:
             err.print(f"[red]Работа #{job_id} не найдена.[/red]")
             raise typer.Exit(code=1)
         try:
+            if managed:
+                from ..core import job_access
+                from ..core.scratch import manage
+                from ..install_files import read_json
+                session = _job_session()
+                with job_access.actor(session, lifecycle_token):
+                    rid = manage(store, job_id, session, kind, relation, ref, scratch, files or None,
+                                 read_json(hashes) if hashes is not None else None)
+                _emit_json({"id": rid, "ref": ref, "scratch": scratch})
+                return
             jobspace.register_resource(store, job_id, kind, ref, relation=relation, session=_job_session())
-        except jobspace.JobSpaceError as exc:
+        except (ValueError, jobspace.JobSpaceError) as exc:
             err.print(str(exc), markup=False)
             raise typer.Exit(code=1) from exc
     console.print(f"Запомнил за работой #{job_id}: {kind} {ref}")
@@ -4850,7 +4868,10 @@ def job_resources_cmd(
         shared = (', есть в другой работе' if r['shared'] is True else
                   ', совместное использование Docker не подтверждено' if r['shared'] is None else '')
         console.print(f"  #{r['id']} {r['kind']:<9} {r['ref']} ({r['relation']}{shared})", markup=False, highlight=False)
-    if not items:
+    for orphan in names.get("orphans", []):
+        console.print(f"#{orphan['resource_id']} {orphan['kind']}: нет записи, требуется сверка подтверждения.",
+                      markup=False)
+    if not items and not names.get("orphans"):
         console.print("[dim]Записанных ресурсов нет.[/dim]")
 
 

@@ -3376,15 +3376,20 @@ async def jwu_job_worktree_rebind(job_id: int, path: str, branch: str, workspace
 
 @mcp.tool()
 async def jwu_job_resource(job_id: int, kind: str, ref: str, workspace: Optional[str] = None,
-                           relation: Optional[str] = None, lifecycle_token: str = "") -> dict:
+                           relation: Optional[str] = None, lifecycle_token: str = "",
+                           scratch: str = "", files: Optional[list[str]] = None,
+                           hashes: Optional[dict[str, str]] = None) -> dict:
     """Записать ресурс в реестр работы; закрытие его не удаляет.
 
     relation: owned (создан работой) или attached (подключённый). Укажите workspace явно.
 
     kind: container | volume | network | image | compose | path | worktree. Для path/worktree
-    укажи канонический абсолютный путь. Для своих временных данных, включая диффы ревью,
-    создай приватный каталог с точным именем compose_project из jwu_job_resources прямо под
-    разрешённым временным корнем. Проверь warning: регистрация не гарантирует уборку.
+    укажи канонический абсолютный путь. Для одноразовых результатов назначенной работы укажи
+    kind=path, relation=owned, исходный lifecycle_token и scratch=create, files=[имена]:
+    Jwu сам создаст новый приватный каталог ref в разрешённом временном корне и пустые файлы.
+    Не заменяй их и не храни там исходники. После записи результатов в журнал передай
+    scratch=seal, hashes={имя: SHA-256} без files. Существующие каталоги не присваивай.
+    Для стенда используй compose_project. Проверь warning: регистрация не гарантирует уборку.
     Для своего контейнера предпочтителен полный ID;
     при регистрации по имени Jwu запомнит ID обнаруженного контейнера.
     Для worktree принимается только существующая связанная
@@ -3401,6 +3406,10 @@ async def jwu_job_resource(job_id: int, kind: str, ref: str, workspace: Optional
     job = local_ops.get_job(store, job_id)
     if job is None:
         raise ValueError(f"Работа #{job_id} не найдена")
+    if scratch or files is not None or hashes is not None:
+        from .core.scratch import manage
+        rid = manage(store, job_id, _executor_session(), kind, relation, ref, scratch, files, hashes)
+        return _stamp({"ok": True, "id": rid, "ref": ref, "scratch": scratch}, _resolve(workspace))
     try:
         rid = jobspace.register_resource(store, job_id, kind, ref, shared_mcp=True, relation=relation,
                                          session=_executor_session())
@@ -3415,12 +3424,17 @@ async def jwu_job_resource(job_id: int, kind: str, ref: str, workspace: Optional
 
 @mcp.tool()
 async def jwu_job_resources(job_id: int, workspace: Optional[str] = None,
-                            inspect_resource_id: Optional[int] = None) -> dict:
+                            inspect_resource_id: Optional[int] = None, inspect_ref: str = "") -> dict:
     """Реестр работы, Docker-метка и проект. Для закрытой работы cleanup_candidates — ID для
     проверки через next, без разрешения на удаление. shared=null требует живой проверки Docker.
     inspect_resource_id — проверить фактическое состояние одного своего ресурса закрытой работы
-    по регистрации, включая уже убранный. Без выдачи прав. cleanup_scope привязывает план к остатку."""
-    from .core import closed_cleanup, cleanup_recovery, resource_inventory
+    по регистрации, включая уже убранный. В advice — порядок осмотра и причины удержания.
+    В orphans — подтверждения при отсутствии записи. Проверь каждый resource_id через
+    inspect_resource_id. Если известен только путь или имя, inspect_ref ищет точное совпадение
+    в реестре и подтверждениях этой работы, без обращения к произвольному пути. При hold
+    сохрани объект. Вызов не выдаёт прав.
+    cleanup_scope привязывает план к остатку."""
+    from .core import cleanup_recovery, resource_inventory
 
     def read():
         with _snapshot(workspace) as (store, ws):
@@ -3429,9 +3443,13 @@ async def jwu_job_resources(job_id: int, workspace: Optional[str] = None,
                 raise ValueError(f"Работа #{job_id} не найдена")
             result = resource_inventory.inventory(store, job)
             if job.status == "done":
-                result["cleanup_candidates"] = [r["id"] for r in closed_cleanup.candidates(result["items"])]
+                result["cleanup_candidates"] = [r["resource_id"] for r in result["orphans"]] + result["advice"]["order"]
                 result["cleanup_scope"] = cleanup_recovery.scope(store, job)
-            if inspect_resource_id is not None:
+            if inspect_ref:
+                if inspect_resource_id is not None or job.status != "done":
+                    raise ValueError("Для поиска укажите только inspect_ref в закрытой работе.")
+                result["lookup"] = cleanup_recovery.lookup(result, inspect_ref)
+            elif inspect_resource_id is not None:
                 result["observation"] = cleanup_recovery.inspect_resource(store, job, inspect_resource_id)
             return _stamp(result, ws)
     return read() if inspect_resource_id is None else await asyncio.to_thread(read)
@@ -3447,7 +3465,9 @@ async def jwu_closed_cleanup_step(job_id: int, workspace: str, lifecycle_token: 
     из alternative_ids через next. При can_apply=true передай ровно action, resource_id, preview_token из ответа
     с dry_run=false. После каждого шага снова next. stop останавливает Compose; purge удаляет собственные
     ресурсы, включая именованные и анонимные тома, образы, временные данные и ignored; reconcile
-    сверяет исчезнувшие объекты и порты. Без force и удаления ветки. Не архивируй до complete=true.
+    сверяет исчезнувшие объекты и порты. Для orphans передай next с ID из осмотра. recover
+    восстанавливает только регистрацию; после него заново проверь реестр и получи свежее превью.
+    Без force и удаления ветки. Не архивируй до complete=true.
     Штатно работай без субагентов. Если штатная уборка встала, передай весь остаток
     jwu-job-cleaner до завершения. Для первого шага его плана с ID order и
     expected_scope из cleanup_scope запроси action=follow без resource_id, проверь план и повтори

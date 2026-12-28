@@ -3168,6 +3168,7 @@ class Store:
     def delete_job_without_resources(self, job_id: int, *, expected_uid: int,
                                      expected_job: Job | None = None) -> bool:
         """Delete the confirmed local record only; never run host or Git cleanup."""
+        from . import cleanup_proof
         from .job_access import require_write
         from .job_transfer import pending_operations
 
@@ -3180,7 +3181,7 @@ class Store:
                 require_write(self, job_id, external=True, reconcile_closed=True)
             except ValueError:
                 return False
-            if pending_operations(self, current) or self.conn.execute(
+            if cleanup_proof.missing(self, current) or pending_operations(self, current) or self.conn.execute(
                 "SELECT 1 FROM job_resources WHERE job_id = ? AND removed_at = '' LIMIT 1", (uid,),
             ).fetchone():
                 return False
@@ -3489,7 +3490,11 @@ class Store:
             " VALUES (?, ?, ?, ?, ?, ?)",
             (self.workspace_id, uid, kind, ref, json.dumps(meta or {}, ensure_ascii=False), _now()),
         )
-        return int(cur.lastrowid)
+        rid = int(cur.lastrowid)
+        if meta and (meta.get("relation") == "owned" or (kind == "port" and set(meta) == {"name"})):
+            from . import cleanup_proof
+            cleanup_proof.record(self, uid, rid)
+        return rid
 
     def _job_worktree_slot(self, job_id: int, uid: int, *, removal_attempt: str | None = None) -> dict | None:
         pending = self.conn.execute(
@@ -3729,6 +3734,8 @@ class Store:
                 )
                 if cur.rowcount != 1:
                     raise sqlite3.IntegrityError("Запись рабочей копии не обновлена")
+                from . import cleanup_proof
+                cleanup_proof.record(self, uid, resource["id"])
                 self._insert_job_record(job_id, note)
         finally:
             self.conn.execute(f"PRAGMA busy_timeout = {timeout}")

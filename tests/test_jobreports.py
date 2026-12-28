@@ -60,6 +60,30 @@ def _apply(store, job, plan, owner=_OWNER, approved=True):
     return jobcleanup.apply(store, job.id, session=owner, preview_token=plan["preview_token"], user_approved=approved)
 
 
+def test_restore_sealed_report_requires_a_new_deletion_preview(env):
+    from jwu.core import closed_cleanup, job_access, resource_inventory
+
+    store, job = env
+    report = _new(store, job)
+    _ready(store, job, report)
+    store.close_job(job.id, session=_OWNER, lifecycle_token=job.lifecycle_token)
+    with store.conn:
+        store.conn.execute("DELETE FROM job_resources WHERE id=?", (report["resource_id"],))
+    closed = store.get_job(job.id)
+    with job_access.actor(_OWNER, closed.lifecycle_token):
+        assert resource_inventory.inventory(store, closed)["orphans"][0]["kind"] == "report"
+        step = closed_cleanup.cleanup(store, job.id, _OWNER)
+        assert step["action"] == "recover" and step["can_apply"], step
+        result = closed_cleanup.cleanup(store, job.id, _OWNER, dry_run=False, action="recover",
+                                        resource_id=report["resource_id"], preview_token=step["preview_token"])
+        assert not result["complete"] and Path(report["file"]).is_file()
+        step = closed_cleanup.cleanup(store, job.id, _OWNER)
+        assert step["action"] == "purge" and step["can_apply"]
+        done = closed_cleanup.cleanup(store, job.id, _OWNER, dry_run=False, action="purge",
+                                      resource_id=report["resource_id"], preview_token=step["preview_token"])
+        assert done["complete"] and not Path(report["file"]).exists()
+
+
 def test_sealed_history_survives_two_transfers_but_unfinished_report_is_not_adopted(env):
     from jwu.core.job_transfer import transfer
 

@@ -127,6 +127,26 @@ def close(env):
     env.job = env.store.get_job(env.job.id)
 
 
+@pytest.mark.parametrize("changed", [False, True])
+def test_restore_project_only_with_live_job_labels(env, monkeypatch, changed):
+    from jwu.core import closed_cleanup, job_access
+
+    close(env)
+    monkeypatch.setattr(jobcleanup, "_run", env.docker)
+    with env.store.conn:
+        env.store.conn.execute("DELETE FROM job_resources WHERE id=?", (env.rid,))
+    with job_access.actor("owner", env.job.lifecycle_token):
+        plan = closed_cleanup.cleanup(env.store, env.job.id, "owner")
+        assert plan["action"] == "recover" and plan["can_apply"], plan
+        if changed:
+            for container in env.docker.rows.values():
+                del container["labels"][jobspace.LABEL]
+        result = closed_cleanup.cleanup(env.store, env.job.id, "owner", action="recover",
+                                        resource_id=env.rid, dry_run=False, preview_token=plan["preview_token"])
+        assert not result["complete"] and not env.docker.stops
+        assert bool(result.get("recovered")) == (not changed)
+
+
 @pytest.mark.parametrize("labelled", [False, True])
 def test_service_specific_override_is_checked_and_pinned(env, labelled):
     if not labelled:

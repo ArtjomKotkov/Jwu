@@ -17,6 +17,8 @@ def registered(tmp_path):
     admin = repo / ".git/worktrees/checkout"
     tree.mkdir()
     admin.mkdir(parents=True)
+    (tree / ".git").write_text(f"gitdir: {admin}\n")
+    (admin / "gitdir").write_text(f"{tree / '.git'}\n")
     with Store(root / "state.sqlite") as store:
         with store.job_write():
             job = store.create_assigned_job("test", "owner", "test")

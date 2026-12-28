@@ -792,6 +792,8 @@ def _inspect(store, job, res, runner, *, owned=None, local_main=False) -> dict:
     if store.job_worktree(job.id) != res:
         raise Keep("не подтверждена единственная регистрация копии в этой работе")
     with _checked_admin(path, repo, branch, owned=owned) as checked:
+        from . import cleanup_proof
+        cleanup_proof.verify_checkout(store, job, res)
         folder, mount, scan, gitfile, pointer, admin, admin_files, payloads = checked
         identity = _identity(runner, path, repo, branch)
         if (Path(identity["admin"]) != admin or res["meta"].get("git_admin") != str(admin)
