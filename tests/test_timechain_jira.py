@@ -4,7 +4,7 @@ import httpx
 import pytest
 
 from jwu.core.config import Config
-from jwu.core.jira import JiraClient
+from jwu.core.jira import JiraClient, JiraError
 from jwu.core.service import Service
 from jwu.core.store import Store
 
@@ -54,6 +54,61 @@ def test_duplicate_on_last_page_blocks_post(jira):
     assert offsets == [0, 1, 2] and not posts
     assert result["checks"][0]["status"] == "existing"
     assert result["checks"][0]["matches"] == ["3"]
+
+
+def test_server_ignores_limit_and_returns_complete_history(jira):
+    run, pages, offsets, posts, _ = jira
+    rows = [dict(ROW, id=str(i)) for i in range(4, 4587)]
+    pages[0] = {"startAt": 0, "maxResults": 4584, "total": 4584, "worklogs": rows + [MATCH]}
+    assert run()["checks"][0]["matches"] == ["3"]
+    assert run(dry_run=False)["checks"][0]["status"] == "existing"
+    assert offsets == [0, 0] and not posts
+
+
+@pytest.mark.parametrize("change", [{"total": 102}, {"maxResults": 100}, {"startAt": 1}, {"isLast": False}])
+def test_large_page_still_requires_consistent_boundaries(jira, change):
+    run, pages, _, posts, _ = jira
+    pages[0] = {"startAt": 0, "maxResults": 101, "total": 101,
+                "worklogs": [dict(ROW, id=str(i)) for i in range(1, 102)], **change}
+    assert run(dry_run=False)["failed"] and not posts
+
+
+def test_unavailable_support_only_blocks_chains_using_it(tmp_path):
+    calls = []
+
+    def unavailable():
+        calls.append("support")
+        raise JiraError("private detail", 401)
+
+    def respond(request):
+        if request.method == "POST":
+            calls.append("post")
+            return httpx.Response(201, json={"id": "8"})
+        if request.url.path.endswith("/myself"):
+            return httpx.Response(200, json={"name": "me"})
+        field = "issues" if request.url.path.endswith("/search") else "worklogs"
+        return httpx.Response(200, json={field: [], "startAt": 0, "total": 0})
+
+    cfg = Config()
+    cfg.support.base_url, cfg.support.project = "https://support.invalid", "SUP"
+    url = "https://jira.invalid"
+    with httpx.Client(base_url=url + "/rest", transport=httpx.MockTransport(respond)) as http:
+        with Service(cfg, JiraClient(url, client=http), None, Store(tmp_path / "s.db"),
+                     support_factory=unavailable) as svc:
+            kw = dict(start="10:00", day="2026-12-28", tz="Europe/Moscow")
+            rows = [{"key": "A-1", "time": "1h"}]
+            assert svc.worklog_chain(rows, **kw)["checked_sources"] == ["Jira"]
+            assert not calls
+            mixed = rows + [{"key": "SUP-1", "time": "1h"}]
+            r = svc.worklog_chain(mixed, dry_run=False, **kw)
+            assert r["failed"]["source"] == "Support" and "HTTP 401" in r["failed"]["error"]
+            assert "private detail" not in str(r) and not r["written"] and not r["checks"]
+            assert calls == ["support"]
+            assert svc.worklog_chain(rows, dry_run=False, **kw)["written"]
+            assert calls == ["support", "post"]
+            day = svc.worklog_day([], kw["day"])
+            assert list(day) == ["_warnings"] and "Support" in day["_warnings"][0]
+            assert "401" in day["_warnings"][0] and "private detail" not in str(day)
 
 
 def test_incomplete_first_page_blocks_post(jira):

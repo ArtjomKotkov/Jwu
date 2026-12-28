@@ -132,6 +132,9 @@ class _Svc:
     def _client_for_key(self, key):
         return self
 
+    def _key_is_support(self, key):
+        return False
+
     def myself(self):
         return {"name": "tester"}
 

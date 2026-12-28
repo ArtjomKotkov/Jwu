@@ -3916,6 +3916,8 @@ def worklog_chain(
             console.print(f"{day}, пояс {plan['timezone']}")
             console.print(table)
             console.print(f"Итого: {plan['total']}")
+            if plan.get("checked_sources"):
+                console.print("Проверены трекеры цепочки: " + ", ".join(plan["checked_sources"]))
             for o in plan["overlaps"]:
                 err.print(f"[yellow]⚠ пересекается с уже затреканным: {o['key']} {o['from']}–{o['to']} ({o['time']})[/yellow]")
             for check in plan.get("checks", []):
@@ -3956,7 +3958,8 @@ def worklog_chain(
         typer.echo(f"Подтверждён ворклог {reconcile_id}. Новых записей в Jira нет.")
     if result["failed"]:
         f = result["failed"]
-        err.print(f"[red]✗[/red] {f['key']} с {f['from']}: {f['error']} — дальше не трекал")
+        prefix = f"{f['key']} с {f['from']}: " if f.get("key") else ""
+        err.print(f"[red]✗[/red] {prefix}{escape(f['error'])} — дальше не трекал")
         raise typer.Exit(1)
 
 
@@ -3976,11 +3979,15 @@ def worklogs(
     """
     day = datetime.now().date().isoformat() if on.lower() == "today" else on
     with _service_with_jira() as svc:
-        targets = list(keys or []) or svc.my_worklog_keys_on(day)
-        data = svc.my_worklogs_on(targets, day)
+        data = svc.worklog_day(list(keys or []), day)
     if json_out:
         _emit_json(data)
         return
+    warnings = data.pop("_warnings", [])
+    for warning in warnings:
+        err.print(warning, markup=False)
+    if not data and warnings:
+        raise typer.Exit(1)
     if not data:
         where = "по этим задачам" if keys else "нигде"
         console.print(f"[dim]За {day} {where} ничего не затрекано.[/dim]")
@@ -3994,7 +4001,8 @@ def worklogs(
             table.add_row(key, e["time"], (e["comment"] or "—").splitlines()[0][:60])
     console.print(table)
     total = sum(e["seconds"] for entries in data.values() for e in entries)
-    console.print(f"[dim]Итого за {day}: {total // 3600}h {(total % 3600) // 60}m[/dim]")
+    label = "По доступным данным" if warnings else "Итого"
+    console.print(f"[dim]{label} за {day}: {total // 3600}h {(total % 3600) // 60}m[/dim]")
 
 
 @app.command()

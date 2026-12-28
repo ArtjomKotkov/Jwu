@@ -658,8 +658,11 @@ class JiraClient:
                 raise JiraError("Неверный формат ворклогов")
             return {"items": rows, "offset": 0, "total": len(rows), "next": None}
         identity = "key" if field == "issues" else "id"
+        # Jira Server может проигнорировать лимит и вернуть сразу всю историю задачи.
+        complete = (field == "worklogs" and offset == 0 and isinstance(rows, list)
+                    and len(rows) == total and data.get("maxResults") == total)
         if (type(start) is not int or start != offset or type(total) is not int or total < 0
-                or not isinstance(rows, list) or len(rows) > limit
+                or not isinstance(rows, list) or (len(rows) > limit and not complete)
                 or any(not isinstance(row, dict) or row.get(identity) in (None, "") for row in rows)
                 or len({str(row[identity]) for row in rows}) != len(rows)
                 or (rows and start + len(rows) > total) or (not rows and start < total)):

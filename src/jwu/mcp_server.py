@@ -3827,10 +3827,10 @@ async def jwu_worklog_chain(
     затреканным за день) и `existing_ends_at` (где кончается затреканное). Показать план
     пользователю, и только после «да» — dry_run=False: ВНЕШНЯЯ запись в Jira по
     порядку, стоп на первой ошибке (`failed`, новые записи — в `written`).
-    `checks`: confirmed — уже записано, пропускается; new — к записи. При not_sent
+    Всегда проверяй failed и checks: total — расчёт, даже при ошибке. checked_sources —
+    проверенные трекеры цепочки. `checks`: confirmed — уже записано, пропускается; new — к записи. При not_sent
     (нет соединения) или rejected (отказ Jira) можно заново согласовать остаток.
-    При других failed,
-    unknown или existing не повторяй отправку. Сверь в Jira автора, задачу, начало,
+    При других failed, unknown или existing не повторяй отправку. Сверь в Jira автора, задачу, начало,
     длительность, комментарий и ID (matches, worklog_id). Отсутствие совпадения
     не доказывает отказ. После ручной сверки отдельно согласуй новый план остатка.
     Для одного unknown передай исходный пункт и reconcile_id из Jira. Сначала dry_run=True,
@@ -3903,11 +3903,11 @@ async def jwu_worklogs(
     смотрит только их. Обязательная проверка перед jwu_worklog, чтобы не задвоить время.
 
     on — дата YYYY-MM-DD. Ответ: {KEY: [{id, time, seconds, comment, started}, …]};
-    id — для jwu_worklog_edit / jwu_worklog_delete.
+    id — для jwu_worklog_edit / jwu_worklog_delete. При неполном ответе есть поле
+    _warnings со списком пропусков. Не считай такой день пустым.
     """
     svc = _require_jira(_full_svc(workspace))
-    targets = list(keys or []) or svc.my_worklog_keys_on(on)
-    return svc.my_worklogs_on(targets, on)
+    return svc.worklog_day(list(keys or []), on)
 
 
 @mcp.tool(annotations=_REMOTE_READ)
@@ -4310,7 +4310,8 @@ async def jwu_worklog_zone(workspace: str) -> dict:
 
 @mcp.tool()
 async def jwu_worklog_preview(workspace: str, items: list[dict], start: str, on: str, tz: str) -> dict:
-    """Построить превью цепочки ворклогов без записи."""
+    """Сверить цепочку без записи. Проверь failed, checks и checked_sources.
+    При failed расчёт total и пустые overlaps не означают успешную сверку."""
     return await jwu_worklog_chain(items, start, on=on, tz=tz, workspace=workspace, dry_run=True)
 
 

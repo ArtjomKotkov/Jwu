@@ -1,6 +1,6 @@
 [project]
 name = "jwu"
-version = "4.4.6"
+version = "4.4.7"
 description = "Jwu: CLI, MCP и Dashboard для Jira, Bitbucket, GitHub и локальных проектов"
 authors = [{name = "Jwu contributors"}]
 readme = "README.md"

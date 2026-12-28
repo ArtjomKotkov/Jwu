@@ -118,6 +118,12 @@ def _jira_like_client(
     return JiraClient(base_url, token or "")
 
 
+def _worklog_error(source: str, exc: Exception) -> str:
+    status = getattr(exc, "status_code", None)
+    reason = f"HTTP {status}" if isinstance(status, int) else type(exc).__name__
+    return f"{source}: не удалось сверить ворклоги ({reason})."
+
+
 def _build_support_client(cfg: Config) -> JiraClient:
     """Клиент Support по его СВОИМ кредам (сессия за гейтом либо PAT). Может кинуть
     JiraError на логине — вызывается лениво, поэтому падение Support не рушит Jira."""
@@ -989,26 +995,36 @@ class Service:
                 raise timechain.ChainError("Для сверки укажите ровно один пункт")
         keys = list(dict.fromkeys(i.key for i in chain))
         failed = None
+        sources = []
+        source = "Jwu"
         try:
             if self.store is None or self.store.conn.in_transaction:
                 raise timechain.ChainError("Недоступен журнал ворклогов")
-            targets = {key: self._client_for_key(key) for key in keys}
-            clients = [self.tasks_client]
-            if support_enabled(self.cfg):
-                clients.append(self._support_client())
+            # Проверяем все трекеры цепочки до первого POST.
+            targets = {}
+            for key in keys:
+                source = "Support" if self._key_is_support(key) else "Jira"
+                targets.setdefault(source, []).append(key)
             end_day = chain[-1].finish.astimezone(zone).date()
-            scopes, existing = timechain.read_day(clients, targets, local_day, end_day)
+            scopes, existing = {}, {}
+            for source, selected in targets.items():
+                client = self._support_client() if source == "Support" else self.tasks_client
+                if client is None:
+                    raise timechain.ChainError("Нет клиента трекера")
+                scope = timechain.read_day(client, selected, local_day, end_day, existing)
+                scopes.update(dict.fromkeys(selected, scope))
+                sources.append(source)
         except Exception as exc:  # noqa: BLE001 — план доступен, запись запрещена
             existing = {}
-            failed = {"key": chain[0].key, "from": chain[0].start_local,
-                      "error": f"Сверка ворклогов недоступна ({type(exc).__name__}). Проверьте Jira вручную."}
+            failed = {"key": "", "from": "", "source": source,
+                      "error": _worklog_error(source, exc) + " Запись не начата."}
         result = {
             "timezone": tz_name, "day": day,
             "items": [i.as_dict() for i in chain],
             "total": timechain.fmt_duration(sum(i.seconds for i in chain)),
             "overlaps": timechain.overlaps(chain, existing, tz=zone),
             "existing_ends_at": timechain.latest_end(existing, tz_name, day=local_day),
-            "written": [], "failed": failed, "checks": [],
+            "written": [], "failed": failed, "checks": [], "checked_sources": sources,
         }
         if not failed:
             timechain.record_chain(self.store, chain, scopes, existing, result, self.add_worklog,
@@ -1515,7 +1531,14 @@ class Service:
         client = self._client_for_key(key) if key else self._require_tasks()
         return [str(t.get("name", "")) for t in client.link_types() if t.get("name")]
 
-    def my_worklog_keys_on(self, date: str) -> list[str]:
+    def worklog_day(self, keys: list[str], date: str) -> dict:
+        """Сводка дня по ключам с явными предупреждениями о пропусках."""
+        warnings = []
+        targets = keys or self.my_worklog_keys_on(date, warnings=warnings)
+        result = self.my_worklogs_on(targets, date, warnings=warnings)
+        return {**result, "_warnings": warnings} if warnings else result
+
+    def my_worklog_keys_on(self, date: str, *, warnings=None) -> list[str]:
         """Задачи, в которые я что-то трекал за дату — по JQL, без списка ключей заранее.
 
         Без этого «посмотреть, что вообще затрекано за день» можно было только зная
@@ -1531,30 +1554,36 @@ class Service:
         if support_enabled(self.cfg):
             try:
                 clients.append(self._support_client())
-            except Exception:  # noqa: BLE001 — Support недоступен: отдаём хотя бы Jira
-                pass
+            except Exception as exc:
+                if warnings is not None:
+                    warnings.append(_worklog_error("Support", exc))
         for client in clients:
             if client is None:
                 continue
             try:
                 keys.extend(issue.key for issue in client.search(jql, fields="summary"))
-            except Exception:  # noqa: BLE001 — инстанс не ответил: не роняем весь день
-                continue
+            except Exception as exc:
+                if warnings is not None:
+                    warnings.append(_worklog_error("Jira" if client is self.tasks_client else "Support", exc))
         return list(dict.fromkeys(keys))
 
-    def my_worklogs_on(self, keys: list[str], date: str) -> dict[str, list[dict]]:
+    def my_worklogs_on(self, keys: list[str], date: str, *, warnings=None) -> dict[str, list[dict]]:
         """Мои worklog-записи по задачам за дату — чтобы не задвоить трекинг.
 
         ``date`` — YYYY-MM-DD, сравнивается с датой поля ``started`` (как его отдаёт Jira,
         в таймзоне пользователя). Возвращает только задачи, где за этот день у меня
         что-то уже залогировано: ``{KEY: [{time, seconds, comment, started}, ...]}``.
         """
-        me = self._resolve_username()
         out: dict[str, list[dict]] = {}
+        if not keys:
+            return out
+        me = self._resolve_username()
         for key in dict.fromkeys(k for k in keys if k):  # уникальные, порядок сохранён
             try:
                 wls = self._client_for_key(key).worklogs(key)
-            except Exception:  # noqa: BLE001 — нет задачи/прав/сети — пропускаем
+            except Exception as exc:
+                if warnings is not None:
+                    warnings.append(_worklog_error(key, exc))
                 continue
             mine = [
                 {

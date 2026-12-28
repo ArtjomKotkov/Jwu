@@ -186,36 +186,32 @@ def checked_id(value: str) -> str:
     return value
 
 
-def read_day(clients, targets, day, end_day):
-    """Strict chain preflight. The ordinary day summary silently skips unavailable issues."""
-    scopes, existing = {}, {}
+def read_day(client, targets, day, end_day, existing):
+    """Строгая сверка всех выбранных задач и ворклогов дня на одном сервере."""
     jql = (f'worklogAuthor = currentUser() AND worklogDate >= "{day}" '
            f'AND worklogDate <= "{end_day}" ORDER BY updated DESC')
-    for client in clients:
-        me = client.myself()
-        field = next(f for f in ("accountId", "key", "name") if me.get(f))
-        if not client.base_url:
-            raise ChainError("Не определён сервер Jira")
-        scope = (client.base_url.rstrip("/"), f"{field}:{me[field]}")
-        keys = [key for key, target in targets.items() if target is client]
-        scopes.update(dict.fromkeys(keys, scope))
-        keys.extend(issue.key for issue in client.search(jql, fields="summary"))
-        for key in dict.fromkeys(keys):
-            for row in client.worklogs(key):
-                worklog_id = checked_id(str(row["id"]))
-                if row["author"][field] != me[field]:
-                    continue
-                if not _parse_jira_dt(row["started"]):
-                    raise ChainError("Неполные данные ворклога")
-                seconds = row["timeSpentSeconds"]
-                if type(seconds) is not int or seconds <= 0:
-                    raise ChainError("Некорректная длительность ворклога")
-                existing.setdefault(key, []).append({
-                    "scope": scope, "id": worklog_id, "started": row["started"],
-                    "seconds": seconds, "time": row.get("timeSpent", ""),
-                    "comment": row.get("comment") or "",
-                })
-    return scopes, existing
+    me = client.myself()
+    field = next(f for f in ("accountId", "key", "name") if me.get(f))
+    if not client.base_url:
+        raise ChainError("Не определён сервер Jira")
+    scope = (client.base_url.rstrip("/"), f"{field}:{me[field]}")
+    keys = [*targets, *(issue.key for issue in client.search(jql, fields="summary"))]
+    for key in dict.fromkeys(keys):
+        for row in client.worklogs(key):
+            worklog_id = checked_id(str(row["id"]))
+            if row["author"][field] != me[field]:
+                continue
+            if not _parse_jira_dt(row["started"]):
+                raise ChainError("Неполные данные ворклога")
+            seconds = row["timeSpentSeconds"]
+            if type(seconds) is not int or seconds <= 0:
+                raise ChainError("Некорректная длительность ворклога")
+            existing.setdefault(key, []).append({
+                "scope": scope, "id": worklog_id, "started": row["started"],
+                "seconds": seconds, "time": row.get("timeSpent", ""),
+                "comment": row.get("comment") or "",
+            })
+    return scope
 
 
 def _finish(store: Store, key: str, outcome: str) -> None:

@@ -47,6 +47,14 @@ def test_daily_worklogs_include_last_page(service):
     assert service.my_worklogs_on(["A-1"], "2026-09-30")["A-1"][0]["id"] == "2"
 
 
+def test_failed_worklog_read_is_not_an_empty_day(service):
+    service.jira._get.side_effect = JiraError("private detail", 403)
+    result = asyncio.run(mcp.jwu_worklogs("2026-09-30", ["A-1"], workspace="demo"))
+    assert "A-1" in result["_warnings"][0] and "HTTP 403" in result["_warnings"][0]
+    assert "private detail" not in str(result)
+    assert result == command("worklogs", "A-1", "--on", "2026-09-30")
+
+
 def command(*args):
     result = CliRunner().invoke(cli.app, [*args, "--json"])
     assert result.exit_code == 0, (result.output, result.exception)
