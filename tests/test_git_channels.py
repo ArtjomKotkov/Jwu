@@ -63,6 +63,8 @@ def test_bulk_add_rechecks_selection_and_keeps_routes(db, monkeypatch):
 def test_bulk_add_is_atomic_for_unconfigured_workspaces(db, monkeypatch):
     monkeypatch.setattr(cli, "_owner_terminal", lambda: True)
     db.create_workspace("third")
+    db.set_workspace_settings(db.workspace_id, {"telegram.chat_id": "42"})
+    db.set_workspace_secret(db.workspace_id, "telegram.token", "123:fake")
     original = gp.edit_channels_locked
     def fail_last(store, *args, **kwargs):
         if store.workspace_id == db.get_workspace_by_slug("third").id:
@@ -74,6 +76,9 @@ def test_bulk_add_is_atomic_for_unconfigured_workspaces(db, monkeypatch):
     assert result.exit_code != 0 and "changed" in result.output
     assert gp.load(db).grant_via == ["telegram", "cli"]
     assert not gp.has_policy(db, db.get_workspace_by_slug("second").id)
+    from jwu.core import gitgrant
+    db.use_workspace(db.get_workspace_by_slug("second").id)
+    assert not db.get_workspace_meta(gitgrant.ROUTE_KEY)
 
 
 def test_channel_editor_needs_owner_preview_of_this_workspace(db):

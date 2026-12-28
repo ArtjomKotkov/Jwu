@@ -202,13 +202,45 @@ function inbox(ctx) {
   return div('inbox',nav,scope,warning,list)
 }
 
+// Desktop embeds may focus a native select without displaying its system popup.
+function policyChoice(title, options, initial, onChange, placeholder = '') {
+  const caption = el('span', {})
+  const trigger = el('summary', {'aria-label':title}, caption)
+  const buttons = options.map(([value,label])=>el('button', {
+    type:'button', value, onclick:()=>{
+      choose(value)
+      close()
+      onChange?.()
+    },
+  }, label))
+  const menu = el('details', {class:'switch policy-choice', onkeydown:event=>{
+    if (event.key === 'Escape' && menu.open) {
+      event.preventDefault()
+      event.stopPropagation()
+      close()
+    }
+  }}, trigger, div('panel',buttons))
+  function close() {
+    menu.open = false
+    trigger.focus()
+  }
+  function choose(value) {
+    menu.value = value
+    caption.textContent = options.find(([id])=>id === value)?.[1] || placeholder
+    for (const button of buttons) button.setAttribute('aria-pressed',String(button.value === value))
+  }
+  choose(initial)
+  return {node:div('policy-field',el('small',{},title),menu), get value(){return menu.value},
+    choose, lock(){menu.open=false;menu.inert=true}}
+}
+
 function editLevel(ctx, row, target, scope) {
-  const select=el('select',{'aria-label':'Новый уровень',onchange:()=>{save.disabled=select.value===row.level}},
-    Object.entries(levels).map(([value,label])=>el('option',{value},label)))
-  select.value=row.level
+  const select=policyChoice('Новый уровень',Object.entries(levels),row.level,
+    ()=>{save.disabled=select.value===row.level})
   const save=el('button',{class:'primary',disabled:true,onclick:async()=>{
     if(save.disabled || select.value===row.level) return
-    save.disabled=select.disabled=true
+    save.disabled=true
+    select.lock()
     try {
       await ctx.post('policy',{target,op:row.op,before:row.level,after:select.value,snapshot:ctx.data.editor})
       ctx.notify(`Сохранено: ${row.title} · ${levels[select.value]}`)
@@ -220,7 +252,7 @@ function editLevel(ctx, row, target, scope) {
   }},'Сохранить')
   ctx.dialog(`Git · ${row.title}`,div('stack',
     sheet([['Воркспейс',ctx.ws],['Область',scope],['Сейчас',levels[row.level]]]),
-    el('label',{},'Новый уровень',select),
+    select.node,
     muted('Изменится только эта операция. Более приоритетные правила сохранятся.'),
     save))
 }
@@ -246,10 +278,9 @@ function check(ctx) {
   const field = (name, label) => el('input', {
     type: 'search', class: 'grow', name, value: current?.[name] || '', placeholder: label, 'aria-label': label, maxlength: '500',
   })
-  const where = el('select', { name: 'where', 'aria-label': 'Расположение' },
-    el('option', { value: 'job' }, 'Рабочая копия'), el('option', { value: 'main' }, 'Основная папка'),
-    el('option', { value: 'any' }, 'Без расположения'))
-  where.value = current?.where || 'job'
+  const where = policyChoice('Расположение', [
+    ['job','Рабочая копия'], ['main','Основная папка'], ['any','Без расположения'],
+  ],current?.where || 'job')
   const branch = field('branch', 'Ветка')
   branch.required = true
   const fieldLabel=(label,input)=>el('label',{},el('small',{},label),input)
@@ -257,10 +288,11 @@ function check(ctx) {
   remote.setAttribute('list','known-remotes')
   return el('div', {}, el('form', { class: 'policy-search', onsubmit: event => {
     event.preventDefault()
-    ctx.go(ctx.page, ctx.ws, JSON.stringify(Object.fromEntries(new FormData(event.currentTarget))))
+    const fields = Object.fromEntries(new FormData(event.currentTarget))
+    ctx.go(ctx.page, ctx.ws, JSON.stringify({...fields,where:where.value}))
   } }, fieldLabel('Сервер Git',field('server','Любой')),fieldLabel('Репозиторий',remote),
   el('datalist',{id:'known-remotes'},ctx.data.repos.map(r=>el('option',{value:r.remote}))),
-  fieldLabel('Ветка',branch),fieldLabel('Расположение',where),
+  fieldLabel('Ветка',branch),where.node,
   div('flex wrap policy-search-actions',current && link('Сбросить',ctx.page,ctx.ws,'','textlink'),
     el('button', { type: 'submit' }, 'Проверить правила'))),
   current ? [el('h3', {}, `Git · ${current.branch}`), box(...current.rows.map(row => operation(ctx, row))),
@@ -276,30 +308,54 @@ function channels(ctx) {
   const command = `jwu -W ${ws} git channels`
   const {channels:before, channelEditor:snapshot} = ctx.data
   const editable = ctx.writable && typeof snapshot === 'string' && snapshot.length > 0
+  const telegram = editable && ctx.data.telegram
+  const options = telegram?.options || []
+  const current = telegram?.state === 'ready' && options.find(o=>o.slug === telegram.target)
   const names = {cli:'Терминал', dashboard:'Dashboard', telegram:'Telegram'}
   const format = items => items.map(id=>names[id] || id).join(', ')
   const inputs = Object.keys(names).map(value=>el('input',{
-    type:'checkbox', value, checked:before.includes(value), disabled:!editable, onchange:validate,
+    type:'checkbox', value, checked:before.includes(value), onchange:validate,
+    disabled:!editable || (value === 'telegram' && telegram && !options.length && !before.includes(value)),
   }))
   const selected = () => inputs.filter(input=>input.checked).map(input=>input.value)
+  const recipient = policyChoice('Личный бот и получатель',options.map(o=>[o.slug,o.label]),
+    current?.slug || '',validate,'Выберите получателя')
+  const unconfigured = telegram && before.includes('telegram') && !current
   const error = el('small',{role:'alert',hidden:true},'Оставьте хотя бы один локальный канал: Терминал или Dashboard.')
   const save = el('button',{disabled:true,onclick:preview},'Изменить каналы')
-  function validate() {
+  function validate(event) {
     const after = selected()
+    const enabled = !!telegram && after.includes('telegram')
+    recipient.node.hidden = !enabled || !options.length
+    if (enabled && event?.target.value === 'telegram' && options.length === 1) recipient.choose(options[0].slug)
+    const changed = after.length !== before.length || after.some(id=>!before.includes(id)) ||
+      (enabled && recipient.value && recipient.value !== current?.slug)
     error.hidden = after.includes('cli') || after.includes('dashboard')
-    save.disabled = !editable || !error.hidden || (after.length === before.length && after.every(id=>before.includes(id)))
+    save.disabled = !editable || !error.hidden || !changed || (enabled && !recipient.value && !unconfigured)
   }
+  validate()
   function preview() {
     validate()
     if (save.disabled || !ctx.isCurrent()) return
     const after = selected()
+    const payload = {target:'channels',before,after,snapshot}
+    const details = [['Воркспейс',`${ctx.current.name} · ${ws}`],['Сейчас',format(before)]]
+    if (telegram && before.includes('telegram')) details.push(['Telegram сейчас',current?.label || 'Не настроен'])
+    details.push(['После изменения',format(after)])
+    if (telegram) {
+      if (!after.includes('telegram')) payload.telegramTarget = ''
+      else if (recipient.value) payload.telegramTarget = recipient.value
+      else details.push(['Telegram после изменения','Без изменений: получатель не настроен'])
+      if (payload.telegramTarget) details.push(['Будущие Git-запросы в Telegram',options.find(o=>o.slug===recipient.value).label])
+    }
     const submit = el('button',{class:'primary',onclick:async()=>{
       if (submit.disabled || !ctx.isCurrent() || !submit.closest('dialog')?.open) return
       submit.disabled = save.disabled = true
+      recipient.lock()
       for (const input of inputs) input.disabled = true
       let message
       try {
-        const result = await ctx.post('policy',{target:'channels',before,after,snapshot},ws)
+        const result = await ctx.post('policy',payload,ws)
         if (!result.ok || !Array.isArray(result.channels)) throw Error()
         message = `Каналы Git · ${ws}: ${format(result.channels)}`
       } catch {
@@ -312,13 +368,20 @@ function channels(ctx) {
       }
     }},'Сохранить каналы')
     ctx.dialog('Изменить каналы Git?',div('stack',
-      sheet([['Воркспейс',`${ctx.current.name} · ${ws}`],['Сейчас',format(before)],['После изменения',format(after)]]),
+      sheet(details),
+      telegram && (payload.telegramTarget || before.includes('telegram')) &&
+        div('brief','После смены получателя или отключения Telegram кнопки в прежних сообщениях станут недействительными.'),
       div('brief','При включённом Dashboard подтверждать Git-запросы смогут все клиенты и плагины с доступом к административному серверу. Изменение каналов само по себе не одобряет запросы.'),
       submit))
   }
   return el('section',{class:'panel stack git-channels'},el('h3',{},'Где подтверждать Git-запросы'),
     div('flex wrap',inputs.map(input=>el('label',{class:'check'},input,names[input.value]))),
-    el('small',{},'Telegram использует текущий маршрут. Чтобы включить или настроить бота, откройте настройки в терминале.'),
+    telegram ? [
+      unconfigured && el('small',{},telegram.state === 'changed'
+        ? 'Сейчас Telegram не настроен: бот или чат изменился.'
+        : 'Сейчас Telegram не настроен: получатель не выбран.'),
+      options.length ? recipient.node : el('small',{},'Нет доступных ботов. Настройте личного бота и чат Telegram в терминале, затем обновите страницу.'),
+    ] : el('small',{},'Telegram использует текущий маршрут. Чтобы включить или настроить бота, откройте настройки в терминале.'),
     editable ? [error,save] : [
       el('small',{},'Просмотр в терминале: ',el('code',{},command)),
       el('small',{},'Владелец может заменить набор каналов: ',el('code',{},`${command} --set cli,dashboard`)),

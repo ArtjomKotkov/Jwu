@@ -8,6 +8,7 @@ from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 
 from ..core import gitpolicy as git
+from ..core import gitgrant
 from ..core import ssh, sshops
 from .safe import text
 
@@ -121,7 +122,13 @@ def _editor_token(ws, config, session, purpose="levels"):
     return hmac.new(session.encode(), data.encode(), hashlib.sha256).hexdigest()
 
 
-def view(store, ws, page, item, *, session, writable, editor=False):
+def _channels(store, ws, config, session, allowed):
+    choices = gitgrant.telegram_destinations(store, allowed=allowed)
+    selection, raw = gitgrant.telegram_selection(store, ws, config.grant_via, choices)
+    return selection, _editor_token(ws, config, session, ["channels", raw, choices]), choices
+
+
+def view(store, ws, page, item, *, session, writable, editor=False, allowed=None):
     _scope(store, ws)
     config = git.load_existing(store, ws.id)
     if page == "inbox":
@@ -143,10 +150,15 @@ def view(store, ws, page, item, *, session, writable, editor=False):
                       "ops": {text(k): text(v) for k, v in repo.ops.items()}})
     rules.extend(_rules(ws.slug, config.rules))
     settings = store.workspace_settings(ws.id)
+    channel_editor = ""
+    telegram = None
+    if writable and editor and session:
+        telegram, channel_editor, _ = _channels(store, ws, config, session, allowed)
     return {
         "effective": _effective(config, item),
         "editor": _editor_token(ws, config, session) if writable and editor and session else "",
-        "channelEditor": _editor_token(ws, config, session, "channels") if writable and editor and session else "",
+        "channelEditor": channel_editor,
+        **({"telegram": telegram} if telegram is not None else {}),
         "guard": config.guard, "channels": [text(v) for v in config.grant_via],
         "request_ttl": config.request_ttl, "grant_ttl": config.grant_ttl,
         "bind": text(config.grant_bind), "rules": rules, "repos": repos,
@@ -185,20 +197,26 @@ def decide(store, ws, payload, *, session):
     return {"ok": True, "status": answer["status"]}
 
 
-def policy(store, ws, payload, *, session, editor=False):
+def policy(store, ws, payload, *, session, editor=False, allowed=None):
     if editor and session and isinstance(payload, dict) and "target" in payload:
         if payload["target"] == "channels":
-            if (payload.keys() != {"target", "before", "after", "snapshot"}
+            fields = {"target", "before", "after", "snapshot"}
+            if (payload.keys() not in (fields, fields | {"telegramTarget"})
                     or not isinstance(payload["snapshot"], str)):
                 raise ValueError("Нужен точный выбор каналов.")
             with store.job_write():
                 _scope(store, ws)
                 config = git.load_existing(store, ws.id)
-                token = _editor_token(ws, config, session, "channels")
+                _, token, choices = _channels(store, ws, config, session, allowed)
                 if (payload["before"] != config.grant_via
                         or not hmac.compare_digest(payload["snapshot"].encode(), token.encode())):
                     raise ValueError("Политика изменилась. Обновите страницу.")
-                git.edit_channels_locked(store, config, payload["after"], source="dashboard")
+                after = payload["after"]
+                git.validate_channels(after)
+                target = payload.get("telegramTarget", None if "telegram" in after else "")
+                if target is None and ("telegramTarget" in payload or "telegram" not in config.grant_via):
+                    raise ValueError("Обновите панель и выберите получателя Telegram.")
+                gitgrant.set_channels_locked(store, ws, config, after, target, choices, source="dashboard")
             return {"ok": True, "channels": config.grant_via}
         if (payload.keys() != {"target", "op", "before", "after", "snapshot"}
                 or not all(isinstance(v, str) for v in payload.values())):

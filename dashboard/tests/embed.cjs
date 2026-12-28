@@ -257,7 +257,8 @@ async function check(engine,width) {
       window.opencode={postMessage(m){
         if(m.type==='jwu.ready')send({type:'jwu.context',directory:'/demo',position:{route:'#policies/demo/',x:0,y:0}})
         if(m.type!=='jwu.request')return
-        const {page,payload}=JSON.parse(m.body)
+        const {page,payload,item}=JSON.parse(m.body)
+        if(page==='policies' && item) window.policySearch=JSON.parse(item)
         if(m.action==='policy')window.writes.push(payload)
         const data=page==='home'?{spaces:[{name:'Demo',slug:'demo',failed:[],pending:0}]}:{
           editor:'snapshot',guard:true,channels:['cli'],ssh:[],repos:[{remote:'p/r',ops:{tag:'ask'}}],
@@ -267,10 +268,25 @@ async function check(engine,width) {
       }}
     })
     await editor.setContent(html)
+    const where=editor.locator('.policy-search summary[aria-label="Расположение"]')
+    await where.click()
+    const mainOption=editor.getByRole('button',{name:'Основная папка',exact:true})
+    await mainOption.waitFor()
+    await editor.keyboard.press('Escape')
+    assert.ok(await mainOption.isHidden())
+    assert.equal(await where.textContent(),'Рабочая копия')
+    await where.click()
+    await mainOption.click()
+    assert.equal(await where.textContent(),'Основная папка')
+    await editor.getByLabel('Ветка',{exact:true}).fill('topic')
+    await editor.getByRole('button',{name:'Проверить правила'}).click()
+    await editor.waitForFunction(()=>window.policySearch?.where==='main' && window.policySearch.branch==='topic')
+    assert.deepEqual(await editor.evaluate(()=>window.writes),[])
     await editor.getByRole('button',{name:'Изменить: коммит'}).click()
     const save=editor.getByRole('button',{name:'Сохранить',exact:true})
     assert(await save.isDisabled())
-    await editor.locator('dialog select').selectOption('grant')
+    await editor.locator('dialog summary[aria-label="Новый уровень"]').click()
+    await editor.locator('dialog').getByRole('button',{name:'Допуск',exact:true}).click()
     assert.deepEqual(await editor.evaluate(()=>window.writes),[])
     await save.click()
     await editor.locator('.policy').first().getByText('Допуск',{exact:true}).waitFor()

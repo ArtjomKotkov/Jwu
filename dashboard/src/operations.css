@@ -56,6 +56,15 @@ nav:has(a[href="#events"]),nav.inbox-tabs{flex-wrap:wrap;white-space:normal}
 .inbox-scope,.inbox .request a,.inbox .request h3{overflow-wrap:anywhere}
 .git-channels h3{margin:0}
 .git-channels .check{min-height:32px}
+.policy-field{min-width:0;max-width:38rem}
+.policy-field[hidden]{display:none}
+.policy-field .policy-choice{border:0;margin:4px 0 0;min-width:0}
+.policy-field .policy-choice summary{display:flex;justify-content:space-between;align-items:center;cursor:pointer;min-height:35px;box-sizing:border-box;background:var(--panel);border:1px solid var(--line);color:var(--fg);font:inherit}
+.policy-field .policy-choice summary span{min-width:0;overflow-wrap:anywhere}
+.policy-field .policy-choice>div{position:static;width:100%;max-width:none;box-sizing:border-box;margin-top:4px;max-height:40vh;overflow:auto;box-shadow:none}
+.policy-choice button{width:100%;display:flex;justify-content:space-between;align-items:center;text-align:left;overflow-wrap:anywhere;border:none;background:transparent;min-height:34px}
+.policy-choice button:hover,.policy-choice button[aria-pressed=true]{background:var(--soft);color:var(--blue)}
+.policy-choice button[aria-pressed=true]::after{content:'✓';margin-left:6px}
 .git-channels button{justify-self:start}
 .git-channels code{overflow-wrap:anywhere}
 .local .switch>div{max-height:74dvh;overflow:auto}
@@ -269,8 +278,8 @@ dialog:has(.action-preview)>h2{margin:0 0 16px;display:flex;align-items:center;g
 .local .sync-alert svg{width:21px;height:21px;margin:0}
 .local .sync-alert+.inbox-icon{margin-left:0}
 .policy-search{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 16px;margin:16px 0}
-.policy-search label{display:grid;min-width:0;gap:4px}
-.policy-search input,.policy-search select{width:100%;min-width:0;box-sizing:border-box}
+.policy-search label{display:grid;min-width:0;gap:4px;align-self:start}
+.policy-search input{width:100%;min-width:0;box-sizing:border-box}
 .policy-search-actions{grid-column:1/-1;justify-content:flex-end}
 .index-meter-mini{display:flex;align-items:center;gap:3px;flex:1;max-width:240px;min-width:42px}
 .index-meter-mini i{flex:1;background:currentColor;height:6px;border-radius:4px}

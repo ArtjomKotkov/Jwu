@@ -5515,42 +5515,65 @@ def _answer_git_request(store, request, *, deny):
 def git_channels(ctx: typer.Context,
                  channels: Optional[str] = typer.Option(None, "--set", help="Заменить список: cli,dashboard,telegram."),
                  add: Optional[str] = typer.Option(None, "--add", help="Добавить каналы через запятую, сохранив остальные."),
+                 telegram: Optional[str] = typer.Option(None, "--telegram", help="Включить через бота воркспейса SLUG или отключить (off)."),
                  all_active: bool = typer.Option(False, "--all-active", help="Показать все активные или добавить им каналы.")) -> None:
-    """Где подтверждать Git-запросы. Без --set и --add показывает текущие каналы."""
+    """Каналы Git-запросов и получатель Telegram. Без параметров — просмотр."""
     from ..core import gitpolicy as gp
 
     single = explicit_workspace(ctx.find_root())
-    if single == all_active or (all_active and (channels is not None or _WORKSPACE_ARG)):
+    if single == all_active or (all_active and (channels is not None or telegram is not None or _WORKSPACE_ARG)):
         raise typer.BadParameter("Для одного проекта укажите -W, для просмотра или добавления всем — --all-active.")
     if channels is not None and add is not None:
         raise typer.BadParameter("Выберите --set или --add.")
     value = channels if channels is not None else add
-    if value is not None and not _owner_terminal():
+    if telegram is not None and (not telegram.strip() or value is not None):
+        raise typer.BadParameter("Используйте --telegram SLUG или --telegram off отдельно от --set и --add.")
+    if (value is not None or telegram is not None) and not _owner_terminal():
         _policy_fail(gp.PolicyError("Нужен отдельный терминал владельца"))
     selected = [item.strip() for item in value.split(",")] if value is not None else []
     if len(set(selected)) != len(selected) or any(c not in gp.GRANT_VIA for c in selected):
         _policy_fail(gp.PolicyError("Допустимы cli, dashboard, telegram без повторов."))
     options = dict(all_active=all_active, add=selected if add is not None else None,
-                   replace=selected if channels is not None else None)
+                   replace=selected if channels is not None else None,
+                   telegram="" if telegram == "off" else telegram)
     with (_open_store() if all_active else _store()) as store:
         try:
-            rows = gp.channel_preview(store, **options)
+            preview = gp.channel_preview(store, **options)
+            rows, _ = preview
             changes = []
-            for wid, _, slug, before, after in rows:
+            route_changed = False
+            for wid, _, slug, before, after, (selection, _, target) in rows:
                 line = f"{slug}: {', '.join(before)}"
                 if set(before) != set(after):
                     line += f" → {', '.join(after)}"
+                labels = {opt["slug"]: opt["label"] for opt in selection["options"]}
+                current = selection["target"]
+                state = {"off": "выключен", "missing": "получатель не настроен",
+                         "changed": "получатель изменился или недоступен"}
+                line += " · Telegram: " + (labels[current] if current else state[selection["state"]])
+                if target is not None and target != current:
+                    line += " → " + (labels[target] if target else "выключен")
+                    route_changed = True
+                elif target == "" and "telegram" in before:
+                    line += " → выключен"
+                if set(before) != set(after) or (target is not None and target != current):
                     changes.append((wid, after))
                 typer.echo(line)
+                if single and value is None and telegram is None:
+                    for option, label in labels.items():
+                        typer.echo(f"  --telegram {option} · {label}")
+                    if not labels:
+                        typer.echo("Нет настроенного Telegram-бота с личным чатом.")
+                    typer.echo("  --telegram off · отключить Telegram")
             if not changes:
                 return
             if any("dashboard" in after for _, after in changes):
                 typer.echo("Решения доступны всем клиентам и плагинам сервера с правами владельца Dashboard.")
-            if any("telegram" in after for _, after in changes):
-                typer.echo("Telegram использует настроенный маршрут и личный чат. Проверьте настройки бота.")
+            if route_changed:
+                typer.echo("Изменение получателя действует для новых запросов. Прежние кнопки Telegram отключатся.")
             if not typer.confirm("Сохранить каналы? Сами запросы не будут одобрены.", default=False):
                 raise typer.Exit(code=1)
-            gp.apply_channel_preview(store, rows, **options)
+            gp.apply_channel_preview(store, preview, **options)
         except gp.PolicyError as exc:
             _policy_fail(exc)
     typer.echo("Каналы согласования Git сохранены.")

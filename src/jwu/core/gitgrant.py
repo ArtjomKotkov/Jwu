@@ -57,15 +57,80 @@ def _primary(store, target):
         base.close()
 
 
-def _binding(store, source, target):
-    result = {"source": _identity(source)}
-    if target:
-        dest = store.get_workspace_by_slug(target)
-        result["target"] = _identity(dest)
-        with _primary(store, dest) as bot:
-            result.update(route=delivery_route(dest.id, bot), bot_id=bot.token.partition(":")[0],
-                          chat_id=str(bot.chat_id))
-    return result
+def telegram_destinations(store, *, allowed=None):
+    """Общий список основных ботов. Как и демон, один бот учитываем только один раз."""
+    choices = {}
+    seen = set()
+    for dest in store.list_workspaces():
+        try:
+            with _primary(store, dest) as bot:
+                if bot.token in seen:
+                    continue
+                seen.add(bot.token)
+                if allowed is not None and not allowed(dest):
+                    continue
+                choices[dest.slug] = dict(target=_identity(dest), route=delivery_route(dest.id, bot),
+                                          bot_id=bot.token.partition(":")[0], chat_id=str(bot.chat_id))
+        except gp.PolicyError:
+            continue
+    return choices
+
+
+def _saved_destination(store, source, raw):
+    """Один и тот же выбор для показа, доставки и проверки нажатия."""
+    try:
+        binding = json.loads(raw)
+        if binding["source"] == _identity(source):
+            if "target" not in binding:
+                return None, ""
+            target = store.get_workspace(binding["target"][0])
+            if binding["target"] == _identity(target):
+                return target, binding["route"]
+    except (ValueError, TypeError, IndexError, KeyError, OverflowError):
+        pass
+    raise gp.PolicyError("Получатель запроса изменился. Выберите его заново.")
+
+
+def telegram_selection(store, source, channels, choices):
+    """Клиенту передаём только подписи. Сохранённый выбор не содержит токена или chat_id."""
+    raw = store.get_workspace_meta(ROUTE_KEY)
+    target = ""
+    state = "off"
+    if "telegram" in channels:
+        state = "missing"
+        if raw is None:
+            target = source.slug if source.slug in choices else ""
+        else:
+            try:
+                dest, route = _saved_destination(store, source, raw)
+                if dest and dest.slug in choices and route == choices[dest.slug]["route"]:
+                    target = dest.slug
+                elif dest:
+                    state = "changed"
+            except gp.PolicyError:
+                state = "changed"
+        if target:
+            state = "ready"
+    options = [{"slug": slug, "label": f"{slug} · бот {item['bot_id']} · чат {item['chat_id']}"}
+               for slug, item in choices.items()]
+    return {"target": target, "state": state, "options": options}, raw
+
+
+def set_channels_locked(store, ws, config, after, target, choices, *, source, renew=False):
+    """Один путь записи для CLI и Dashboard. Пустой адрес отключает Telegram."""
+    gp.validate_channels(after)
+    if target is not None:
+        if (not isinstance(target, str) or bool(target) != ("telegram" in after)
+                or (target and target not in choices)):
+            raise gp.PolicyError("Выберите доступный Telegram-бот и личный чат.")
+        selection, _ = telegram_selection(store, ws, config.grant_via, choices)
+        if renew or target != selection["target"] or (not target and selection["state"] != "off"):
+            binding = dict(source=_identity(ws), version=uuid4().hex)
+            if target:
+                dest = choices[target]
+                binding.update(target=dest["target"], route=dest["route"])
+            store.write_workspace_meta_locked(ROUTE_KEY, json.dumps(binding))
+    gp.edit_channels_locked(store, config, after, source=source)
 
 
 def configure_route(store: "Store", source: str, target: str, *, confirm: Callable[[dict], bool]) -> None:
@@ -73,16 +138,13 @@ def configure_route(store: "Store", source: str, target: str, *, confirm: Callab
     original = store.workspace_id
     try:
         ws = store.get_workspace_by_slug(source)
-        preview = _binding(store, ws, target)
+        _identity(ws)
         store.use_workspace(ws.id)
-        previous = store.get_workspace_meta(ROUTE_KEY)
+        plan = gp.channel_preview(store, all_active=False, telegram=target)
+        preview = dict(source=_identity(ws), **plan[1].get(target, {}))
         if not confirm({k: v for k, v in preview.items() if k != "route"}):
             raise gp.PolicyError("Маршрут не изменён")
-        with store.job_write():
-            if (previous != store.get_workspace_meta(ROUTE_KEY)
-                    or preview != _binding(store, store.get_workspace_by_slug(source), target)):
-                raise gp.PolicyError("Маршрут изменился, повторите проверку")
-            store.write_workspace_meta_locked(ROUTE_KEY, json.dumps(dict(preview, version=uuid4().hex)))
+        gp.apply_channel_preview(store, plan, all_active=False, telegram=target, renew=True)
     finally:
         store.use_workspace(original)
 
@@ -112,15 +174,11 @@ def _destination(store, grant_id):
     changed = gp.PolicyError("Получатель запроса изменился. Сверьте допуск в терминале.")
     if not raw or not pin or hashlib.sha256(raw.encode()).hexdigest() != pin:
         raise changed
-    try:
-        binding = json.loads(raw)
-        target = store.get_workspace(binding["target"][0])
-        if binding["source"] != _identity(source) or binding["target"] != _identity(target):
-            raise changed
-    except (ValueError, TypeError, IndexError, KeyError, OverflowError):
-        raise changed from None
+    target, route = _saved_destination(store, source, raw)
+    if not target:
+        raise changed
     with _primary(store, target) as bot:
-        if delivery_route(target.id, bot) != binding.get("route"):
+        if delivery_route(target.id, bot) != route:
             raise changed
         yield target.id, bot, pin, True
 

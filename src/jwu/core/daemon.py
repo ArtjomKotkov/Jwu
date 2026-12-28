@@ -408,8 +408,8 @@ def _bot_senders(store: "Store"):
     from .service import _read_identity
     from .workspaces import config_for_workspace
 
-    todo, _ = syncable(local_ops.contexts(store))
-    for ws in todo:
+    # Получатель Git-допусков может быть локальным проектом без трекера.
+    for ws in local_ops.contexts(store):
         try:
             cfg = config_for_workspace(store, ws)
             sender = notify.notifier_from_config(cfg)

@@ -36,6 +36,10 @@ module.exports = async function checkInbox(browser, width) {
         }
         if (window.rejectPolicy) return respond({},409)
         window.channels = payload.after
+        if (window.destination) {
+          destination.target = payload.telegramTarget
+          destination.state = destination.target ? 'ready' : 'off'
+        }
         return respond({ok:true,channels})
       }
       if (m.action==='decide') {
@@ -52,7 +56,8 @@ module.exports = async function checkInbox(browser, width) {
       const data = page==='inbox-status' ? {version:String(version),pending} :
         page==='inbox-all' ? {version:String(version),requests:rows,spaces:scope} :
         page==='inbox' ? {requests:rows.filter(r=>r.ws===ws).map(({ws,workspaceName,...rest})=>rest)} :
-        page==='policies' ? {editor:'other',channelEditor:window.editor,channels,ssh:[],repos:[],rules:[],operations:[]} :
+        page==='policies' ? {editor:'other',channelEditor:window.editor,channels,telegram:window.destination,
+          ssh:[],repos:[],rules:[],operations:[]} :
         page==='events' ? {events:[]} : page==='jobs' ? {jobs:[]} :
         {spaces:scope,total:100,free:75,database:1}
       const reply = ()=>respond({data,writable:!window.readOnly})
@@ -209,6 +214,47 @@ module.exports = async function checkInbox(browser, width) {
   await page.evaluate(()=>finishPolicy())
   assert.match(await page.innerText('dialog'),/Atlas · a/)
   assert.deepEqual(await page.evaluate(()=>policyWrites.map(p=>p.ws)),['b','b','b'])
+  await close()
+  await page.evaluate(()=>{
+    window.hold=''
+    window.rejectPolicy=false
+    window.destination={state:'off',target:'',options:[
+      {slug:'home',label:'Личный · home · бот 1234567890 · чат 1234567891'},
+      {slug:'other',label:'Второй · other · бот 1234567892 · чат 1234567893'},
+    ]}
+    dispatchEvent(new CustomEvent('opencode:message',{detail:{type:'jwu.navigate',page:'policies',ws:'b'}}))
+  })
+  await page.getByText('Права · Bravo').waitFor()
+  const picker = panel.locator('summary[aria-label="Личный бот и получатель"]')
+  assert.ok(await picker.isHidden())
+  await telegram.check()
+  assert.equal(await picker.textContent(),'Выберите получателя')
+  assert.ok(await preview.isDisabled())
+  await picker.click()
+  const other = panel.getByRole('button',{name:/Второй · other/})
+  await other.waitFor()
+  await other.click()
+  assert.ok(await other.isHidden())
+  assert.match(await picker.textContent(),/Второй · other/)
+  assert.equal(await page.evaluate(()=>document.body.scrollWidth>innerWidth),false)
+  await preview.click()
+  assert.match(await page.innerText('dialog'),/Будущие Git-запросы[\s\S]*Второй · other · бот 1234567892 · чат 1234567893/)
+  await submit.click()
+  await panel.locator('input[value=telegram]:enabled:checked').waitFor()
+  assert.match(await picker.textContent(),/Второй · other/)
+  assert.ok(await preview.isDisabled())
+  await picker.click()
+  await panel.getByRole('button',{name:/Личный · home/}).click()
+  await preview.click()
+  assert.match(await page.innerText('dialog'),/Второй · other[\s\S]*Личный · home[\s\S]*кнопки[\s\S]*недействительными/)
+  await submit.click()
+  await panel.locator('input[value=telegram]:enabled:checked').waitFor()
+  assert.match(await picker.textContent(),/Личный · home/)
+  const both = ['cli','telegram']
+  assert.deepEqual(await page.evaluate(()=>policyWrites.slice(3)),[
+    {ws:'b',payload:{target:'channels',before:['cli'],after:both,snapshot:'channels-v1',telegramTarget:'other'}},
+    {ws:'b',payload:{target:'channels',before:both,after:both,snapshot:'channels-v1',telegramTarget:'home'}},
+  ])
   assert.deepEqual(errors,[])
   await page.close()
   console.log(width,'inbox: global count, live queue, scoped decisions, stale dialogs, history, legacy mode and channel policy OK')

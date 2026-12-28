@@ -352,7 +352,7 @@ class Dashboard(ThreadingHTTPServer):
                     session = self.owner if module is access else self.executor(store, ws) if module in (board, work) else ""
                     if module is board and self.manual_jobs:
                         session = board.MANUAL
-                    options = {"editor": True} if module is access and self.policy_editor else {}
+                    options = {"editor": True, "allowed": self._accept} if module is access and self.policy_editor else {}
                     data = module.view(store, ws, page, item, session=session, writable=self.admin, **options)
                     if page == "overview" and self.chat_roles:
                         data["role"] = chat_roles.selection(store, ws)
@@ -443,7 +443,7 @@ class Dashboard(ThreadingHTTPServer):
                     return write(store, ws, payload, session=self.executor(store, ws))
             session = self.owner if action in ("decide", "policy") else ""
             if action == "policy" and self.policy_editor:
-                return access.policy(store, ws, payload, session=session, editor=True)
+                return access.policy(store, ws, payload, session=session, editor=True, allowed=self._accept)
             return write(store, ws, payload, session=session)
 
 

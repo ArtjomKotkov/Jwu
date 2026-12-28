@@ -601,28 +601,53 @@ def validate_channels(channels):
         raise PolicyError("Выберите cli или dashboard, при необходимости добавьте telegram. Без повторов.")
 
 
-def channel_preview(store, *, all_active, add=None, replace=None):
+def channel_preview(store, *, all_active, add=None, replace=None, telegram=None):
+    from . import gitgrant
+
     spaces = store.list_workspaces() if all_active else [store.get_workspace(store.workspace_id)]
+    choices = gitgrant.telegram_destinations(store)
     result = []
-    for ws in spaces:
-        if not ws or ws.archived:
-            raise PolicyError("Нет активного воркспейса")
-        before = load_existing(store, ws.id).grant_via
-        after = replace if replace is not None else before + [c for c in add or [] if c not in before]
-        if add is not None or replace is not None:
-            validate_channels(after)
-        result.append((ws.id, ws.created_at, ws.slug, before, after))
-    return result
+    original = store.workspace_id
+    try:
+        for ws in spaces:
+            if not ws or ws.archived:
+                raise PolicyError("Нет активного воркспейса")
+            store.use_workspace(ws.id)
+            before = load_existing(store, ws.id).grant_via
+            after = replace if replace is not None else before + [c for c in add or [] if c not in before]
+            if telegram is not None:
+                after = [c for c in after if c != "telegram"]
+                if telegram:
+                    after.append("telegram")
+            if add is not None or replace is not None or telegram is not None:
+                validate_channels(after)
+            selection, raw = gitgrant.telegram_selection(store, ws, before, choices)
+            target = telegram if "telegram" in after else ""
+            if "telegram" in (replace or add or []) and not selection["target"]:
+                if len(choices) != 1:
+                    raise PolicyError("Укажите --telegram SLUG. Посмотреть получателей: jwu -W <проект> git channels")
+                target = next(iter(choices))
+            if target and target not in choices:
+                raise PolicyError("Нужен воркспейс с основным ботом и личным чатом Telegram.")
+            result.append((ws.id, ws.created_at, ws.slug, before, after, (selection, raw, target)))
+    finally:
+        store.use_workspace(original)
+    return result, choices
 
 
-def apply_channel_preview(store, rows, *, all_active, add=None, replace=None):
+def apply_channel_preview(store, preview, *, renew=False, **options):
+    from . import gitgrant
+
     with store.job_write():
-        if channel_preview(store, all_active=all_active, add=add, replace=replace) != rows:
-            raise PolicyError("Список проектов или каналов изменился. Повторите просмотр.")
-        for wid, _, _, before, after in rows:
-            if set(before) != set(after):
-                store.use_workspace(wid)
-                edit_channels_locked(store, load_existing(store), after, source="cli")
+        if channel_preview(store, **options) != preview:
+            raise PolicyError("Проекты, каналы или получатель изменились. Повторите просмотр.")
+        rows, choices = preview
+        for wid, _, _, before, after, (selection, _, target) in rows:
+            if not renew and set(before) == set(after) and target in (None, selection["target"]):
+                continue
+            store.use_workspace(wid)
+            gitgrant.set_channels_locked(store, store.get_workspace(wid), load_existing(store),
+                                         after, target, choices, source="cli", renew=renew)
 
 
 def edit_channels_locked(store, config: Policy, channels: list[str], *, source: str) -> None:
