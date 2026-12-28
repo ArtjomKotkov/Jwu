@@ -18,6 +18,7 @@ def git(repo, *args):
 
 @pytest.fixture
 def setup(tmp_path, monkeypatch):
+    monkeypatch.setattr("jwu.core.jobremoval.check_mounts", lambda *args: None)
     root = tmp_path.resolve()
     repo = root / "repo"
     repo.mkdir()
@@ -187,9 +188,9 @@ def test_creation_reserves_the_path_before_git_across_workspaces(setup, monkeypa
         with Store(observer.path, ws) as store:
             reserve = store.reserve_job_worktree
 
-            def reserve_together(*args):
+            def reserve_together(*args, **kwargs):
                 both_preflighted.wait(10)
-                return reserve(*args)
+                return reserve(*args, **kwargs)
 
             store.reserve_job_worktree = reserve_together
 

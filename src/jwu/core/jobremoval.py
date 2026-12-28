@@ -18,15 +18,13 @@ from typing import NamedTuple
 
 from . import bounded_process, gitpolicy, jobspace, linked_worktree, resource_paths
 
-_TRACKED_BYTES = 128 * 1024 * 1024
-_TRACKED_FILES = 50_000
 _MAX_LOSS_LIST_BYTES = 32_768
 _ADMIN_MESSAGE = "COMMIT_EDITMSG"
 _ADMIN_FILES = {"HEAD", "ORIG_HEAD", "commondir", "gitdir", "index", "logs/HEAD", _ADMIN_MESSAGE}
 _ADMIN_POINTERS = {"HEAD", "commondir", "gitdir"}
 _ADMIN_HISTORY = {"ORIG_HEAD", "logs/HEAD"}
 _MOUNT_REASON = "внутри рабочей копии или Git admin найдено отдельное монтирование"
-_SNAPSHOT_VERSION = 1
+_SNAPSHOT_VERSION = 3
 _MAX_LOCAL_HISTORY = 256
 _MAIN_REF = "refs/heads/main"
 
@@ -108,15 +106,77 @@ def _entries(raw: str, *, index: bool) -> dict[str, tuple[str, str]]:
                 or any(part.casefold() == ".git" for part in rel.parts) or name in entries):
             raise Keep("индекс или HEAD содержит неподтверждённый путь, конфликт или тип файла")
         entries[name] = match.groups()
-    if len(entries) > _TRACKED_FILES:
-        raise Keep("слишком много файлов для точной проверки")
     return entries
 
 
-def _assert_idle(path: Path, admin: Path) -> None:
+def check_mounts(path: Path, admin: Path | None, *, runner=None, containers_meta=()) -> None:
+    """Include stopped containers even if the job never registered a stand."""
+    from . import jobcleanup
+
+    if not containers_meta and runner is None and jobcleanup._docker_unconfigured():
+        return
+    runner = runner or jobcleanup._run
+    docker = jobcleanup._Docker(runner)
+    if any(meta.get("docker", [])[:2] != [docker.endpoint, docker.daemon] for meta in containers_meta):
+        raise Keep("Не подтверждён Docker-хост прежнего стенда.")
+    reason = "не удалось проверить монтирования Docker"
+
+    def containers():
+        ids = jobcleanup._read(runner, docker.cmd("container", "ls", "-aq", "--no-trunc"), reason).split()
+        if len(ids) > 128 or len(set(ids)) != len(ids) or not all(jobcleanup._FULL_ID.fullmatch(i) for i in ids):
+            raise Keep(reason)
+        return sorted(ids)
+
+    ids = containers()
+    for container in docker.inspect("container", *ids) if ids else ():
+        if not isinstance(container.get("Mounts"), list):
+            raise Keep(reason)
+        for mount in container["Mounts"]:
+            if not isinstance(mount, dict) or mount.get("Type") not in {"bind", "volume", "tmpfs"}:
+                raise Keep(reason)
+            if mount["Type"] == "tmpfs":
+                continue
+            source = mount.get("Source")
+            if not isinstance(source, str) or not source.startswith("/"):
+                raise Keep(reason)
+            for prefix in ("/host_mnt/", "/run/desktop/mnt/host/"):
+                if source.startswith(prefix):
+                    source = "/" + source[len(prefix):]
+            try:
+                root = Path(source).resolve()
+                for target, label in ((path, "рабочей копии"), (admin, "Git admin")):
+                    if target and resource_paths.overlaps(root, target):
+                        raise Keep(f"данные из каталога {label} подключены к контейнеру Docker ({mount['Type']})")
+            except (ValueError, RuntimeError, OSError) as exc:
+                raise Keep(reason) from exc
+    if containers() != ids:
+        raise Keep(reason)
+    docker.check_daemon()
+
+
+def _assert_idle(path: Path, admin: Path, *, retired_host="") -> None:
+    check_mounts(path, admin)
     for target in (path, admin):
         try:
-            scan = bounded_process.run(["lsof", "-nP", "-Fpcfan", "+D", str(target)], cwd="/")
+            if retired_host and target == path and sys.platform == "darwin":
+                from .docker_handles import stale_readers
+                # A concurrent checkout inspection can briefly hold directory FDs.
+                # Never exempt it by program name. Require a fresh scan after it leaves.
+                for attempt in range(2):
+                    scan = bounded_process.run(["/usr/sbin/lsof", "-nP", "-F0pcfatGn", "+D", str(target)],
+                                               cwd="/", timeout=20, max_output=32 * 1024 * 1024)
+                    retired = bool(scan[1]) and stale_readers(path, scan, retired_host)
+                    if retired or not scan[1] or attempt or scan[2] or scan[0] not in (0, 1):
+                        break
+                    modes = [field for field in scan[1].split(b"\0") if field.startswith(b"a")]
+                    if not modes or any(mode != b"ar" for mode in modes):
+                        break
+                    check_mounts(path, admin)
+                if retired:
+                    check_mounts(path, admin)
+                    continue
+            else:
+                scan = bounded_process.run(["lsof", "-nP", "-Fpcfan", "+D", str(target)], cwd="/")
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise Keep("не удалось проверить открытые файлы и процессы через lsof") from exc
         if scan[1]:
@@ -205,21 +265,88 @@ def _ref_locks(runner, path: Path, common: Path, branch: str, head: str, *, owne
     return tuple(locks)
 
 
+def _path_dependency(res, row) -> str:
+    """Check both deletion roots, including for callers with their own removal reservation."""
+    try:
+        peer = resource_paths.canonical(row["ref"])
+        if resource_paths.overlaps(resource_paths.canonical(res["ref"]), peer):
+            return "путь пересекается с рабочей копией"
+        if resource_paths.overlaps(resource_paths.canonical(res["meta"].get("git_admin")), peer):
+            return "путь пересекается с Git admin"
+    except resource_paths.PathConflict as exc:
+        return str(exc)
+    try:
+        meta = json.loads(row["meta"])
+    except (TypeError, ValueError, RecursionError):
+        meta = None
+    if not isinstance(meta, dict) or meta.get("relation") != "owned":
+        return "не подтверждена собственная регистрация пути"
+    return ""
+
+
 def check_dependencies(store, job, res: dict) -> None:
-    """Other live resources of this job may back a stand that uses the checkout."""
-    if store.conn.execute(
-        "SELECT 1 FROM job_resources WHERE job_id = ? AND id != ? AND removed_at = '' "
-        "UNION ALL SELECT 1 FROM job_worktree_reservations WHERE job_id = ? LIMIT 1",
-        (job.uid, res["id"], job.uid),
-    ).fetchone():
-        raise Keep("у работы есть другие ресурсы с неподтверждёнными связями с копией")
+    """Also runs under the registry writer lock; never probe Docker here."""
+    from ..builtin.claude_workers import pending_launch
+
+    # pending_operations would include this very removal during revalidation.
+    if pending_launch(store, job, ""):
+        raise Keep("у работы есть регистрация воркера; сначала сверьте и завершите его работу")
+    previous = res["meta"].get("previous_jobs", [])
+    if not isinstance(previous, list) or any(type(uid) is not int or uid <= 0 for uid in previous):
+        raise Keep("не подтверждена история владельцев копии")
+    for uid in previous:
+        number = store.job_num(uid)
+        if number is not None:
+            prior = store.get_job(number)
+            if not prior or prior.uid != uid:
+                raise Keep("не подтверждён workspace прежнего владельца копии")
+            if pending_launch(store, prior, ""):
+                raise Keep("у прежнего владельца копии есть регистрация воркера")
+        if store.conn.execute("SELECT 1 FROM job_worktree_reservations WHERE job_id=?", (uid,)).fetchone():
+            raise Keep("у прежнего владельца копии есть незавершённая резервация")
+        for row in store.conn.execute(
+            "SELECT id, workspace_id, kind, ref, meta FROM job_resources "
+            "WHERE job_id=? AND removed_at='' ORDER BY id", (uid,),
+        ):
+            if (number is not None and row["workspace_id"] == store.workspace_id
+                    and row["kind"] == "report" and not _path_dependency(res, row)):
+                continue
+            raise Keep(f"у прежнего владельца копии остался ресурс {row['kind']} #{row['id']}")
+    if store.conn.execute("SELECT 1 FROM job_worktree_reservations WHERE job_id=?", (job.uid,)).fetchone():
+        raise Keep("у работы есть незавершённая резервация рабочей копии")
+    blockers = []
+    for row in store.conn.execute(
+        "SELECT id, workspace_id, kind, ref, meta FROM job_resources "
+        "WHERE job_id=? AND id!=? AND removed_at='' ORDER BY id", (job.uid, res["id"]),
+    ):
+        kind = row["kind"]
+        if row["workspace_id"] != store.workspace_id:
+            raise Keep("не подтверждён workspace ресурса работы")
+        if kind in ("path", "report"):
+            reason = _path_dependency(res, row)
+            if not reason:
+                continue
+        elif kind == "compose":
+            reason = ("сверьте контейнеры, монтирования и тома Compose на исходном Docker-хосте; "
+                      "если проект уже отсутствует, проверьте регистрацию через job reconcile")
+        elif kind in ("volume", "container"):
+            reason = "проверьте монтирования и потребителей Docker, включая остановленные контейнеры"
+        else:
+            reason = "не подтверждена независимость от копии"
+        blockers.append(f"{kind} #{row['id']}: {reason}")
+    if blockers:
+        raise Keep("у работы есть ресурсы с неподтверждёнными связями с копией: " + "; ".join(blockers))
 
 
 def check_registry(store, res: dict) -> None:
+    target = "рабочая копия"
     try:
         resource_paths.check_job_removal(store.conn, res["id"], res["ref"])
+        if admin := res["meta"].get("git_admin"):
+            target = "Git admin"
+            resource_paths.check_job_removal(store.conn, res["id"], admin)
     except resource_paths.PathConflict as exc:
-        raise Keep(str(exc)) from exc
+        raise Keep(f"{target}: {exc}") from exc
 
 
 def _canonical(path: Path) -> None:
@@ -252,6 +379,10 @@ class _Native:
             self.xattrs = libc.flistxattr
             self.xattrs.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
             self.xattrs.restype = ctypes.c_ssize_t
+            self.getxattr = libc.fgetxattr
+            self.getxattr.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t,
+                                      ctypes.c_uint32, ctypes.c_int]
+            self.getxattr.restype = ctypes.c_ssize_t
             self.acl = libc.acl_get_fd_np
             self.acl.argtypes = [ctypes.c_int, ctypes.c_int]
             self.acl.restype = ctypes.c_void_p
@@ -273,15 +404,33 @@ class _Native:
                 return tuple(info.fsid), info.mountpoint
         raise Keep("не удалось подтвердить идентификатор монтирования")
 
-    def plain_metadata(self, fd, node, name):
+    def allowed_xattrs(self, name):
+        return {b"com.apple.provenance", b"com.docker.grpcfuse.ownership"}
+
+    def writable_child(self, name):
+        return False
+
+    def plain_metadata(self, fd, node, name, *, internal_links=False):
+        provenance = None
         if sys.platform == "linux":
             attrs = os.listxattr(fd)
         else:
-            # A nonzero list includes com.apple.ResourceFork, even when the
-            # ordinary data fork matches HEAD. Never silently ignore API errors.
-            attrs = self.xattrs(fd, None, 0, 0)
-            if attrs < 0:
+            # Pin supported metadata to the descriptor. Reject resource forks.
+            allowed = self.allowed_xattrs(name)
+            names = ctypes.create_string_buffer(sum(len(k) + 1 for k in allowed))
+            size = self.xattrs(fd, names, len(names), 0)
+            if size < 0 and ctypes.get_errno() != errno.ERANGE:
                 raise Keep(f"не удалось проверить xattrs: {name!r}")
+            attrs = size != 0
+            if size > 0 and names.raw[size-1:size] == b"\0" and set(names.raw[:size-1].split(b"\0")) <= allowed:
+                provenance = {}
+                for key in sorted(names.raw[:size-1].split(b"\0")):
+                    value = ctypes.create_string_buffer(256)
+                    length = self.getxattr(fd, key, value, len(value), 0, 0)
+                    if not 0 < length <= len(value):
+                        raise Keep(f"не удалось прочитать {key.decode()}: {name!r}")
+                    provenance[key.decode()] = value.raw[:length].hex()
+                attrs = False
             ctypes.set_errno(0)
             acl = self.acl(fd, 0x100)  # ACL_TYPE_EXTENDED
             if acl:
@@ -291,8 +440,9 @@ class _Native:
                 raise Keep(f"не удалось проверить ACL: {name!r}")
         if attrs:
             raise Keep(f"неподдерживаемые xattrs или resource fork: {name!r}")
-        if getattr(node, "st_flags", 0) or (stat.S_ISREG(node.st_mode) and node.st_nlink != 1):
+        if getattr(node, "st_flags", 0) or (stat.S_ISREG(node.st_mode) and node.st_nlink != 1 and not internal_links):
             raise Keep(f"неподдерживаемые флаги файла или жёсткие ссылки: {name!r}")
+        return provenance
 
 
 def _stamp(node):
@@ -306,7 +456,8 @@ def _open_node(parent, name, native, mount, *, directory=False):
     if observed.st_dev != os.fstat(parent).st_dev:
         raise Keep(_MOUNT_REASON)
     kind = stat.S_ISDIR if directory else stat.S_ISREG
-    if not kind(observed.st_mode) or observed.st_uid != os.geteuid() or observed.st_mode & 0o022:
+    if (not kind(observed.st_mode) or observed.st_uid != os.geteuid()
+            or (observed.st_mode & 0o022 and not (directory and native.writable_child(os.fsdecode(name))))):
         raise Keep(f"неподдерживаемый тип или владелец файла/каталога: {os.fsdecode(name)!r}")
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | (os.O_DIRECTORY if directory else 0)
     fd = os.open(name, flags, dir_fd=parent)
@@ -316,8 +467,8 @@ def _open_node(parent, name, native, mount, *, directory=False):
             raise Keep(_MOUNT_REASON)
         if _stamp(node) != _stamp(observed):
             raise Keep("путь изменился во время проверки")
-        native.plain_metadata(fd, node, os.fsdecode(name))
-        yield fd, node
+        metadata = native.plain_metadata(fd, node, os.fsdecode(name))
+        yield fd, node, metadata
         if (_stamp(os.fstat(fd)) != _stamp(node)
                 or _stamp(os.stat(name, dir_fd=parent, follow_symlinks=False)) != _stamp(node)):
             raise Keep("путь изменился во время проверки")
@@ -338,29 +489,30 @@ class _Scan:
     def __init__(self, native):
         self.native = native
         self.receipt = {}
-        self.remaining = _TRACKED_BYTES
-        self.nodes = 0
+        self.ignored_roots = set()
+        self.observation = False
         self.deadline = time.monotonic() + 10
 
     def tick(self):
-        self.nodes += 1
-        if self.nodes > _TRACKED_FILES or time.monotonic() >= self.deadline:
-            raise Keep("превышен бюджет проверки содержимого")
+        if time.monotonic() >= self.deadline:
+            raise Keep("истекло время проверки содержимого")
 
     def file(self, parent, name, mount, *, algorithm=None, payload_limit=None, key):
-        with _open_node(parent, name, self.native, mount) as (fd, node):
-            if node.st_size > self.remaining or (payload_limit is not None and node.st_size > payload_limit):
-                raise Keep("превышен бюджет проверки содержимого")
-            self.remaining -= node.st_size
+        with _open_node(parent, name, self.native, mount) as (fd, node, metadata):
+            # Only Git control records are buffered. Ordinary files are streamed
+            # in fixed-size chunks and checked against the scan deadline.
+            if payload_limit is not None and node.st_size > payload_limit:
+                raise Keep("слишком большой служебный файл Git admin")
             raw = hashlib.sha256()
             blob = hashlib.new(algorithm, f"blob {node.st_size}\0".encode()) if algorithm else None
             payload = bytearray() if payload_limit is not None else None
-            self.receipt[key] = _stamp(node)
+            self.receipt[key] = _stamp(node), metadata
             left = node.st_size
             while left:
                 chunk = os.read(fd, min(65536, left))
-                if not chunk or time.monotonic() >= self.deadline:
-                    raise Keep("файл изменился или превышен бюджет проверки")
+                if not chunk:
+                    raise Keep("файл изменился во время проверки")
+                self.tick()
                 left -= len(chunk)
                 raw.update(chunk)
                 if blob is not None:
@@ -381,21 +533,27 @@ class _Scan:
                 self.tick()
                 name = prefix + entry.name
                 if admin and name in (owned or {}):
-                    with _open_node(folder, entry.name, self.native, mount) as (_, node):
+                    with _open_node(folder, entry.name, self.native, mount) as (_, node, _):
                         if _stamp(node) != owned[name] or node.st_size:
                             raise Keep(f"замок Git изменился: {name!r}")
                     continue
                 key = ("admin:" if admin else "worktree:") + name
                 known_dir = name in {"logs", "refs"}
-                if admin and name not in _ADMIN_FILES and not known_dir:
+                if admin and name not in _ADMIN_FILES and not known_dir and not (self.observation and name == "FETCH_HEAD"):
                     raise Keep(f"неподдерживаемые данные Git admin: {name!r}")
                 if not admin and entry.name.casefold() == ".git" and name != ".git":
                     raise Keep(f"вложенные или неоднозначные данные Git: {name!r}")
                 if entry.is_dir(follow_symlinks=False):
+                    if not admin and name in self.ignored_roots:
+                        from . import checkout_generated
+                        info = checkout_generated.snapshot(folder, entry.name, self.native, mount, self.deadline)
+                        self.receipt[key] = info
+                        files[name] = ("ignored_tree", "", info[0])
+                        continue
                     if (admin and not known_dir) or name == ".git":
                         raise Keep(f"неподдерживаемый каталог: {name!r}")
-                    with _open_node(folder, entry.name, self.native, mount, directory=True) as (child, node):
-                        self.receipt[key] = _stamp(node)
+                    with _open_node(folder, entry.name, self.native, mount, directory=True) as (child, node, metadata):
+                        self.receipt[key] = _stamp(node), metadata
                         more, raw = self.tree(child, mount, admin=admin, algorithm=algorithm,
                                               prefix=name + "/", depth=depth + 1, owned=owned)
                     files[name] = ("directory", "", "")
@@ -427,8 +585,9 @@ def _admin(scan, path, common, branch, pointer, *, owned=None):
     native = scan.native
     with _anchor(common) as shared:
         mount = native.mount(shared)
-        with _open_node(shared, "worktrees", native, mount, directory=True) as (parent, _):
-            with _open_node(parent, admin.name, native, mount, directory=True) as (folder, _):
+        with _open_node(shared, "worktrees", native, mount, directory=True) as (parent, _, parent_meta):
+            with _open_node(parent, admin.name, native, mount, directory=True) as (folder, _, metadata):
+                scan.receipt["admin:"] = parent_meta, metadata
                 admin_locks = {lock.name: stamp for lock, stamp in (owned or {}).items() if lock.parent == admin}
                 files, pointers = scan.tree(folder, mount, admin=True, owned=admin_locks)
     payloads = {name: pointers.pop(name) for name in (*_ADMIN_HISTORY, _ADMIN_MESSAGE) if name in pointers}
@@ -489,8 +648,11 @@ def _content(runner, path, head, files, admin_files, gitfile, deadline):
 
 
 def check_policy(store, snapshot: dict) -> list[str]:
+    if not snapshot.get("server"):
+        raise Keep("Не подтверждён сервер Git; нужно новое превью")
     decision = gitpolicy.decide(gitpolicy.load_existing(store), "worktree",
-                                remote=snapshot["remote"], branch=snapshot["branch"], where="job")
+                                remote=snapshot["remote"], branch=snapshot["branch"], where="job",
+                                server=snapshot["server"])
     if decision.level not in {"allow", "ask"}:
         raise Keep(f"Git-политика worktree: {decision.level} ({decision.rule})")
     stamp = [decision.level, decision.rule]
@@ -511,7 +673,8 @@ def _policy_origin(runner, path):
         raise Keep(why)
     if not (slug := gitpolicy.remote_slug(url)):
         raise Keep(why)
-    return url, {"remote": slug, "origin_hash": hashlib.sha256(os.fsencode(url)).hexdigest()}
+    return url, {"remote": slug, "server": gitpolicy.remote_server(url),
+                 "origin_hash": hashlib.sha256(os.fsencode(url)).hexdigest()}
 
 
 def _remote_snapshot(runner, path: Path, common: Path, branch: str, head: str, tips: list[str]) -> dict:
@@ -597,16 +760,18 @@ class _CheckedAdmin(NamedTuple):
 
 
 @contextmanager
-def _checked_admin(path, repo, branch, *, owned=None):
+def _checked_admin(path, repo, branch, *, owned=None, observation=False):
     _canonical(path)
     _canonical(repo)
     common = repo / ".git"
     _node(common, directory=True)
     native = _Native()
     scan = _Scan(native)
+    scan.observation = observation
     with _anchor(path.parent) as parent:
         mount = native.mount(parent)
-        with _open_node(parent, path.name, native, mount, directory=True) as (folder, _):
+        with _open_node(parent, path.name, native, mount, directory=True) as (folder, _, metadata):
+            scan.receipt["worktree:"] = metadata
             gitfile, pointer = scan.file(folder, ".git", mount, payload_limit=65536, key="worktree:.git")
             # Do not let Git read an unverified admin directory or config.worktree.
             admin, admin_files, payloads = _admin(scan, path, common, branch, pointer, owned=owned)
@@ -614,22 +779,24 @@ def _checked_admin(path, repo, branch, *, owned=None):
 
 
 def _inspect(store, job, res, runner, *, owned=None, local_main=False) -> dict:
-    if res['meta'].get('relation') == 'attached':
-        raise Keep('Подключённая рабочая копия не удаляется')
+    if res["meta"].get("relation") != "owned":
+        raise Keep("Подключённая или неизвестная рабочая копия не удаляется")
     path, branch = Path(res["ref"]), res["meta"]["branch"]
     repo = resource_paths.canonical(res["meta"]["repo"])
     jobs_dir = jobspace.jobs_dir(store, store.workspace_id)
-    if jobs_dir is None or path != jobs_dir.resolve(strict=True) / jobspace.worktree_name(repo, job):
+    if jobs_dir is None or path != jobs_dir.resolve(strict=True) / jobspace.worktree_name(repo, job, res["meta"]):
         raise Keep("копия не в штатном каталоге Jwu для этой работы")
     parent = _node(path.parent, directory=True)
+    check_dependencies(store, job, res)
     check_registry(store, res)
     if store.job_worktree(job.id) != res:
         raise Keep("не подтверждена единственная регистрация копии в этой работе")
-    check_dependencies(store, job, res)
     with _checked_admin(path, repo, branch, owned=owned) as checked:
         folder, mount, scan, gitfile, pointer, admin, admin_files, payloads = checked
         identity = _identity(runner, path, repo, branch)
-        if Path(identity["admin"]) != admin:
+        if (Path(identity["admin"]) != admin or res["meta"].get("git_admin") != str(admin)
+                or res["meta"].get("git_common") != str(repo / ".git")
+                or res["meta"].get("git_common_node") != identity["common_node"][:2]):
             raise Keep("регистрация отдельной рабочей копии изменилась")
         if _ADMIN_MESSAGE in payloads:
             # Ordinary git commit leaves this file behind. A different message
@@ -723,15 +890,11 @@ def remove(store, job, runner, res: dict, expected: dict, *, user_approved: bool
                 raise Keep("замки Git изменились во время проверки")
             # Point-in-time checks are not isolation against other OS programs.
             started = True
-            force = ("--force",) if losses else ()
-            code, _ = runner(_git(repo, "-c", "core.untrackedCache=false", "worktree", "remove", *force, "--", str(source)))
+            code = linked_worktree.remove_registered(runner, repo, source, admin, expected["common_node"],
+                                                     branch, head, force=losses)
             if code:
                 raise Keep("Git не подтвердил полное удаление рабочей копии")
             confirm_paths_absent(res, expected)
-            if (any(row.path == source for row in linked_worktree.entries(runner, repo))
-                    or _node(common, directory=True) != expected["common_node"]
-                    or _read(runner, repo, "rev-parse", "--verify", f"refs/heads/{branch}^{{commit}}").strip() != head):
-                raise Keep("Git не подтвердил снятие регистрации и сохранение ветки")
     except (Keep, *_CHECK_ERRORS) as exc:
         if started:
             raise Uncertain(f"удаление не подтверждено: {source}; {exc}; нужна ручная сверка без повтора") from exc

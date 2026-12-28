@@ -10,6 +10,8 @@ from jwu.core.maintenance import ensure_db_available, run_daily_maintenance
 def _make_db(path):
     con = sqlite3.connect(path)
     con.execute("CREATE TABLE t (x INTEGER)")
+    con.execute("CREATE TABLE meta (key TEXT, value TEXT)")
+    con.execute("INSERT INTO meta VALUES ('storage:database_id','test-db')")
     con.commit()
     con.close()
 
@@ -36,7 +38,7 @@ def test_prune_keeps_only_n(tmp_path):
     bdir = tmp_path / "backups"
     bdir.mkdir()
     for d in ("2026-05-01", "2026-05-02", "2026-05-03", "2026-05-04"):
-        (bdir / f"state.db.bak-{d}").write_text("x")
+        _make_db(bdir / f"state.db.bak-{d}")
 
     run_daily_maintenance(db, backups_dir=bdir, keep=2)
     baks = sorted(p.name for p in bdir.glob("state.db.bak-*"))
@@ -140,7 +142,7 @@ def test_daily_prune_runs_once_a_day(tmp_path):
     store = _store_with_old_snapshots(db)
     bdir = tmp_path / "backups"
     bdir.mkdir()
-    (bdir / f"state.db.bak-{date.today().isoformat()}").write_text("x")
+    run_daily_maintenance(db, backups_dir=bdir)
 
     msgs = run_daily_prune(store, db, backups_dir=bdir, min_bytes=0)
     assert msgs and "чистка снапшотов" in msgs[0]
@@ -155,13 +157,13 @@ def test_backups_keep_three_and_prune_even_without_new_backup(tmp_path):
     from jwu.core import maintenance
 
     db = tmp_path / "state.db"
-    sqlite3.connect(db).close()
+    _make_db(db)
     bdir = tmp_path / "b"
     bdir.mkdir()
     for day in range(1, 8):
-        (bdir / f"state.db.bak-2026-09-0{day}").write_text("x")
+        _make_db(bdir / f"state.db.bak-2026-09-0{day}")
     today = bdir / f"state.db.bak-{maintenance.date.today().isoformat()}"
-    today.write_text("x")                      # сегодняшний уже есть — новый не делается
+    _make_db(today)
     assert maintenance.run_daily_maintenance(db, backups_dir=bdir) == []
     left = sorted(p.name for p in bdir.iterdir())
     assert len(left) == maintenance.DAILY_BACKUPS_KEEP == 3 and today.name in left
@@ -230,7 +232,7 @@ def test_daily_prune_keeps_three_days_and_reruns_on_new_term(tmp_path):
     store.conn.commit()
     bdir = tmp_path / "backups"
     bdir.mkdir()
-    (bdir / f"state.db.bak-{date.today().isoformat()}").write_text("x")
+    run_daily_maintenance(db, backups_dir=bdir)
     store.set_meta("last_prune", date.today().isoformat())     # сегодня уже чистили со сроком 30
     msgs = run_daily_prune(store, db, backups_dir=bdir, min_bytes=0)
     assert msgs and "старше 3 дн." in msgs[0]
@@ -239,7 +241,7 @@ def test_daily_prune_keeps_three_days_and_reruns_on_new_term(tmp_path):
     store.close()
 
 
-def test_prune_drops_sidecars_and_keeps_real_copies(tmp_path):
+def test_prune_leaves_unidentified_files_and_sidecars(tmp_path):
     from jwu.core import maintenance
 
     bdir = tmp_path / "b"
@@ -247,6 +249,25 @@ def test_prune_drops_sidecars_and_keeps_real_copies(tmp_path):
     for day in ("2026-09-01", "2026-09-02", "2026-09-03"):
         (bdir / f"state.db.bak-{day}").write_text("x")
         (bdir / f"state.db.bak-{day}-shm").write_text("x")
-    maintenance._prune_backups(bdir, "state.db", 3)
-    assert sorted(p.name for p in bdir.iterdir()) == [
-        "state.db.bak-2026-09-01", "state.db.bak-2026-09-02", "state.db.bak-2026-09-03"]
+    assert maintenance._prune_backups(bdir, "state.db", 1, "test-db") == 0
+    assert len(list(bdir.iterdir())) == 6
+
+
+def test_rotation_ignores_other_database_and_preserves_directory_mode(tmp_path):
+    db = tmp_path / "state.db"
+    _make_db(db)
+    bdir = tmp_path / "shared"
+    bdir.mkdir()
+    mode = bdir.stat().st_mode
+    foreign = bdir / "state.db.bak-2001-01-01"
+    _make_db(foreign)
+    with sqlite3.connect(foreign) as con:
+        con.execute("UPDATE meta SET value='other'")
+    con.close()
+    run_daily_maintenance(db, backups_dir=bdir, keep=1)
+    assert foreign.exists() and bdir.stat().st_mode == mode
+    today = bdir / f"state.db.bak-{date.today().isoformat()}"
+    today.rename(bdir / "state.db.bak-2001-01-02")
+    foreign.rename(today)
+    assert run_daily_maintenance(db, backups_dir=bdir, keep=1)
+    assert (bdir / "state.db.bak-2001-01-02").exists()

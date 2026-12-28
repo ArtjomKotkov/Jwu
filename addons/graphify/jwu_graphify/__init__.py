@@ -9,6 +9,8 @@ from pathlib import Path
 
 from . import index
 
+JWU_API = 4
+
 
 def lookup(graph, query, mode, target="", limit=12):
     nodes = graph["nodes"]
@@ -98,7 +100,7 @@ def query_graph(
     store, path, query="", mode="context", target="", limit=12, expected_head=""
 ):
     """Return bounded structural hints, never treat static resolution as proof."""
-    from jwu.core import gitops
+    from jwu.addon_api import graph_checkout
 
     if (index.home() / "graphify.disabled").exists():
         return {"fallback": "Graphify disabled"}
@@ -123,20 +125,8 @@ def query_graph(
         return {"fallback": "specify symbol or file"}
     try:
         directory = Path(path).resolve(strict=True)
-        roots = {
-            Path(p.path).resolve() for p in store.workspace_paths(store.workspace_id)
-        }
-
         def context():
-            ctx = gitops.context(store, str(directory), register_policy=False)
-            if Path(ctx.root).resolve() not in roots and ctx.job_id is None:
-                raise ValueError("unregistered checkout")
-            return ctx
-
-        if expected_head and gitops.status(context())["files"]:
-            return {
-                "fallback": "PR checkout has local changes; use the exact revision diff"
-            }
+            return graph_checkout(store, directory, require_clean=bool(expected_head))
         meta, graph = index.get_graph(context, mode == "status", expected_head)
         if mode != "status":
             result = lookup(graph, query, mode, target, limit)
@@ -166,12 +156,12 @@ def doctor(store, workspace):
     checks = []
     for name in ("graphify", "ponytail"):
         info = status(name)
-        good = info["compatible"] and host == "3.14.0"
+        good = info["compatible"]
         checks.append(
             (
                 name.capitalize(),
                 "ok" if good or not info["enabled"] else "warn",
-                f"{info}; tested host 3.14.0, installed {host}",
+                f"{info}; Jwu API {JWU_API}, installed {host}",
             )
         )
     return checks
@@ -179,7 +169,7 @@ def doctor(store, workspace):
 
 def register_cli(app):
     import typer
-    from jwu.addon_api import cli_store
+    from jwu.addon_api import cli_read_state
 
     @app.command("graph-component")
     def component(name: str, action: str = "status"):
@@ -201,7 +191,7 @@ def register_cli(app):
         expected_head: str = "",
     ):
         """Local structural graph: status/search/context/callers/callees/impact/tests/path."""
-        with cli_store() as store:
+        with cli_read_state() as store:
             typer.echo(
                 json.dumps(
                     query_graph(store, path, query, mode, target, limit, expected_head),
@@ -232,7 +222,7 @@ def register_cli(app):
 
 
 def register_mcp(mcp):
-    from jwu.addon_api import mcp_store
+    from jwu.addon_api import read_state
 
     @mcp.tool()
     async def jwu_graph(
@@ -249,6 +239,5 @@ def register_mcp(mcp):
         For PR use exact expected_head. Check source; incomplete data and inferred edges possible."""
         if not os.path.isabs(path) or not workspace:
             raise ValueError("Explicit workspace and absolute checkout path required")
-        return query_graph(
-            mcp_store(workspace), path, query, mode, target, limit, expected_head
-        )
+        with read_state(workspace) as state:
+            return query_graph(state, path, query, mode, target, limit, expected_head)

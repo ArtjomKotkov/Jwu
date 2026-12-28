@@ -13,6 +13,211 @@ from jwu.core.store import Store
 from tests.test_jobcleanup import Docker
 
 
+def _owner_apply(store, job, rid, **kwargs):
+    plan = inv.reconcile(store, job.id, [rid], owner=True, **kwargs)
+    assert plan['can_apply'], plan
+    return inv.reconcile(store, job.id, [rid], owner=True, apply=True,
+                         preview_token=plan['preview_token'], **kwargs)
+
+
+def test_cleanup_notes_and_role_invalidate_preview(state, tmp_path):
+    from jwu.core import cleanup_instructions, chat_roles
+    store, job, _ = state
+    rid = jobspace.register_resource(store, job.id, "path", str(tmp_path.resolve()/"gone"), relation="owned")
+    def old_token_fails(change):
+        plan = inv.reconcile(store, job.id, [rid], owner=True)
+        assert plan["can_apply"]
+        change()
+        with pytest.raises(jobspace.JobSpaceError):
+            inv.reconcile(store, job.id, [rid], apply=True, owner=True, preview_token=plan["preview_token"])
+        assert store.job_resources(job.id)
+    old_token_fails(lambda: cleanup_instructions.update(store, "keep", "", dashboard_admin=True))
+    old_token_fails(lambda: chat_roles.save(store, None, dict(id="ses_demo",directory="/demo",version="",confirmed=True)))
+
+
+def test_plan_binds_eligibility_generation_and_authority(state, tmp_path):
+    from jwu.core.job_access import actor
+
+    store, _, _ = state
+    with store.job_write():
+        job = store.create_assigned_job("plan", "fixture", "plan")
+    paths = [tmp_path.resolve() / name for name in ("gone", "now-present")]
+    paths[1].touch()
+    ids = [jobspace.register_resource(store, job.id, "path", str(p), relation="owned", session="fixture")
+           for p in paths]
+    with actor("other", job.lifecycle_token):
+        refused = inv.reconcile(store, job.id, ids)
+        assert not refused["can_apply"] and refused["reason"] and not refused["preview_token"]
+    with actor("fixture", job.lifecycle_token):
+        plan = inv.reconcile(store, job.id, ids)
+        assert [p["resource_id"] for p in plan["planned"]] == ids[:1]
+        with pytest.raises(jobspace.JobSpaceError):
+            inv.reconcile(store, job.id, ids, apply=True)
+        paths[1].unlink()
+        with pytest.raises(jobspace.JobSpaceError):
+            inv.reconcile(store, job.id, ids, apply=True, preview_token=plan["preview_token"])
+        plan = inv.reconcile(store, job.id, ids)
+    store.close_job(job.id, session="fixture", lifecycle_token=job.lifecycle_token)
+    closed = store.get_job(job.id)
+    with actor("fixture", closed.lifecycle_token):
+        with pytest.raises(jobspace.JobSpaceError):
+            inv.reconcile(store, job.id, ids, apply=True, preview_token=plan["preview_token"])
+    with actor("other", closed.lifecycle_token):
+        assert not inv.reconcile(store, job.id, ids)["can_apply"]
+    assert len(store.job_resources(job.id)) == 2
+    _owner_apply(store, job, ids[0])
+    current = store.get_job(job.id)
+    assert current.status == "done" and current.closing_session == closed.closing_session == "fixture"
+    assert len(store.job_resources(job.id)) == 1
+
+
+def test_mcp_preview_and_apply_require_same_executor(state, tmp_path, monkeypatch):
+    store, _, _ = state
+    with store.job_write():
+        job = store.create_assigned_job("mcp-plan", "fixture", "plan")
+    rid = jobspace.register_resource(store, job.id, "path", str(tmp_path.resolve() / "missing"),
+                                     relation="owned", session="fixture")
+    monkeypatch.setenv("JWU_DB_PATH", store.path)
+    monkeypatch.setattr(mcp, "_executor_session", lambda: "fixture")
+    args = dict(workspace=store.get_workspace(store.workspace_id).slug, job_id=job.id, resource_ids=[rid])
+    assert not asyncio.run(mcp.jwu_job_reconcile_preview(**args))["can_apply"]
+    args["lifecycle_token"] = job.lifecycle_token
+    preview = asyncio.run(mcp.jwu_job_reconcile_preview(**args))
+    assert preview["can_apply"], preview
+    args.update(preview_token=preview["preview_token"], dry_run=False)
+    monkeypatch.setattr(mcp, "_executor_session", lambda: "another")
+    with pytest.raises(ValueError):
+        asyncio.run(mcp.jwu_job_reconcile(**args))
+    assert store.job_resources(job.id)
+    monkeypatch.setattr(mcp, "_executor_session", lambda: "fixture")
+    assert asyncio.run(mcp.jwu_job_reconcile(**args))["removed"] == preview["planned"]
+
+
+def test_owner_detach_and_path_overlap(state, tmp_path):
+    store, job, _ = state
+    parent = tmp_path.resolve() / "gone"
+    other = store.create_job("FIX-2")
+    rid = jobspace.register_resource(store, job.id, "path", str(parent), relation="owned")
+    attached = jobspace.register_resource(store, other.id, "path", str(parent / "nested"), relation="attached")
+    assert inv.inventory(store, job)["items"][0]["shared"]
+    assert not inv.reconcile(store, job.id, [rid], owner=True)["can_apply"]
+    assert not inv.reconcile(store, other.id, [attached], owner=True)["can_apply"]
+    parent.mkdir()
+    (parent / "nested").touch()
+    detached = _owner_apply(store, other, attached, detach=True)
+    assert detached["removed"][0]["action"] == "detach" and (parent / "nested").is_file()
+    assert store.job_resources(job.id)
+
+
+def test_background_telemetry_does_not_block_reconciliation(state, tmp_path, monkeypatch):
+    store, job, _ = state
+    path = tmp_path.resolve() / "gone"
+    rid = jobspace.register_resource(store, job.id, "path", str(path), relation="owned")
+    plan = inv.reconcile(store, job.id, [rid], owner=True)
+    check = inv._absent_path
+    with Store(store.path) as peer:
+        def log(*args):
+            check(*args)
+            peer.set_meta("unrelated:measurement", "ok")
+        monkeypatch.setattr(inv, "_absent_path", log)
+        applied = inv.reconcile(store, job.id, [rid], owner=True, apply=True, preview_token=plan["preview_token"])
+    assert [i["resource_id"] for i in applied["removed"]] == [rid]
+
+
+def test_registry_race_during_apply_does_not_hold_writer(state, tmp_path, monkeypatch):
+    store, job, _ = state
+    path = tmp_path.resolve() / "gone"
+    rid = jobspace.register_resource(store, job.id, "path", str(path), relation="owned")
+    plan = inv.reconcile(store, job.id, [rid], owner=True)
+    check = inv._absent_path
+    with Store(store.path) as peer:
+        peer.conn.execute("PRAGMA busy_timeout = 0")
+
+        def racing(*args):
+            check(*args)
+            assert not store.conn.in_transaction
+            peer.add_job_resource(job.id, "path", str(path / "new"))
+
+        monkeypatch.setattr(inv, "_absent_path", racing)
+        with pytest.raises(jobspace.JobSpaceError, match="изменилась"):
+            inv.reconcile(store, job.id, [rid], apply=True, owner=True, preview_token=plan["preview_token"])
+    assert len(store.job_resources(job.id)) == 2
+
+
+def test_docker_image_retag_and_socket_change(state):
+    store, job, docker = state
+    image = "sha256:" + "b" * 64
+    listing = f"{image} example:other"
+
+    def fake(cmd):
+        if cmd[3:5] == ["image", "inspect"]:
+            return 0, image
+        if cmd[3:5] == ["image", "ls"]:
+            return 0, listing
+        return docker(cmd)
+
+    rid = jobspace.register_resource(store, job.id, "image", "example:v1", relation="owned", runner=fake)
+    assert not inv.reconcile(store, job.id, [rid], owner=True, runner=fake)["can_apply"]
+    listing = ""
+    docker.socket = [3, 4, 5]
+    assert not inv.reconcile(store, job.id, [rid], owner=True, runner=fake)["can_apply"]
+    plan = inv.reconcile(store, job.id, [rid], owner=True, verify_host=True, runner=fake)
+    assert plan["can_apply"] and plan["planned"][0]["host"][-1] == docker.socket
+    docker.socket = [4, 5, 6]
+    with pytest.raises(jobspace.JobSpaceError):
+        inv.reconcile(store, job.id, [rid], owner=True, apply=True, preview_token=plan["preview_token"],
+                      verify_host=True, runner=fake)
+    docker.daemon = "other-daemon"
+    assert not inv.reconcile(store, job.id, [rid], owner=True, verify_host=True, runner=fake)["can_apply"]
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_interrupted_removal_requires_exact_attempt_and_head(state, tmp_path, legacy):
+    import json
+    from jwu.core import jobremoval
+    store, job, _ = state
+    root = tmp_path.resolve()
+    repo, copy = root / "repo", root / "copy"
+    repo.mkdir()
+
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(repo), *args], text=True).strip()
+
+    git("init", "--template=", "-b", "main")
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-m", "test")
+    git("worktree", "add", "-b", "topic", "--", str(copy))
+    rid = jobspace.register_resource(store, job.id, "worktree", str(copy), relation="owned")
+    admin = store.job_resources(job.id)[0]["meta"]["git_admin"]
+    head = git("rev-parse", "HEAD")
+    with store.job_write():
+        if legacy:
+            snapshot = {"repo": str(repo), "admin": admin, "branch": "topic", "head": head,
+                        "common_node": jobremoval._node(repo / ".git", directory=True),
+                        "parent_node": jobremoval._node(root, directory=True),
+                        "admin_parent_node": jobremoval._node(Path(admin).parent, directory=True)}
+            entry = {"resource": store.job_resources(job.id)[0], "snapshot": snapshot}
+            store.conn.execute("INSERT INTO job_cleanup_reservations VALUES(?,?,?,?,?,?,?,?)",
+                               (rid, store.workspace_id, job.uid, "original", 0, 0, "removing", json.dumps(entry)))
+        else:
+            store.conn.execute("INSERT INTO worktree_removals VALUES(?,?,?,?,?,?,?)",
+                               (str(copy), "original", str(repo), admin, "topic", head, "2000-01-01"))
+    git("worktree", "remove", "--", str(copy))
+    assert not inv.reconcile(store, job.id, [rid], owner=True)["can_apply"]
+    assert not inv.reconcile(store, job.id, [rid], owner=True, finish_attempt="wrong")["can_apply"]
+    plan = inv.reconcile(store, job.id, [rid], owner=True, finish_attempt="original")
+    assert plan["can_apply"] and plan["planned"][0]["head"] == head
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-m", "next")
+    git("branch", "-f", "topic", "HEAD")
+    with pytest.raises(jobspace.JobSpaceError):
+        inv.reconcile(store, job.id, [rid], owner=True, finish_attempt="original", apply=True,
+                      preview_token=plan["preview_token"])
+    reservations = "SELECT 1 FROM worktree_removals UNION ALL SELECT 1 FROM job_cleanup_reservations"
+    assert store.job_resources(job.id) and store.conn.execute(reservations).fetchone()
+    git("branch", "-f", "topic", head)
+    _owner_apply(store, job, rid, finish_attempt="original")
+    assert not store.job_resources(job.id) and not store.conn.execute(reservations).fetchone()
+
+
 @pytest.fixture
 def state(tmp_path, monkeypatch):
     docker = Docker()
@@ -57,15 +262,17 @@ def test_done_job_releases_port_only_when_local_checks_succeed(state, monkeypatc
     monkeypatch.setattr(jobcleanup, '_docker_unconfigured', lambda: docker_unconfigured)
     monkeypatch.setattr(jobcleanup, '_Docker', unavailable)
     monkeypatch.setattr(jobcleanup, '_hold_free_port', hold)
-    result = inv.reconcile(store, job.id, [row['id']], apply=True)
-    assert checked == (['socket'] if docker_unconfigured else ['docker'])
+    result = inv.reconcile(store, job.id, [row['id']], owner=True)
+    if removed:
+        result = inv.reconcile(store, job.id, [row['id']], owner=True, apply=True, preview_token=result['preview_token'])
+    assert checked == (['socket'] if docker_unconfigured else ['docker']) * (2 if removed else 1)
     assert store.get_job(job.id).status == 'done'
     if removed:
         assert result['removed'][0]['resource_id'] == row['id']
         assert not store.job_resources(job.id)
-        retry = inv.reconcile(store, job.id, [row['id']], apply=True)
+        retry = inv.reconcile(store, job.id, [row['id']])
         assert retry['already_removed'][0]['resource_id'] == row['id']
-        assert checked == ['socket']
+        assert checked == ['socket', 'socket']
     else:
         assert not result['removed'] and result['kept'][0]['resource_id'] == row['id']
         assert store.job_resources(job.id) == [row]
@@ -90,15 +297,25 @@ def test_done_job_releases_independent_ports_and_absent_path(state, tmp_path):
     busy = by_ref[str(ports['b'])]
     ids = [r['id'] for r in rows]
     good = {missing, old_port, by_ref[str(ports['a'])], by_ref[str(ports['c'])]}
-    store.close_job(job.id, lifecycle_token=job.lifecycle_token)
+    with store.job_write():
+        store.conn.execute("INSERT INTO job_assignments(job_id,session,lifecycle_token,object_key) VALUES(?,?,?,?)",
+                           (job.uid, 'fixture', job.lifecycle_token, 'fixture'))
+    store.close_job(job.id, lifecycle_token=job.lifecycle_token, session='fixture')
     assert {r['resource_id'] for r in inv.reconcile(store, job.id, ids, runner=docker)['planned']} == good
     assert store.job_resources(job.id) == rows
-    result = inv.reconcile(store, job.id, ids, apply=True, runner=docker)
+    from jwu.core.job_access import actor
+
+    def apply_preview():
+        with actor('fixture', store.get_job(job.id).lifecycle_token):
+            preview = inv.reconcile(store, job.id, ids, runner=docker)
+            return inv.reconcile(store, job.id, ids, apply=True, runner=docker, preview_token=preview['preview_token'])
+
+    result = apply_preview()
     assert {r['resource_id'] for r in result['removed']} == good
     assert {r['resource_id'] for r in result['kept']} == {busy, stored, attached, legacy, unknown_port, attached_port}
     assert store.get_job(job.id).status == 'done' and keep.read_text() == 'not disposable'
     docker.peers.clear()
-    retry = inv.reconcile(store, job.id, ids, apply=True, runner=docker)
+    retry = apply_preview()
     assert [r['resource_id'] for r in retry['removed']] == [busy]
     assert {r['resource_id'] for r in retry['already_removed']} == good
 
@@ -115,7 +332,7 @@ def test_explicit_scope_and_shared_inventory(state, tmp_path):
         with pytest.raises(jobspace.JobSpaceError, match='Не все ресурсы'):
             inv.reconcile(store, job.id, [ours, theirs], apply=True, runner=docker)
         before = other.job_resources(peer.id)
-        result = inv.reconcile(store, job.id, [ours], apply=True, runner=docker)
+        result = inv.reconcile(store, job.id, [ours], runner=docker)
         assert not result['removed'] and result['kept'][0]['resource_id'] == ours
         assert other.job_resources(peer.id) == before
 
@@ -149,17 +366,17 @@ def test_worktree_move_and_branch_change_do_not_prove_absence(state, tmp_path, l
                                      {'repo': str(repo), 'branch': 'fixture-topic', 'relation': 'owned'})
     else:
         rid = jobspace.register_resource(store, job.id, 'worktree', str(copy), relation='owned')
-    assert inv.reconcile(store, job.id, [rid], apply=True)['kept']
+    assert inv.reconcile(store, job.id, [rid])['kept']
     moved = root / 'moved'
     copy.rename(moved)
-    assert inv.reconcile(store, job.id, [rid], apply=True)['kept']
+    assert inv.reconcile(store, job.id, [rid])['kept']
     moved.rename(copy)
     git('worktree', 'move', '--', str(copy), str(moved))
     subprocess.check_call(['git', '-C', str(moved), 'switch', '-c', 'new-topic'])
-    assert inv.reconcile(store, job.id, [rid], apply=True)['kept']
+    assert inv.reconcile(store, job.id, [rid])['kept']
     assert moved.is_dir()
     git('worktree', 'remove', '--', str(moved))
-    result = inv.reconcile(store, job.id, [rid], apply=True)
+    result = inv.reconcile(store, job.id, [rid]) if legacy else _owner_apply(store, job, rid)
     assert [r['resource_id'] for r in result['kept' if legacy else 'removed']] == [rid]
     assert git('rev-parse', 'refs/heads/fixture-topic') == git('rev-parse', 'HEAD')
 
@@ -169,24 +386,30 @@ def test_mcp_docker_scope_and_cli_reconcile(state, tmp_path, monkeypatch):
     volumes = {'own', 'neighbor'}
 
     def fake(cmd):
+        if cmd[3:] == ['volume','inspect','--format','{{.CreatedAt}}','own']:
+            return 0, '2026-12-27T09:00:00Z'
         if cmd == ['docker', '--host', docker.endpoint, 'volume', 'ls', '--format', '{{.Name}}']:
             return 0, chr(10).join(sorted(volumes))
         return docker(cmd)
 
     monkeypatch.setattr(jobcleanup, '_run', fake)
     volume = jobspace.register_resource(store, job.id, 'volume', 'own', relation='owned', runner=fake)
+    assert store.job_resources(job.id)[0]['meta']['volume_created_at'] == '2026-12-27T09:00:00Z'
     neighbor = jobspace.register_resource(store, job.id, 'volume', 'neighbor', relation='attached', runner=fake)
     legacy = store.add_job_resource(job.id, 'volume', 'unknown-host')
     workspace = store.get_workspace(store.workspace_id)
-    monkeypatch.setattr(mcp, '_job_write_store', lambda workspace: store)
-    monkeypatch.setattr(mcp, '_resolve', lambda value: workspace)
+    monkeypatch.setenv("JWU_DB_PATH", store.path)
     assert not asyncio.run(mcp.jwu_job_reconcile(job.id, workspace.slug, [volume]))['planned']
     volumes.remove('own')  # Simulated external, targeted Docker cleanup.
     preview = asyncio.run(mcp.jwu_job_reconcile(job.id, workspace.slug, [volume, neighbor, legacy]))
     assert [r['resource_id'] for r in preview['planned']] == [volume]
+    assert not preview['can_apply'] and preview['reason'] and not preview['preview_token']
     monkeypatch.setattr(cli, '_store', lambda: Store(store.path, store.workspace_id))
+    monkeypatch.setattr(cli, '_owner_terminal', lambda: True)
+    token = inv.reconcile(store, job.id, [volume], owner=True)['preview_token']
     result = CliRunner().invoke(cli.app, ['--workspace', workspace.slug, 'job', 'reconcile', str(job.id),
-                                          '--resource-id', str(volume), '--apply'])
+                                          '--resource-id', str(volume), '--owner', '--apply', '--preview-token', token],
+                                input="y\n")
     assert result.exit_code == 0, result.output
     assert [r['id'] for r in store.job_resources(job.id)] == [neighbor, legacy]
     assert volumes == {'neighbor'}
@@ -215,9 +438,9 @@ def test_compose_registry_keeps_project_if_labelled_image_remains(state):
         return docker(cmd)
 
     rid = jobspace.register_resource(store, job.id, 'compose', 'example', relation='owned', runner=fake)
-    assert inv.reconcile(store, job.id, [rid], apply=True, runner=fake)['kept']
+    assert inv.reconcile(store, job.id, [rid], runner=fake)['kept']
     images.clear()
-    assert inv.reconcile(store, job.id, [rid], apply=True, runner=fake)['removed']
+    assert _owner_apply(store, job, rid, runner=fake)['removed']
 
 
 def test_unknown_docker_aliases_are_not_reported_as_exclusive(state):
@@ -248,27 +471,60 @@ def test_container_rename_and_removal_require_stable_id_and_original_daemon(stat
             return 0, f'{stable} renamed' if docker.peers else ''
         return docker(cmd)
 
-    ids = [jobspace.register_resource(store, job.id, 'container', ref, relation='owned', runner=fake)
-           for ref in ('old-name', stable[:12], stable)]
+    for ref in ('old-name', stable[:12], stable):
+        with pytest.raises(jobspace.JobSpaceError, match="полный ID"):
+            jobspace.register_resource(store, job.id, 'container', ref, relation='owned', runner=fake)
+    assert not store.job_resources(job.id)
     docker.bind(21000)
-    assert {r['resource_id'] for r in inv.reconcile(store, job.id, ids, apply=True, runner=fake)['kept']} == set(ids)
+    rid = jobspace.register_resource(store, job.id, 'container', stable, relation='owned', runner=fake)
+    assert inv.reconcile(store, job.id, [rid], runner=fake)['kept']
     docker.peers.clear()
     daemon, docker.daemon = docker.daemon, 'other-daemon'
-    assert not inv.reconcile(store, job.id, [ids[2]], apply=True, runner=fake)['removed']
+    assert not inv.reconcile(store, job.id, [rid], runner=fake)['planned']
     docker.daemon = daemon
-    result = inv.reconcile(store, job.id, ids[:2], apply=True, runner=fake)
-    assert {r['resource_id'] for r in result['kept']} == set(ids[:2])
-    assert inv.reconcile(store, job.id, [ids[2]], apply=True, runner=fake)['removed'][0]['resource_id'] == ids[2]
+    assert _owner_apply(store, job, rid, runner=fake)['removed'][0]['resource_id'] == rid
+
+
+def test_owned_name_remembers_container_even_if_renamed(state):
+    store, job, docker = state
+    listing = f"{docker.peer_id} example"
+
+    def fake(cmd):
+        if cmd[-2:] == ["--format", "{{.ID}} {{.Names}}"]:
+            return 0, listing
+        return docker(cmd)
+
+    rid = jobspace.register_resource(store, job.id, "container", "example", relation="owned", runner=fake)
+    listing = f"{docker.peer_id} renamed"
+    assert inv.reconcile(store, job.id, [rid], runner=fake)["kept"]
+    listing = f"{'b'*64} example"
+    assert inv.reconcile(store, job.id, [rid], runner=fake)["kept"]
+    listing = ""
+    assert _owner_apply(store, job, rid, runner=fake)["removed"]
+
+
+def test_resolved_container_name_conflicts_with_peer_id(state):
+    store, job, docker = state
+    peer = store.create_job("FIX-2")
+    store.add_job_resource(job.id, "container", "example", {"relation":"owned", "container_id":docker.peer_id})
+    store.add_job_resource(peer.id, "container", docker.peer_id, {"relation":"attached"})
+    for owner in (job, peer):
+        assert inv.inventory(store, owner)["items"][0]["shared"] is True
 
 
 def test_container_with_matching_cross_job_prefix_stays_registered(state):
     store, job, docker = state
-    rid = jobspace.register_resource(store, job.id, 'container', docker.peer_id, relation='owned', runner=docker)
+    def fake(cmd):
+        if cmd[-2:] == ["--format", "{{.ID}} {{.Names}}"]:
+            return 0, f"{docker.peer_id} example"
+        return docker(cmd)
+
+    rid = jobspace.register_resource(store, job.id, 'container', docker.peer_id, relation='owned', runner=fake)
     peer = store.create_job('FIX-2')
     jobspace.register_resource(store, peer.id, 'container', docker.peer_id[:12], relation='attached', runner=docker)
     before = store.job_resources(peer.id)
     assert inv.inventory(store, job)['items'][0]['shared'] is True
-    result = inv.reconcile(store, job.id, [rid], apply=True, runner=lambda cmd: pytest.fail(str(cmd)))
+    result = inv.reconcile(store, job.id, [rid], runner=lambda cmd: pytest.fail(str(cmd)))
     assert [r['resource_id'] for r in result['kept']] == [rid] and not result['removed']
     assert store.job_resources(peer.id) == before
 

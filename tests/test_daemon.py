@@ -52,7 +52,8 @@ def test_run_pass_syncs_external_workspaces_and_survives_errors(tmp_path):
 
     report = daemon.run_pass(store, factory=factory, after_sync=lambda svc, res: seen.append(svc.workspace.slug))
     assert report.synced == ["work"]
-    assert list(report.failed) == ["gh"] and "сеть" in report.failed["gh"]
+    assert list(report.failed) == ["gh"] and "RuntimeError" in report.failed["gh"]
+    assert "сеть" not in report.failed["gh"]
     assert report.skipped == ["home"]
     assert report.deltas == 2
     assert seen == ["work"]                      # хук только после успешного синка
@@ -60,6 +61,50 @@ def test_run_pass_syncs_external_workspaces_and_survives_errors(tmp_path):
     assert store.get_meta(daemon.LAST_PASS_META)
     assert "1 ок" in store.get_meta(daemon.LAST_PASS_SUMMARY_META)
     store.close()
+
+
+def test_refresh_tracks_requested_workspace_not_global_completion(tmp_path, monkeypatch):
+    from jwu.core import todo, syncstate
+
+    with _registry(tmp_path) as store:
+        monkeypatch.setattr(daemon, "pass_in_progress", lambda s: None)
+        monkeypatch.setattr(daemon, "kick", lambda *a, **kw: 1)
+        ws = store.get_workspace_by_slug("work")
+        store.use_workspace(ws.id)
+
+        def refresh(failed):
+            def factory(w):
+                if w.slug in failed:
+                    raise RuntimeError("fixture")
+                return _FakeService(w)
+            return todo.refresh(store, timeout=2, sleep=lambda _: daemon.run_pass(
+                store, factory=factory, after_sync=lambda *_: None))
+
+        assert refresh({"gh"})["ok"]
+        success = syncstate.read(store, ws.id)["success"]
+        for failed in ({"work"}, {"work", "gh"}):
+            assert not refresh(failed)["ok"]
+            board = todo.build(store, ws.id, "me")
+            assert board.stale and board.synced_at == success
+            assert board.sync_state["failed"] == ["configuration"]
+        assert refresh(set())["ok"]
+        assert not todo.build(store, ws.id, "me").stale
+        assert not todo.refresh(store, timeout=1, sleep=lambda _: store.set_meta(daemon.LAST_PASS_META, "later"))["ok"]
+
+
+def test_refresh_local_factory_error_is_reported(tmp_path, monkeypatch):
+    from jwu.core import todo
+
+    with _registry(tmp_path) as store:
+        monkeypatch.setattr(daemon, "pass_in_progress", lambda s: None)
+        monkeypatch.setattr(daemon, "kick", lambda *a, **kw: None)
+
+        def broken(ws):
+            raise ValueError("missing config")
+
+        monkeypatch.setattr(daemon, "_default_factory", broken)
+        assert not todo.refresh(store)["ok"]
+        assert not store.get_meta(daemon.LAST_PASS_META)
 
 
 def test_run_pass_hook_error_does_not_fail_sync(tmp_path):
@@ -198,7 +243,7 @@ def test_announce_start_sends_once_per_chat(tmp_path, monkeypatch):
     monkeypatch.setattr(notify, "notifier_from_config", lambda cfg: _Sender("42"))
     assert daemon.announce_start(store, 3600) == 1
     assert sent[0][0] == "42" and "jwu запущен" in sent[0][1] and "60 мин" in sent[0][1]
-    assert "<b>Работа</b> — Jira" in sent[0][1] and "<b>gh</b> — GitHub" in sent[0][1] and "kick" not in sent[0][1]
+    assert "Работа" not in sent[0][1] and "gh" not in sent[0][1] and "kick" not in sent[0][1]
     # ошибка Telegram не мешает старту
     class _Broken(_Sender):
         def send(self, text, **kw):
@@ -269,11 +314,13 @@ def test_pass_result_text_variants():
     assert "изменений 5, важных для уведомления нет" in text
 
 
-def test_report_pass_one_message_per_requested_chat(tmp_path, monkeypatch):
+def test_report_pass_only_requested_workspace(tmp_path, monkeypatch):
     store = _registry(tmp_path)
     sent = []
 
     class Sender:
+        token = "fixture"
+
         def __init__(self, chat):
             self.chat_id = chat
 
@@ -289,8 +336,10 @@ def test_report_pass_one_message_per_requested_chat(tmp_path, monkeypatch):
     monkeypatch.setattr("jwu.core.notify.notifier_from_config",
                         lambda slug: Sender(chats[slug]) if slug in chats else None)
     report = _report(work={"deltas": 0, "mentions": 0, "notified": False}, gh="RuntimeError: сеть")
-    assert daemon.report_pass(store, report, ["gh"]) == 1
-    assert len(sent) == 1 and "work — нового нет" in sent[0][1] and "gh — ошибка" in sent[0][1]
+    from jwu.core import bot, syncstate
+    bot.request_sync(store, "gh", chat_id="42", sender=Sender("42"))
+    assert daemon.report_pass(store, report, syncstate.start_pass(store)[1]) == 1
+    assert len(sent) == 1 and "work" not in sent[0][1] and "gh — ошибка" in sent[0][1]
     assert daemon.report_pass(store, report, []) == 0   # никто не просил — молчим
     store.close()
 
@@ -319,7 +368,6 @@ def test_run_loop_reports_after_bot_sync(tmp_path, monkeypatch):
         if len(polls) == 1:
             while not passes:                     # запрос — строго после старта первого прохода
                 time.sleep(0.05)
-            time.sleep(1.1)                       # метки времени — с точностью до секунды
             bot.request_sync(store, "work")       # как кнопка «Синк сейчас»
             os.kill(os.getpid(), signal.SIGUSR1)  # как on_sync → waiter.kick
         time.sleep(0.2)
@@ -347,19 +395,17 @@ def _stamped(report):
 
 def test_sync_request_during_pass_reported_after_next_pass(tmp_path):
     """/sync, забранный хуком во время прохода, закрывается только СЛЕДУЮЩИМ проходом."""
-    import time
-
-    from jwu.core import bot
+    from jwu.core import bot, syncstate
 
     store = Store(tmp_path / "s.db")
     try:
-        started = daemon._now()
-        time.sleep(1.1)
+        _, batch = syncstate.start_pass(store)
         bot.request_sync(store, "work")                      # пришёл во время прохода
-        assert daemon.take_sync_requests(store, started) == []  # этот проход его не закрывает
-        time.sleep(1.1)
-        assert daemon.take_sync_requests(store, daemon._now()) == ["work"]
-        assert daemon.take_sync_requests(store, daemon._now()) == []   # снят
+        assert not batch
+        _, following = syncstate.start_pass(store)
+        assert list(following) == ["work"]
+        daemon.report_pass(store, daemon.PassReport(daemon._now()), following)
+        assert not syncstate.requests(store)
     finally:
         store.close()
 

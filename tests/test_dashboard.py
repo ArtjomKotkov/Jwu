@@ -505,6 +505,8 @@ def test_status_shows_syncing_then_countdown():
             assert "след. через" in rendered
             # синк памяти НЕ показывается — он слишком частый
             assert "обновление из памяти" not in rendered
+            await app.query_one("#status", Static).remove()
+            app._update_status()
 
     asyncio.run(run())
 
@@ -575,12 +577,12 @@ def test_tui_job_close_and_delete(monkeypatch):
             app.query_one("#t-jobs", DataTable).focus()
             await pilot.pause()
             app.action_close_job()                       # x — закрыть
-            assert calls["status"] == (7, "cancelled", None)
+            assert calls["status"] == (7, "cancelled", "before-confirm")
             app.action_finish_job()                      # отказ в диалоге — статус не меняется
             await pilot.pause()
             await pilot.press("n")
             await pilot.pause()
-            assert calls["status"] == (7, "cancelled", None)
+            assert calls["status"] == (7, "cancelled", "before-confirm")
             app.action_finish_job()                      # d — завершить (с подтверждением)
             await pilot.pause()
             assert isinstance(app.screen, ConfirmScreen)
@@ -593,7 +595,7 @@ def test_tui_job_close_and_delete(monkeypatch):
             assert isinstance(app.screen, ConfirmScreen)
             await pilot.press("y")
             await pilot.pause()
-            assert calls["del"] == (12, 7, 40)
+            assert calls["del"] == (12, data.jobs[0])
             app._job_delete_fn = lambda *_: False
             app.action_delete_job()
             await pilot.pause()
@@ -657,7 +659,8 @@ def test_tui_cannot_cancel_or_claim_second_finish_from_stale_snapshot(tmp_path, 
 
 
 @pytest.mark.parametrize("detail", [False, True])
-@pytest.mark.parametrize("change", ["none", "workspace", "workspace-back", "scope-only", "removed", "replaced", "resource"])
+@pytest.mark.parametrize("change", ["none", "workspace", "workspace-back", "scope-only", "removed", "replaced",
+                                    "resource", "record", "pr", "generation"])
 def test_tui_confirm_delete_does_not_retarget_job(tmp_path, monkeypatch, detail, change):
     from textual.widgets import Static
 
@@ -727,6 +730,12 @@ def test_tui_confirm_delete_does_not_retarget_job(tmp_path, monkeypatch, detail,
                         assert replacement.id == original.id and replacement.uid != original.uid
                 elif change == "resource":
                     writer.add_job_resource(original.id, "port", "4567")
+                elif change == "record":
+                    writer.add_job_record(original.id, "new")
+                elif change == "pr":
+                    writer.link_job_pr(original.id, 11, "X", "repo")
+                elif change == "generation":
+                    writer.set_job_status(original.id, "paused", lifecycle_token=original.lifecycle_token)
             if detail and change == "replaced":
                 # A scheduled detail refresh must not replace the identity behind the dialog.
                 app.screen_stack[-2]._reload()
@@ -741,7 +750,7 @@ def test_tui_confirm_delete_does_not_retarget_job(tmp_path, monkeypatch, detail,
                 assert not isinstance(app.screen, JobDetailScreen)
 
     asyncio.run(run())
-    assert calls == ([] if change.startswith("workspace") else [(original_ws.id, original.id, original.uid)])
+    assert calls == ([] if change.startswith("workspace") else [(original_ws.id, original)])
     with Store(db, original_ws.id) as check:
         remaining = check.get_job(original.id)
         if change in {"none", "removed"}:
@@ -2301,7 +2310,9 @@ def test_workspaces_tab_creates_and_deletes(tmp_path):
     app = JwuDashboard(
         data,
         workspace_create_fn=created.append,
-        workspace_delete_fn=lambda wid: (deleted.append(wid), data)[1],
+        workspace_delete_preview_fn=lambda wid: {"workspace": home.slug, "blocked": [], "preview_token": "exact",
+                                                 "rows": {"workspaces": 1}, "effect": "тест"},
+        workspace_delete_fn=lambda wid, token: (deleted.append((wid, token)), data)[1],
     )
 
     async def run() -> None:
@@ -2327,7 +2338,7 @@ def test_workspaces_tab_creates_and_deletes(tmp_path):
 
     asyncio.run(run())
     assert created == ["pet"]
-    assert deleted == [home.id]
+    assert deleted == [(home.id, "exact")]
 
 
 def test_delete_refuses_when_single_workspace(tmp_path):
@@ -2641,8 +2652,8 @@ def test_mentions_tab_lists_mentions_not_issues():
     asyncio.run(run())
 
 
-def test_opening_mention_marks_it_read_and_loads_issue():
-    """Заход внутрь: упоминание становится прочитанным, карточка задачи тянется из сети."""
+def test_opening_mention_loads_issue_without_marking_read():
+    """Просмотр не меняет статус упоминания."""
     from jwu.cli.dashboard import IssueDetailScreen
 
     data = _dash_data()
@@ -2673,10 +2684,14 @@ def test_opening_mention_marks_it_read_and_loads_issue():
             await pilot.press("enter")
             await app.workers.wait_for_complete()
             await pilot.pause()
-            assert seen == [[1]]                     # прочитано ровно это упоминание
+            assert not seen
             assert loaded == ["X-1"]
             assert isinstance(app.screen, IssueDetailScreen)
             assert app.screen.issue.key == "X-1"
+            app.pop_screen()
+            await pilot.pause()
+            await pilot.press("ctrl+r")
+            assert seen == [[1]]
 
     asyncio.run(run())
 

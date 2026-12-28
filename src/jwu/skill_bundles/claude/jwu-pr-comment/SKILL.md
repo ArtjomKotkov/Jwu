@@ -5,6 +5,8 @@ description: Use when the user wants to answer in a pull request through jwu —
 
 # jwu: ответить в PR и поставить статус ревью
 
+Обязательные поля всех примеров — из «Превью публикации и Git» общего регламента: `expected_head`, `user_approved=True`, для изменения и удаления также `expected_plan` из `jwu_pr_comment_preview`. После отказа другой канал не используй.
+
 При прямом и связанном вызове пройди **jwu-session-init** только при отсутствии актуальной привязки и правил цели.
 Если они уже есть, не открывай инит повторно. При необходимости прочитай только нужный раздел `../jwu-session-init/references/jwu-workflow.md` (исходник: `../../jwu-workflow.md`).
 
@@ -15,7 +17,7 @@ description: Use when the user wants to answer in a pull request through jwu —
 Всё пишущее — **внешняя запись**, которую увидят коллеги: только после явного «да».
 
 > **MCP-first.** `jwu_pr(pr_id, project, repo)` — карточка с `comments[]` (id, автор,
-> `file:line`, текст), `open_tasks`, `attachments`; `jwu_pr_diff(pr_id, path, numbered)` —
+> `file:line`, текст), `open_tasks`, `attachments`; `jwu_pr_diff(pr_id, path, numbered=True, workspace=SLUG)` —
 > unified diff (большой PR бери по файлам через `path`; `numbered=True` — с номерами строк);
 > `jwu_pr_comment(pr_id, text, reply_to, path, line, side)` — коммент;
 > `jwu_pr_comment_delete(pr_id, comment_id)` — удалить СВОЙ коммент;

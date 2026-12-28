@@ -7,6 +7,8 @@
 
 from __future__ import annotations
 
+JWU_API = 4
+
 
 def facades() -> dict:
     from .transport import sender_from_config
@@ -17,11 +19,11 @@ def facades() -> dict:
 def doctor(store, workspace) -> list[tuple]:
     """Конфиг и живой доступ к ботам контура."""
     from jwu.core.config import telegram_backup_token, telegram_token
-    from jwu.core.workspaces import config_for_workspace
+    from jwu.addon_api import telegram_config
 
     from .transport import TelegramNotifier
 
-    cfg = config_for_workspace(store, workspace)
+    cfg = telegram_config(store, workspace)
     if not cfg.telegram.chat_id:
         return [("Telegram", "skip", "уведомления не настроены — jwu configure --telegram-chat <id> --telegram-token …")]
     token = telegram_token(cfg)

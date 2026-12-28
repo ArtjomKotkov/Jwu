@@ -32,6 +32,7 @@ from textual.widgets import (
 )
 
 from ..core import gitinfo
+from . import format_size
 from ..core.jira import JiraError
 from .copy_modal import (
     task_url,
@@ -203,7 +204,7 @@ _TAB_HINTS = {
     "structure": [("→ / ←", "Раскрыть / свернуть узел дерева (или мышью)")],
     "rules": [("enter", "Открыть правило целиком")],
     "mine": [("enter", "Открыть карточку задачи")],
-    "mentions": [("enter", "Открыть задачу и пометить упоминание прочитанным")],
+    "mentions": [("enter", "Открыть задачу"), ("ctrl+r", "Отметить выбранное упоминание прочитанным")],
     "features": [("enter", "Открыть фичу")],
     "prs_mine": [("enter", "Открыть PR")],
     "prs_review": [("enter", "Открыть PR")],
@@ -413,15 +414,6 @@ def _day_label(when: str) -> str:
 def _day_color(when: str) -> str:
     """Цвет названия дня: свежее — заметнее (сегодня зелёным, вчера жёлтым)."""
     return {"сегодня": "green", "вчера": "yellow"}.get(_day_name(when), "cyan")
-
-
-def _human_size(n: int) -> str:
-    size = float(n or 0)
-    for unit in ("Б", "КБ", "МБ", "ГБ"):
-        if size < 1024 or unit == "ГБ":
-            return f"{int(size)} {unit}" if unit == "Б" else f"{size:.1f} {unit}"
-        size /= 1024
-    return f"{int(n)} Б"
 
 
 def _fmt_dur(secs: float) -> str:
@@ -1135,7 +1127,7 @@ class IssueDetailScreen(Screen):
             name = _msafe(a.filename[:36])
             label = (f"[@click=screen.open_attachment({i})][cyan u]{name}[/cyan u][/]"
                      if a.url else f"[cyan]{name}[/cyan]")
-            lines.append(f"{icon} {label} [dim]{_human_size(a.size)}[/dim]")
+            lines.append(f"{icon} {label} [dim]{format_size(a.size)}[/dim]")
         return "\n".join(lines)
 
     def _jobs_markup(self) -> str:
@@ -1269,6 +1261,8 @@ class PRDetailScreen(Screen):
                 "SUCCESSFUL": "[green]✓ зелёная[/green]",
             }.get(pr.build_state, pr.build_state)
             parts.append(Text.from_markup(f"сборка: {build_markup}"))
+        if pr.ci_warning:
+            parts.append(Text(pr.ci_warning, style="yellow"))
         if pr.reviewers:
             rev = ["[b]Ревьюеры[/b]"]
             for r in pr.reviewers:
@@ -1385,7 +1379,7 @@ class JobDetailScreen(Screen):
         fn = getattr(self.app, "_job_status_fn", None)
         if fn is not None:
             try:
-                fn(self.job_id, "cancelled", None)
+                fn(self.job_id, "cancelled", self._job.lifecycle_token)
             except ValueError as exc:
                 self.app.notify(str(exc), severity="warning")
                 return
@@ -1550,6 +1544,7 @@ class JwuDashboard(App):
         Binding("R", "refresh_all", "Обновить всё"),
         Binding("o", "open", "Открыть (браузер / папку)"),
         Binding("c", "clear_section", "Очистить"),
+        Binding("ctrl+r", "read_mention", "Прочитано"),
         Binding("C", "ack_changes", "Очистить всё"),
         Binding("x", "close_job", "Закрыть работу"),
         Binding("d", "finish_job", "✓ Завершить работу"),
@@ -1578,8 +1573,8 @@ class JwuDashboard(App):
         pr_detail_fn: Optional[Callable[[str, str, int], PRDetail]] = None,
         issue_get_fn: Optional[Callable[[str], Issue]] = None,
         job_get_fn: Optional[Callable[[int], Optional[Job]]] = None,
-        job_delete_fn: Optional[Callable[[int, int, int], bool]] = None,
-        job_status_fn: Optional[Callable[[int, str, Optional[str]], bool]] = None,
+        job_delete_fn: Optional[Callable[[int, Job], bool]] = None,
+        job_status_fn: Optional[Callable[[int, str, str], bool]] = None,
         ack_changes_fn: Optional[Callable[[], DashboardData]] = None,
         clear_changes_fn: Optional[Callable[[list[tuple[str, str]]], DashboardData]] = None,
         mentions_seen_fn: Optional[Callable[[Optional[list[int]]], DashboardData]] = None,
@@ -1587,7 +1582,8 @@ class JwuDashboard(App):
         workspaces_fn: Optional[Callable[[], list]] = None,
         workspace_switch_fn: Optional[Callable[[int], DashboardData]] = None,
         workspace_create_fn: Optional[Callable[[str], None]] = None,
-        workspace_delete_fn: Optional[Callable[[int], DashboardData]] = None,
+        workspace_delete_fn: Optional[Callable[[int, str], DashboardData]] = None,
+        workspace_delete_preview_fn: Optional[Callable[[int], dict]] = None,
         path_add_fn: Optional[Callable[[int, str], DashboardData]] = None,
         path_remove_fn: Optional[Callable[[int, str], DashboardData]] = None,
         feature_get_fn: Optional[Callable[[int], object]] = None,
@@ -1631,6 +1627,7 @@ class JwuDashboard(App):
         self._workspace_switch_fn = workspace_switch_fn
         self._workspace_create_fn = workspace_create_fn
         self._workspace_delete_fn = workspace_delete_fn
+        self._workspace_delete_preview_fn = workspace_delete_preview_fn
         self._path_add_fn = path_add_fn
         self._path_remove_fn = path_remove_fn
         self._feature_get_fn = feature_get_fn
@@ -1998,7 +1995,10 @@ class JwuDashboard(App):
         return "\n".join(lines)
 
     def _update_status(self) -> None:
-        status = self.query_one("#status", Static)
+        # Последний тик таймера может прийти после удаления строки при закрытии.
+        status = next(iter(self.query("#status")), None)
+        if status is None:
+            return
         if self._loading_workspace:
             status.update("[yellow]⟳ переключаю воркспейс, читаю данные…[/yellow]")
             return
@@ -2227,6 +2227,8 @@ class JwuDashboard(App):
             if pr.tasks_open:
                 conflict.append(f"☐{pr.tasks_open}", style="yellow")
             title_cell = Text(pr.title, style="yellow" if changed else "")
+            if pr.ci_warning:
+                title_cell.append(f"  {pr.ci_warning}", style="yellow")
             note = (self.data.status_notes or {}).get(pr_note_key(pr.project, pr.repository, pr.id), "")
             if note:
                 title_cell.append(f"  📍 {note}", style="green")
@@ -2612,7 +2614,6 @@ class JwuDashboard(App):
             ))
         elif isinstance(obj, Mention):
             # карточку задачи грузим только здесь: за самим упоминанием мы не следим
-            self._mark_mentions_seen([obj.id])
             if obj.from_chat:
                 if obj.url:
                     webbrowser.open(obj.url)
@@ -2893,6 +2894,11 @@ class JwuDashboard(App):
             return
         self._render()
 
+    def action_read_mention(self) -> None:
+        obj = self._selected_obj()
+        if isinstance(obj, Mention) and not obj.seen:
+            self._mark_mentions_seen([obj.id])
+
     def _mark_mentions_seen(self, mention_ids: Optional[list[int]]) -> None:
         """Пометить упоминания прочитанными: перечисленные либо все (None)."""
         if self._mentions_seen_fn is None or not self.data.mentions:
@@ -3047,18 +3053,31 @@ class JwuDashboard(App):
                         title="Нельзя удалить", severity="warning")
             return
 
+        try:
+            if not self._workspace_delete_preview_fn:
+                raise ValueError("Недоступно превью удаления")
+            plan = self._workspace_delete_preview_fn(ws.id)
+            if plan["blocked"]:
+                raise ValueError("; ".join(plan["blocked"]))
+            if plan["workspace"] != ws.slug or not plan["preview_token"]:
+                raise ValueError("Воркспейс изменился. Обновите список.")
+        except Exception as exc:
+            self.notify(str(exc), title="Удаление заблокировано", severity="warning")
+            return
+
         def do() -> None:
             try:
-                data = self._workspace_delete_fn(ws.id)  # type: ignore[misc]
+                data = self._workspace_delete_fn(ws.id, plan["preview_token"])  # type: ignore[misc]
             except Exception as exc:  # noqa: BLE001
                 self.notify(str(exc), title="Не удалось удалить", severity="error")
                 return
             self._apply_data(data)
             self._apply_tab_visibility()
 
+        rows = plan["rows"]
         self.push_screen(ConfirmScreen(
-            f"Удалить воркспейс «{ws.label}» вместе со всеми его работами "
-            f"({ws.jobs_count}), заметками и настройками?", do))
+            f"Удалить «{ws.slug}» без архива? Записей: {sum(rows.values())}, "
+            f"работ: {rows.get('jobs', 0)}, планов: {rows.get('plans', 0)}. {plan['effect']}", do))
 
     def action_add_path(self) -> None:
         """Добавить папку в текущий воркспейс (только на вкладке Workspace)."""
@@ -3164,7 +3183,7 @@ class JwuDashboard(App):
         if not isinstance(job, Job) or self._job_status_fn is None:
             return
         try:
-            self._job_status_fn(job.id, "cancelled", None)
+            self._job_status_fn(job.id, "cancelled", job.lifecycle_token)
         except ValueError as exc:
             self.notify(str(exc), severity="warning")
             return
@@ -3210,7 +3229,7 @@ class JwuDashboard(App):
             return
         # Freeze the displayed job and scope, not a later lookup by public number.
         workspace_id = workspace.id
-        job_id, uid = job.id, job.uid
+        job_id, snapshot = job.id, job.model_copy(deep=True)
         epoch = self._workspace_epoch
 
         def do() -> None:
@@ -3218,7 +3237,7 @@ class JwuDashboard(App):
             if self._loading_workspace or workspace_id != self._workspace_id or epoch != self._workspace_epoch:
                 message = f"Работа #{job_id} не удалена: воркспейс сменился"
             else:
-                deleted = delete(workspace_id, job_id, uid)
+                deleted = delete(workspace_id, snapshot)
                 if deleted:
                     message = f"Работа #{job_id} удалена"
                 else:

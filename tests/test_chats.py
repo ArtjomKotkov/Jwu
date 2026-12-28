@@ -1,6 +1,9 @@
 """Источники чатов: общий вид и реестр адаптеров (встроенные + аддоны)."""
 
 import types
+from dataclasses import replace
+
+import pytest
 
 from jwu.core import addons, chats
 from jwu.core.config import Config
@@ -30,14 +33,21 @@ def test_sort_rooms_named_first():
 def test_registry_from_addons_and_unknown(monkeypatch):
     made = []
     mod = types.ModuleType("fake")
+    mod.JWU_API = 4
     mod.chat_sources = lambda: {"fakechat": lambda cfg: made.append(cfg) or "SRC",
                                 "otherchat": lambda cfg: "OTHER"}
     monkeypatch.setattr(addons, "_entry_points", lambda: [_EP("fake", mod)])
     monkeypatch.setattr(addons, "_cache", None)
     try:
-        cfg = Config()
+        cfg = replace(Config(), secrets=types.SimpleNamespace(get=lambda slot: slot))
         assert set(chats.factories()) == {"fakechat", "otherchat"}         # встроенных нет
-        assert chats.factory("fakechat", cfg)() == "SRC" and made == [cfg]
+        make = chats.factory("fakechat", cfg)
+        assert not made
+        assert make() == "SRC" and len(made) == 1
+        assert made[0].secrets.get("fakechat.token") == "fakechat.token"
+        with pytest.raises(ValueError, match="Секрет"):
+            made[0].secrets.get("otherchat.token")
+        assert made[0].addons == cfg.addons and not hasattr(made[0].secrets, "store")
         assert chats.factory("otherchat", cfg)() == "OTHER"
         assert chats.factory("nope", cfg)() is None                   # адаптера нет — как «не настроен»
     finally:

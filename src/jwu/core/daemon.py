@@ -21,14 +21,11 @@
 
 from __future__ import annotations
 
-import fcntl
 import html
-import json
 import os
 import platform
 import shutil
 import signal
-import socket
 import subprocess
 import sys
 import threading
@@ -37,8 +34,11 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Iterable, Optional
+from . import local_ops, syncstate
+from .notify import delivery_route, message_route
 
 from .config import data_dir
+from .daemon_control import DaemonError, SingleInstance, lock_path, wake
 
 if TYPE_CHECKING:  # только для аннотаций: не тянуть тяжёлые импорты при старте CLI
     from .models import Workspace
@@ -54,10 +54,6 @@ MIN_INTERVAL = 60
 DEFAULT_POLL_INTERVAL = 25
 
 
-class DaemonError(RuntimeError):
-    pass
-
-
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -65,75 +61,6 @@ def _now() -> str:
 def log(message: str) -> None:
     """Строка лога с меткой времени в stderr (launchd/systemd перенаправят в файл)."""
     print(f"{_now()} {message}", file=sys.stderr, flush=True)
-
-
-# --------------------------------------------------------------------------- #
-# Лок: один демон на машину
-# --------------------------------------------------------------------------- #
-
-
-def lock_path() -> Path:
-    return data_dir() / "daemon.lock"
-
-
-class SingleInstance:
-    """Файловый лок на время жизни процесса. ``acquire()`` → False, если уже занят."""
-
-    def __init__(self, path: Path | None = None) -> None:
-        self.path = path or lock_path()
-        self._fh = None
-
-    def acquire(self) -> bool:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        fh = open(self.path, "a+")  # noqa: SIM115 — держим открытым до release()
-        try:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            fh.close()
-            return False
-        fh.seek(0)
-        fh.truncate()
-        fh.write(str(os.getpid()))
-        fh.flush()
-        self._fh = fh
-        return True
-
-    def holder_pid(self) -> int | None:
-        """PID процесса, записанный в лок (если файл есть и лок кем-то удерживается)."""
-        try:
-            text = self.path.read_text().strip()
-        except OSError:
-            return None
-        if not text.isdigit():
-            return None
-        probe = open(self.path, "a+")  # noqa: SIM115
-        try:
-            fcntl.flock(probe.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            return int(text)  # занят — демон жив
-        else:
-            fcntl.flock(probe.fileno(), fcntl.LOCK_UN)
-            return None  # свободен — файл остался от умершего процесса
-        finally:
-            probe.close()
-
-    def release(self) -> None:
-        if self._fh is not None:
-            try:
-                fcntl.flock(self._fh.fileno(), fcntl.LOCK_UN)
-            finally:
-                self._fh.close()
-                self._fh = None
-
-    def __enter__(self) -> "SingleInstance":
-        if not self.acquire():
-            raise DaemonError(
-                f"Демон уже запущен (pid {self.holder_pid() or '?'}, лок {self.path})."
-            )
-        return self
-
-    def __exit__(self, *exc: object) -> None:
-        self.release()
 
 
 # --------------------------------------------------------------------------- #
@@ -212,24 +139,34 @@ def run_pass(
     десяток открытых клиентов ради экономии логина не стоит — сессия Jira всё равно
     протухает быстрее.
     """
+    from . import syncstate
+
     factory = factory or _default_factory
     if after_sync is None:
         after_sync = default_after_sync
     report = PassReport(started_at=_now())
-    todo, skipped = syncable(store.list_workspaces())
+    todo, skipped = syncable(local_ops.contexts(store))
     report.skipped = [w.slug for w in skipped]
+    for ws in skipped:
+        syncstate.record(store, ws.id, failed=["skipped"], full=False, daemon=True)
     for ws in todo:
         try:
             svc = factory(ws)
         except Exception as exc:  # noqa: BLE001 — нет кредов/сети: лог и дальше
-            report.failed[ws.slug] = f"{type(exc).__name__}: {exc}"
-            log(f"[{ws.slug}] сервис не создан: {exc}")
+            report.failed[ws.slug] = f"настройка подключения ({type(exc).__name__})"
+            syncstate.record(store, ws.id, failed=["configuration"], daemon=True)
+            log(f"[{ws.slug}] сервис не создан: {type(exc).__name__}")
             continue
         if silent:
             svc.defer_notifications = True   # тихий синк: данные обновить, уведомления — со следующим обычным
         try:
             result = svc.sync()
-            report.synced.append(ws.slug)
+            failed = getattr(result, "failed_sections", [])
+            if failed:
+                report.failed[ws.slug] = "Не обновились: " + ", ".join(failed)
+            else:
+                report.synced.append(ws.slug)
+            syncstate.record(store, ws.id, failed=failed, daemon=True)
             report.deltas += len(result.deltas)
             report.per_ws[ws.slug] = {"deltas": len(result.deltas),
                                       "mentions": len(result.new_mentions),
@@ -239,25 +176,25 @@ def run_pass(
                 try:
                     after_sync(svc, result)
                 except Exception as exc:  # noqa: BLE001 — хук не должен ронять синк
-                    log(f"[{ws.slug}] хук после синка упал: {exc}")
+                    log(f"[{ws.slug}] хук после синка упал: {type(exc).__name__}")
         except Exception as exc:  # noqa: BLE001
-            report.failed[ws.slug] = f"{type(exc).__name__}: {exc}"
-            log(f"[{ws.slug}] синк упал: {exc}")
+            report.failed[ws.slug] = f"синхронизация ({type(exc).__name__})"
+            syncstate.record(store, ws.id, failed=["sync"], daemon=True)
+            log(f"[{ws.slug}] синк упал: {type(exc).__name__}")
         finally:
             try:
                 svc.close()
             except Exception:  # noqa: BLE001
                 pass
     report.finished_at = _now()
-    store.set_meta(LAST_PASS_META, report.finished_at)
-    store.set_meta(LAST_PASS_SUMMARY_META, report.summary())
+    syncstate.finish_pass(store, report)
     return report
 
 
-LAST_PASS_META = "daemon:last_pass"
-LAST_PASS_SUMMARY_META = "daemon:last_summary"
-SILENT_META = "daemon:silent_requested"   # следующий проход — тихий (без уведомлений в Telegram)
-PASSING_META = "daemon:passing"   # когда начался идущий сейчас проход; пусто — синк не идёт
+LAST_PASS_META = syncstate.LAST_PASS_META
+LAST_PASS_SUMMARY_META = syncstate.LAST_PASS_SUMMARY_META
+SILENT_META = syncstate.SILENT_META
+PASSING_META = syncstate.PASSING_META
 PASSING_MAX_AGE = 30 * 60         # старше — считаем, что демон упал посреди прохода
 
 
@@ -267,14 +204,18 @@ def pass_in_progress(store: "Store") -> str | None:
     Флаг ставит демон в начале прохода и снимает в конце. Демон не запущен или флаг
     протух (упал посреди прохода) — синк не идёт, флагу не верим.
     """
-    started = (store.get_meta(PASSING_META) or "").strip()
-    if not started or SingleInstance().holder_pid() is None:
+    started, owner = syncstate.pass_snapshot(store)
+    if not started:
+        return None
+    holder = SingleInstance(lock_path()).holder_pid()
+    if holder is None or (owner and owner != str(holder)):
         return None
     try:
         age = (datetime.now(timezone.utc) - datetime.fromisoformat(started)).total_seconds()
-    except ValueError:
+    except (TypeError, ValueError):
         return None
-    return started if age < PASSING_MAX_AGE else None
+    # A verified owner can legitimately take longer than the legacy timeout.
+    return started if owner or 0 <= age < PASSING_MAX_AGE else None
 
 
 class Waiter:
@@ -296,31 +237,21 @@ class Waiter:
 def next_pass_delay(store: "Store", interval: int) -> float:
     """Сколько ждать до прохода по расписанию: от ПРОШЛОГО прохода, а не от старта демона —
     перезапуск не повод синкать всё заново."""
-    last = store.get_meta(LAST_PASS_META) or ""
+    if syncstate.requests(store):
+        return 0.0
+    last = syncstate.last_pass(store) or ""
     try:
         age = (datetime.now(timezone.utc) - datetime.fromisoformat(last)).total_seconds()
-    except ValueError:
+    except (TypeError, ValueError):
         return 0.0
     return max(0.0, interval - age)
 
 
 def start_message(store: "Store", workspaces: list, interval: int, local: list = ()) -> str:
-    """Стартовое сообщение: где запущен, когда был синк, за чем следим — остальное в меню."""
-    from .dates import fmt_ago
-
-    host = socket.gethostname().removesuffix(".local")
-    last = store.get_meta(LAST_PASS_META) or ""
+    """Нейтральное приветствие даже для общего чата нескольких контуров."""
     delay = next_pass_delay(store, interval)
-    labels = {"jira": "Jira", "github": "GitHub", "local": "локальный"}
-    rows = [f"  • <b>{html.escape(w.name or w.slug)}</b> — {labels.get(w.provider, w.provider)}" for w in workspaces]
-    # локальным синкать нечего, но бот за ними следит так же: допуски git и прочее — сюда
-    rows += [f"  • <b>{html.escape(w.name or w.slug)}</b> — локальный" for w in local]
-    sync = f"последний синк {fmt_ago(last)}" if last else "синка ещё не было"
     nxt = f"следующий через {max(1, round(delay / 60))} мин" if delay else "следующий — сейчас"
-    return "\n".join([f"🟢 <b>jwu запущен</b> · {html.escape(host)}",
-                      f"{sync} · {nxt} · раз в {interval // 60} мин", "",
-                      "Слежу за контурами:", *rows, "",
-                      "Всё остальное — в меню 📋 ниже."])
+    return f"🟢 <b>jwu запущен</b>\nСинк раз в {interval // 60} мин · {nxt}"
 
 
 def announce_start(store: "Store", interval: int) -> int:
@@ -332,7 +263,7 @@ def announce_start(store: "Store", interval: int) -> int:
     from . import notify
     from .workspaces import config_for_workspace
 
-    todo, local = syncable(store.list_workspaces())
+    todo, local = syncable(local_ops.contexts(store))
     seen_chats: set[str] = set()
     sent = 0
     for ws in todo:
@@ -340,16 +271,19 @@ def announce_start(store: "Store", interval: int) -> int:
             sender = notify.notifier_from_config(config_for_workspace(store, ws))
         except Exception:  # noqa: BLE001
             sender = None
-        if sender is None or sender.chat_id in seen_chats:
+        if sender is None:
+            continue
+        if sender.chat_id in seen_chats:
+            sender.close()
             continue
         seen_chats.add(sender.chat_id)
         text = start_message(store, todo, interval, local)
         try:
             sender.set_commands()          # меню на «/» в клиенте
-            sender.send(text, keyboard=True)  # и постоянная клавиатура с командами
+            sender.send(text, keyboard=str(sender.chat_id).isdigit())
             sent += 1
         except Exception as exc:  # noqa: BLE001
-            log(f"[{ws.slug}] стартовое сообщение не ушло: {exc}")
+            log(f"[{ws.slug}] стартовое сообщение не ушло: {type(exc).__name__}")
         finally:
             sender.close()
     return sent
@@ -385,60 +319,87 @@ def pass_result_text(report: PassReport, slugs: Iterable[str]) -> str:
     return "\n".join(lines)
 
 
-def report_pass(store: "Store", report: PassReport, requested: Iterable[str]) -> int:
-    """Отправить итог ручного /sync в чаты, откуда его просили. Вернуть число сообщений.
-
-    В один чат может смотреть несколько контуров — туда уходит одно сообщение со всеми
-    контурами этого чата. Ошибка Telegram не ломает демон.
-    """
+def _report_senders(store):
     from . import notify
     from .workspaces import config_for_workspace
 
-    wanted = set(requested)
-    todo, _ = syncable(store.list_workspaces())
-    by_chat: dict[str, tuple[object, list[str]]] = {}
+    todo, _ = syncable(local_ops.contexts(store))
+    senders = {}
     for ws in todo:
         try:
             sender = notify.notifier_from_config(config_for_workspace(store, ws))
         except Exception:  # noqa: BLE001
             sender = None
-        if sender is None:
-            continue
-        if sender.chat_id in by_chat:
-            by_chat[sender.chat_id][1].append(ws.slug)
-            sender.close()
-        else:
-            by_chat[sender.chat_id] = (sender, [ws.slug])
-    sent = 0
-    for sender, slugs in by_chat.values():
-        try:
-            if wanted & set(slugs):
-                sender.send(pass_result_text(report, slugs))
-                sent += 1
-        except Exception as exc:  # noqa: BLE001
-            log(f"итог /sync не ушёл: {exc}")
-        finally:
-            sender.close()
-    return sent
+        if sender is not None:
+            senders[ws.id] = (ws.slug, sender)
+    return senders
 
 
-def take_sync_requests(store: "Store", started_at: str) -> list[str]:
-    """Контуры, чей /sync закрыт этим проходом (запрос раньше старта прохода); снять их.
+def report_pass(store, report, requested):
+    """Save one report per destination before acknowledging the captured requests."""
+    from uuid import uuid4
 
-    Запросы, пришедшие во время прохода (их забрал хук после синка), остаются до
-    следующего — внепланового — прохода: итог должен отражать синк ПОСЛЕ просьбы.
-    """
-    from .bot import SYNC_REQUEST_META
-
+    if not requested:
+        return 0
+    senders = _report_senders(store)
     try:
-        pending: dict[str, str] = json.loads(store.get_meta(SYNC_REQUEST_META) or "{}")
-    except ValueError:
-        pending = {}
-    done = sorted(s for s, at in pending.items() if at <= started_at)
-    if done:
-        rest = {s: at for s, at in pending.items() if s not in done}
-        store.set_meta(SYNC_REQUEST_META, json.dumps(rest))
-    return done
+        reports = {}
+        for slug, request in requested.items():
+            ws = local_ops.by_slug(store, slug)
+            # Old queues stored an ISO timestamp instead of the request binding.
+            binding = request if isinstance(request, dict) else {}
+            wid = binding.get("wid") or (ws.id if ws else 0)
+            key = f"w{wid}:sync:report:{uuid4().hex}"
+            if not ws or ws.archived or wid != ws.id or not binding.get("route") or not binding.get("chat"):
+                reports[key] = {"held": True, "request": request, "slug": slug,
+                                "text": pass_result_text(report, [slug])}
+                continue
+            reports[key] = {**binding, "scopes": {slug: wid}, "text": pass_result_text(report, [slug])}
+        syncstate.complete_requests(store, requested, reports)
+        return _deliver_reports(store, reports, senders)
+    finally:
+        for _, sender in senders.values():
+            sender.close()
+
+
+def retry_reports(store):
+    pending = {k: r for k, r in syncstate.reports(store).items()
+               if syncstate.deliverable(r) and r.get("retry_at", 0) <= time.time()}
+    if not pending:
+        return 0
+    senders = _report_senders(store)
+    try:
+        return _deliver_reports(store, pending, senders)
+    finally:
+        for _, sender in senders.values():
+            sender.close()
+
+
+def _deliver_reports(store, reports, senders):
+    sent = 0
+    for key, row in reports.items():
+        wid = row.get("wid")
+        if not syncstate.deliverable(row) or wid not in senders or not key.startswith(f"w{wid}:sync:report:"):
+            continue
+        slug, base = senders[wid]
+        if (row.get("scopes") != {slug: wid} or row.get("chat") != str(base.chat_id)
+                or row["route"] != delivery_route(wid, base) or row.get("role") not in ("main", "backup")):
+            continue
+        sender = _as_role(base, row["role"])
+        if sender is None or not syncstate.claim_report(store, key, row):
+            continue
+        try:
+            sender.send(row["text"])
+        except Exception as exc:
+            retry = getattr(exc, "delivery_unknown", True) is False
+            if retry and getattr(exc, "retry_after", None):
+                row["retry_at"] = time.time() + exc.retry_after
+            syncstate.finish_report(store, key, row, retry=retry)
+            log(f"Итог /sync: {type(exc).__name__}, " + ("отказ" if retry else "доставка не подтверждена"))
+        else:
+            syncstate.finish_report(store, key, row)
+            sent += 1
+    return sent
 
 
 def _bot_senders(store: "Store"):
@@ -447,7 +408,7 @@ def _bot_senders(store: "Store"):
     from .service import _read_identity
     from .workspaces import config_for_workspace
 
-    todo, _ = syncable(store.list_workspaces())
+    todo, _ = syncable(local_ops.contexts(store))
     for ws in todo:
         try:
             cfg = config_for_workspace(store, ws)
@@ -456,7 +417,7 @@ def _bot_senders(store: "Store"):
             sender = None
         if sender is None:
             continue
-        store.use_workspace(ws.id)
+        local_ops.select_workspace(store, ws.id)
         yield ws, cfg, sender, _read_identity(store).get("user", "")
 
 
@@ -468,9 +429,24 @@ def _as_role(sender, role: str):
     return swapped() if callable(swapped) else None
 
 
+@dataclass
+class _PollState:
+    """Пауза только для текущего слушателя. Ожидание — после закрытия Store."""
+
+    delay: float = 0
+    ready: set[int] = field(default_factory=set)
+
+    def failed(self, role: str, exc: Exception) -> None:
+        retry = getattr(exc, "retry_after", None)
+        if isinstance(retry, (int, float)):
+            self.delay = max(self.delay, min(retry, threading.TIMEOUT_MAX))
+        self.delay = max(self.delay, 5)
+        log(f"бот ({role}): опрос не удался: {type(exc).__name__}")
+
+
 def poll_bots(store: "Store", *, on_sync: Callable[[], bool] | None = None,
               long_poll: int = 0, dispatch: Callable[[int, dict], None] | None = None,
-              role: str = "main") -> list[dict]:
+              role: str = "main", state: _PollState | None = None) -> list[dict]:
     """Опросить бота по каждому контуру с настроенным Telegram — без сети к трекеру.
 
     Команды, кнопки и ответы-заметки обрабатывает ``core.bot``. ``dispatch(ws_id, update)``
@@ -480,6 +456,8 @@ def poll_bots(store: "Store", *, on_sync: Callable[[], bool] | None = None,
     """
     from . import bot
 
+    state = state or _PollState()
+    state.delay = 0
     handled: list[dict] = []
     polled: set[str] = set()
     for ws, cfg, base, login in _bot_senders(store):
@@ -495,18 +473,24 @@ def poll_bots(store: "Store", *, on_sync: Callable[[], bool] | None = None,
             continue
         polled.add(sender.token)
         try:
-            per_ws = (lambda upd, wid=ws.id: dispatch(wid, {**upd, BOT_ROLE_KEY: role})) if dispatch else None
+            route = message_route(ws.id, sender)
+            per_ws = (lambda upd, wid=ws.id, dest=route: dispatch(
+                wid, {**upd, BOT_ROLE_KEY: role, BOT_ROUTE_KEY: dest})) if dispatch else None
             for item in bot.process_updates(store, ws, cfg, sender, login=login, on_sync=on_sync,
                                             long_poll=long_poll, dispatch=per_ws):
                 handled.append({"workspace": ws.slug, **item})
-        except Exception as exc:  # noqa: BLE001 — Telegram лежит: попробуем через минуту
-            log(f"[{ws.slug}] опрос бота не удался: {exc}")
+            state.ready.add(ws.id)
+        except Exception as exc:  # noqa: BLE001
+            state.failed(role, exc)
         finally:
             sender.close()
+    if not polled:
+        state.delay = 60
     return handled
 
 
 BOT_ROLE_KEY = "_jwu_bot"   # в каком боте (main | backup) пришло входящее — тот и отвечает
+BOT_ROUTE_KEY = "_jwu_route"
 
 
 def has_backup_bot(store: "Store") -> bool:
@@ -523,13 +507,16 @@ def handle_bot_update(open_store: Callable[[], "Store"], workspace_id: int, upd:
     from . import bot
 
     store = open_store()
-    role = upd.pop(BOT_ROLE_KEY, "main")
+    role = upd.get(BOT_ROLE_KEY, "main")
     try:
         for ws, cfg, base, login in _bot_senders(store):
             if ws.id != workspace_id:
                 base.close()
                 continue
-            sender = _as_role(base, role) or base
+            sender = _as_role(base, role)
+            if not sender or not upd.get(BOT_ROUTE_KEY) or upd[BOT_ROUTE_KEY] != message_route(ws.id, sender):
+                base.close()
+                return None
             try:
                 return bot.handle_update(upd, store=store, ws=ws, cfg=cfg, sender=sender,
                                          login=login, on_sync=on_sync)
@@ -537,7 +524,7 @@ def handle_bot_update(open_store: Callable[[], "Store"], workspace_id: int, upd:
                 sender.close()
         return None
     finally:
-        store.close()
+        local_ops.close(store)
 
 
 DISK_ALERT_META = "daemon:disk_alert"   # когда последний раз предупреждали о месте (meta воркспейса)
@@ -553,9 +540,9 @@ def disk_alert(store: "Store") -> int:
         try:
             report = jobspace.check_space(store, ws.id, with_docker=False)
             if report.ok:
-                store.set_workspace_meta(DISK_ALERT_META, "")
+                local_ops.save_notification_state(store, DISK_ALERT_META, "")
                 continue
-            last = store.get_workspace_meta(DISK_ALERT_META) or ""
+            last = local_ops.notification_state(store, DISK_ALERT_META) or ""
             if last and time.time() - float(last) < DISK_ALERT_EVERY:
                 continue
             jobs = sorted({r["job_id"] for r in report.leftovers})
@@ -566,10 +553,12 @@ def disk_alert(store: "Store") -> int:
             from . import notifyprefs
 
             notifyprefs.deliver(store, sender, text)
-            store.set_workspace_meta(DISK_ALERT_META, str(time.time()))
+            local_ops.save_notification_state(store, DISK_ALERT_META, str(time.time()))
             sent += 1
         except Exception as exc:  # noqa: BLE001
-            log(f"[{ws.slug}] проверка места не удалась: {exc}")
+            if getattr(exc, "delivery_unknown", False):
+                local_ops.save_notification_state(store, DISK_ALERT_META, str(time.time()))
+            log(f"[{ws.slug}] проверка места не удалась: {type(exc).__name__}")
         finally:
             sender.close()
     return sent
@@ -585,19 +574,19 @@ def is_stale_action(upd: dict) -> bool:
     return text.startswith("/") or text == notify.MENU_BUTTON
 
 
-def report_bot_failure(open_store: Callable[[], "Store"], workspace_id: int, exc: Exception) -> None:
+def report_bot_failure(open_store: Callable[[], "Store"], workspace_id: int, exc: Exception, route="") -> None:
     """Обработчик упал целиком (БД, конфиг) — хотя бы сказать об этом в чат."""
     try:
         store = open_store()
         try:
             for ws, _cfg, sender, _login in _bot_senders(store):
                 try:
-                    if ws.id == workspace_id:
-                        sender.send(f"⚠️ jwu: не смог обработать — {html.escape(str(exc) or type(exc).__name__)}")
+                    if ws.id == workspace_id and route and route == message_route(ws.id, sender):
+                        sender.send(f"⚠️ jwu: ошибка обработки ({type(exc).__name__}). Сверьте результат.")
                 finally:
                     sender.close()
         finally:
-            store.close()
+            local_ops.close(store)
     except Exception:  # noqa: BLE001
         pass
 
@@ -609,7 +598,7 @@ def resend_grants(store: "Store") -> int:
     try:
         sent = gitgrant.resend_pending(store)
     except Exception as exc:  # noqa: BLE001
-        log(f"запрос допуска git не дослан: {exc}")
+        log(f"запрос допуска git не дослан: {type(exc).__name__}")
         return 0
     if sent:
         log(f"запросов допуска git дослано в бот: {sent}")
@@ -625,7 +614,7 @@ def flush_quiet(store: "Store") -> int:
         try:
             sent += notifyprefs.flush(store, sender)
         except Exception as exc:  # noqa: BLE001
-            log(f"[{ws.slug}] сводка тихих часов не ушла: {exc}")
+            log(f"[{ws.slug}] сводка тихих часов не ушла: {type(exc).__name__}")
         finally:
             sender.close()
     return sent
@@ -654,7 +643,7 @@ def _builtin_tasks() -> list[tuple[str, float, Callable[["Store"], object]]]:
 
         toolstats.prune(store)
 
-    return [("disk", 300, disk),
+    return [("disk", 300, disk), ("sync_reports", 60, retry_reports),
             ("quiet", 0, quiet), ("grants", 0, resend_grants), ("update", 3600, update),
             ("toolstats", 86400, toolstats_prune)]
 
@@ -662,18 +651,20 @@ def _builtin_tasks() -> list[tuple[str, float, Callable[["Store"], object]]]:
 def periodic_tasks() -> list[tuple[str, float, Callable[["Store"], object]]]:
     """Что демон делает между синками: встроенное + ``daemon_tasks()`` аддонов.
 
-    (имя, раз в сколько секунд — 0: каждый шаг цикла, функция от общего store).
+    (имя, раз в сколько секунд — 0: каждый шаг цикла, функция от отдельного store).
     """
     from . import addons
 
+    from ..addon_api import _bot_senders_for_task
     tasks = list(_builtin_tasks())
     for addon in addons.active():
         for item in addon.call("daemon_tasks", default=[]) or []:
             try:
                 name, every, fn = item
-                tasks.append((f"{addon.name}:{name}", float(every or 0), fn))
+                tasks.append((f"{addon.name}:{name}", float(every or 0),
+                              lambda store, task=fn: task(lambda: _bot_senders_for_task(store))))
             except (TypeError, ValueError):
-                log(f"аддон {addon.name}: задача демона в неверном виде — {item!r}")
+                log(f"аддон {addon.name}: задача демона в неверном виде")
     return tasks
 
 
@@ -681,15 +672,40 @@ def run_due_tasks(store: "Store", tasks, last: dict[str, float], *, now: Optiona
     """Запустить задачи, чей срок подошёл. Падение одной не мешает остальным. → имена запущенных."""
     now = time.monotonic() if now is None else now
     ran: list[str] = []
+    tasks = list(tasks)
+    previous = syncstate.task_status(store) if store is not None else {}
+    states = {name: previous[name] for name, _, _ in tasks if isinstance(previous.get(name), dict)}
+    changed = len(states) != len(previous)
     for name, every, fn in tasks:
         if every and name in last and now - last[name] < every:
             continue
         last[name] = now
+        attempt, start = _now(), time.monotonic()
+        error = None
         try:
-            fn(store)
+            if store is None:
+                fn(None)
+            else:
+                # Без общей транзакции на время сетевых запросов. При закрытии SQLite
+                # откатит забытые записи даже у задачи, вернувшейся без исключения.
+                with local_ops.open_database(*local_ops.binding(store)) as task_store:
+                    fn(task_store)
             ran.append(name)
         except Exception as exc:  # noqa: BLE001
-            log(f"задача «{name}» упала: {type(exc).__name__}: {exc}")
+            error = type(exc).__name__
+            log(f"задача «{name}» упала: {error}")
+        old = states.get(name, {})
+        count = old.get("consecutive_errors", 0)
+        states[name] = {
+            "attempt": attempt,
+            "success": old.get("success") if error else _now(),
+            "duration_ms": round((time.monotonic() - start) * 1000),
+            "consecutive_errors": (count if isinstance(count, int) else 0) + 1 if error else 0,
+            "error": error,
+        }
+        changed = True
+    if store is not None and changed:
+        syncstate.save_task_status(store, states)
     return ran
 
 
@@ -717,16 +733,19 @@ def run_loop(
             signal.signal(signal.SIGUSR1, waiter.kick)
         except (ValueError, OSError):
             pass  # не главный поток (тесты) — без сигналов
-    with SingleInstance():
+    with SingleInstance(lock_path()):
         log(f"демон запущен (pid {os.getpid()}, интервал {interval}с)")
-        if announce and not once:
-            store = open_store()
-            try:
+        store = open_store()
+        try:
+            # Only the new lock holder may retire an interrupted pass, before any
+            # announcements, bot threads or the initial scheduled wait.
+            syncstate.end_pass(store)
+            if announce and not once:
                 n = announce_start(store, interval)
-            finally:
-                store.close()
-            if n:
-                log(f"стартовое сообщение отправлено в {n} чат(а)")
+                if n:
+                    log(f"стартовое сообщение отправлено в {n} чат(а)")
+        finally:
+            local_ops.close(store)
         # Потоки: синк (этот), слушатели ботов и периодические задачи (jwu-ticks). Слушатель только принимает —
         # каждое нажатие и команда исполняются в пуле, так кнопки отвечают сразу, даже когда
         # другая кнопка ждёт сеть, а синк идёт минутами. /sync будит синк через waiter.
@@ -747,44 +766,42 @@ def run_loop(
                 if time.monotonic() - t0 > 2:
                     log(f"бот: обработка заняла {time.monotonic() - t0:.1f} с")
                 if item:
-                    import html as _html
-
-                    log(f"бот: {item.get('kind')} {str(item.get('text', ''))[:40]}"
-                        + (f" → {_html.unescape(str(item.get('reply', '')))[:400]}" if item.get("kind") == "error" else ""))
+                    log(f"бот: обработано событие {item.get('kind')}")
             except Exception as exc:  # noqa: BLE001 — даже без БД/конфига: сказать в чат
-                log(f"бот: обработка не удалась: {exc}")
-                report_bot_failure(open_store, workspace_id, exc)
+                log(f"бот: обработка не удалась: {type(exc).__name__}")
+                report_bot_failure(open_store, workspace_id, exc, upd.get(BOT_ROUTE_KEY))
 
         def bot_loop(role: str = "main") -> None:
             # Первый опрос — без ожидания: всё, что накопилось, пока демон лежал. Кнопки и
             # команды оттуда устарели — не исполняем (иначе после рестарта посыплются ответы
             # на давние нажатия); заметки («PROJ-1 текст») не теряем.
-            fresh = [False]
+            state = _PollState()
 
             def dispatch(wid: int, upd: dict) -> None:
-                if not fresh[0] and is_stale_action(upd):
+                if wid not in state.ready and is_stale_action(upd):
                     return
                 pool.submit(run_job, wid, upd)
 
             while not stop.is_set():
+                state.delay = 0
                 try:
                     store = open_store()
                     try:
                         t0 = time.monotonic()
                         if role != "main" and not has_backup_bot(store):
-                            stop.wait(60)          # резерв не настроен — проверим позже, вдруг добавят
-                            continue
-                        got = poll_bots(store, long_poll=max(1, poll_interval) if fresh[0] else 0,
-                                        dispatch=dispatch, role=role)
-                        if got:
-                            log(f"бот{'' if role == 'main' else ' (резерв)'}: опрос вернул {len(got)}"
-                                f" за {time.monotonic() - t0:.1f} с")
-                        fresh[0] = True
+                            state.delay = 60
+                        else:
+                            got = poll_bots(store, long_poll=max(1, poll_interval) if state.ready else 0,
+                                            dispatch=dispatch, role=role, state=state)
+                            if got:
+                                log(f"бот ({role}): опрос вернул {len(got)}"
+                                    f" за {time.monotonic() - t0:.1f} с")
                     finally:
-                        store.close()
+                        local_ops.close(store)
                 except Exception as exc:  # noqa: BLE001 — поток бота не должен умирать
-                    log(f"бот: опрос не удался: {exc}")
-                    stop.wait(5)
+                    state.failed(role, exc)
+                if state.delay:
+                    stop.wait(state.delay)
 
         def ticks_loop() -> None:
             tasks = periodic_tasks()
@@ -795,9 +812,9 @@ def run_loop(
                     try:
                         run_due_tasks(store, tasks, last)
                     finally:
-                        store.close()
+                        local_ops.close(store)
                 except Exception as exc:  # noqa: BLE001 — цикл не должен умирать
-                    log(f"периодические задачи: {exc}")
+                    log(f"периодические задачи: {type(exc).__name__}")
 
         if sleep is None and not once:
             # Telegram читает поток бота; хук синка его не трогает: второй getUpdates даёт 409
@@ -810,9 +827,10 @@ def run_loop(
             # Без синка на старте: продолжаем расписание от прошлого прохода (kick и /sync будят раньше).
             store = open_store()
             try:
+                retry_reports(store)
                 delay = next_pass_delay(store, interval)
             finally:
-                store.close()
+                local_ops.close(store)
             if delay and waiter.wait(delay):
                 log("внеплановый проход по kick")
         try:
@@ -824,22 +842,20 @@ def run_loop(
                 passing.set()
                 store = open_store()
                 try:
-                    store.set_meta(PASSING_META, _now())
-                    silent = bool(store.get_meta(SILENT_META))
+                    silent, requested = syncstate.start_pass(store)
                     if silent:
-                        store.set_meta(SILENT_META, "")
                         log("тихий проход: данные обновятся, уведомления уйдут со следующим обычным проходом")
                     report = run_pass(store, factory=factory, after_sync=after_sync, silent=silent)
                     # проход закрыл чей-то /sync из бота — ответить итогом, даже если нового нет
-                    requested = take_sync_requests(store, report.started_at)
                     if requested:
                         report_pass(store, report, requested)
+                    pending_sync = bool(syncstate.requests(store))
                 finally:
                     try:
-                        store.set_meta(PASSING_META, "")
+                        syncstate.end_pass(store)
                     except Exception:  # noqa: BLE001
                         pass
-                    store.close()
+                    local_ops.close(store)
                     passing.clear()
                 log(f"проход завершён: {report.summary()}")
                 if once:
@@ -848,7 +864,7 @@ def run_loop(
                     sleep(interval)
                     continue
                 # Пауза до следующего прохода; /sync из бота и SIGUSR1 будят раньше.
-                if waiter.wait(interval):
+                if waiter.wait(0 if pending_sync else interval):
                     log("внеплановый проход по kick")
         finally:
             stop.set()
@@ -861,16 +877,10 @@ def kick(store: "Store | None" = None, *, silent: bool = False) -> int | None:
     ``silent`` — проход только обновит данные (доска /jwu-todo, «сходи в сеть»), а уведомлений
     в Telegram не пришлёт. Флаг лежит в meta и снимается проходом, который его взял.
     """
-    pid = SingleInstance().holder_pid()
+    pid = SingleInstance(lock_path()).holder_pid()
     if pid is not None and silent and store is not None:
-        store.set_meta(SILENT_META, _now())
-    if pid is None:
-        return None
-    try:
-        os.kill(pid, signal.SIGUSR1)
-    except OSError as exc:
-        raise DaemonError(f"Не удалось послать сигнал демону (pid {pid}): {exc}") from exc
-    return pid
+        syncstate.silence(store, _now())
+    return wake(pid)
 
 
 # --------------------------------------------------------------------------- #
@@ -1083,15 +1093,18 @@ def status(store: "Store", *, runner: Callable[[list[str]], tuple[int, str]] | N
         code, _ = runner(["launchctl", "print", f"{_launchd_domain()}/{LAUNCHD_LABEL}"])
     else:
         code, _ = runner(["systemctl", "--user", "is-active", "--quiet", SYSTEMD_UNIT])
-    pid = SingleInstance().holder_pid()
+    pid = SingleInstance(lock_path()).holder_pid()
     return {
         "installed": installed,
         "service_loaded": code == 0,
         "running": pid is not None,
         "pid": pid,
-        "last_pass": store.get_meta(LAST_PASS_META),
+        "last_pass": syncstate.last_pass(store),
         "pass_in_progress": pass_in_progress(store),
-        "last_summary": store.get_meta(LAST_PASS_SUMMARY_META),
+        "last_summary": syncstate.last_summary(store),
+        "tasks": syncstate.task_status(store),
+        "sync_queue": syncstate.queue_status(store),
+        "workspaces": {ws.slug: syncstate.read(store, ws.id) for ws in local_ops.contexts(store)},
         "log": str(log_path()),
         "service_file": str(plist_path() if is_macos() else systemd_unit_path()),
     }

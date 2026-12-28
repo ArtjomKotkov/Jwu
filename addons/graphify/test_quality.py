@@ -44,7 +44,7 @@ def test_sensitive_boundaries(tmp_path, monkeypatch):
         root=str(root),
         head="a",
         branch="main",
-        git=lambda *a: "\0".join([*CASES, "ok.py"]),
+        files=lambda: "\0".join([*CASES, "ok.py"]),
     )
     _, manifest, count = index.snapshot(ctx, tmp_path / "snapshot")
     assert count == len(CASES) - 1 and set(manifest) == {"contact.py", "ok.py"}

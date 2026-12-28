@@ -152,21 +152,15 @@ def index(paths: list[str]) -> dict[str, list[GitInfo]]:
 # Состояние HEAD для записей работы (ветка + коммит), тоже без запуска git
 # --------------------------------------------------------------------------- #
 
-# Сколько уровней вверх подниматься от текущей папки в поисках корня репозитория:
-# запись в работу делают из подкаталога проекта, а не обязательно из корня.
-MAX_UP = 8
-
-
 def find_repo_root(path: str | Path) -> Path | None:
     """Ближайший вверх по дереву каталог с ``.git`` (или None)."""
     folder = Path(path).resolve()
-    for _ in range(MAX_UP + 1):
+    while True:
         if _git_dir(folder) is not None:
             return folder
         if folder.parent == folder:
-            break
+            return None
         folder = folder.parent
-    return None
 
 
 def _read_ref_sha(git_dir: Path, branch: str) -> str:

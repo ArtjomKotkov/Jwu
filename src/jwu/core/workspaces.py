@@ -118,7 +118,7 @@ def workspace_for_path(
     cands: list[tuple[int, int, str, int]] = []
     for row in store.all_workspace_paths():
         root = Path(row.path)
-        if cur == root or _is_relative_to(cur, root):
+        if cur.is_relative_to(root):
             cands.append((len(root.parts), 1, row.path, row.workspace_id))
     for ws in store.list_workspaces():
         raw = (store.workspace_settings(ws.id).get(JOBS_DIR_SETTING) or "").strip()
@@ -128,7 +128,7 @@ def workspace_for_path(
             root = Path(normalize_path(raw))
         except OSError:
             continue
-        if cur == root or _is_relative_to(cur, root):
+        if cur.is_relative_to(root):
             cands.append((len(root.parts), 0, str(root), ws.id))
     if not cands:
         return None
@@ -147,15 +147,6 @@ def workspace_for_path(
         return None
     ws = store.get_workspace(top[0][3])
     return (ws, top[0][2]) if ws else None
-
-
-def _is_relative_to(path: Path, root: Path) -> bool:
-    # Path.is_relative_to появился в 3.9; держим совместимую реализацию явно
-    try:
-        path.relative_to(root)
-    except ValueError:
-        return False
-    return True
 
 
 def resolve(

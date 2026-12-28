@@ -21,6 +21,7 @@ def sh(cwd, *args):
 
 @pytest.fixture
 def env(tmp_path, monkeypatch):
+    monkeypatch.setattr("jwu.core.jobremoval.check_mounts", lambda *args: None)
     monkeypatch.setattr(go, "patch_dir", lambda: tmp_path / "backups")
     origin = tmp_path / "proj" / "app.git"
     origin.mkdir(parents=True)
@@ -90,6 +91,10 @@ def test_allowed_by_rule_without_yes(env):
     pol.rules.insert(0, gp.Rule(name="main владельца", branch=["main"], ops={"worktree": "allow"}))
     gp.save(store, pol)
     path = agent_tree(repo, "agent-x")
+    with pytest.raises(go.Blocked):
+        go.worktree_remove(store, str(path))
+    pol.rules.insert(0, gp.Rule(name="копия", branch=["worktree-agent-x"], ops={"worktree": "allow"}))
+    gp.save(store, pol)
     assert go.worktree_remove(store, str(path))["ok"] and not path.exists()
 
 
@@ -162,12 +167,22 @@ def test_prune_from_repo_root_only_reports_and_does_not_lock_unrelated_writes(en
     assert gp.pending_grants(store) == []
 
 
-def test_branch_delete_explains_busy_branch(env):
+def test_proxy_preserves_busy_branch(env, monkeypatch, capsys):
+    import json
+    from jwu.cli.git_proxy import run
+
     store, repo, _ = env
     agent_tree(repo, "agent-busy")
-    ctx = go.context(store, str(repo))
-    with pytest.raises(go.GitOpError, match="jwu_git_worktree_remove"):
-        go.delete_branch(ctx, "worktree-agent-busy", user_approved=True)
+    monkeypatch.setenv("JWU_DB_PATH", store.path)
+    before = sh(repo, "rev-parse", "worktree-agent-busy")
+    args = ["-C", str(repo), "branch", "-D", "worktree-agent-busy"]
+    with pytest.raises(ValueError, match="согласие"):
+        run(args)
+    preview = json.loads(capsys.readouterr().err.splitlines()[-1])
+    assert preview["operation"] == "delete_branch" and preview["branch"] == "worktree-agent-busy"
+    monkeypatch.setenv("JWU_GIT_APPROVAL", preview["snapshot"])
+    assert run(args) != 0
+    assert sh(repo, "rev-parse", "worktree-agent-busy") == before
 
 
 @pytest.mark.parametrize("cmd", ["git worktree remove --force .claude/worktrees/agent-a", "git worktree prune",

@@ -10,11 +10,13 @@ const tasks = {
 
 function guidance(task) {
   const mode = tasks[task]
-  if (mode === "delegate") return "Передай исполнителю правило: для исследования кода сначала проверь локальные зависимости через jwulive.jwu_graph, сверь исходники. Сам не строй индекс."
-  if (mode === "status") return "Для проверки актуальности индекса используй только jwu_graph(mode='status'), не перестраивай индекс при закрытии."
+  const exact = "Для точного поиска по исходникам используй grep и read без графа."
+  const catalog = "В execute через search проверь пути и сигнатуры в каталоге: tools.jwu.jwu_resolve_workspace({directory:path}) для текущей папки, затем tools.jwu.jwu_graph с полученным workspace и абсолютным path. Если явно задан другой namespace, найди оба инструмента через search в нём и используй точные пути и сигнатуры из каталога."
+  if (mode === "delegate") return `Передай исполнителю: ${exact} Для анализа зависимостей используй граф, сверь исходники. ${catalog} Сам не строй индекс.`
+  if (mode === "status") return `При закрытии проверяй актуальность индекса только с mode:'status', без перестройки. ${catalog}`
   const revision = ["review-pr","review-queue"].includes(task)
     ? " Для каждого PR отдельно передай expected_head (полный точный SHA); без него пропусти граф." : ""
-  return `При анализе локального кода, зависимостей и тестов первый шаг до glob/grep — локальное чтение через execute: search в namespace jwulive, resolve_workspace для текущей папки, затем tools.jwulive.jwu_graph({workspace,path,query,mode:'${mode}'}). path — абсолютная папка проекта, query — имя функции без модуля либо путь файла.${revision} Это локальный анализ без сети. Проверь результат по исходникам; при недоступности или неполноте используй обычный поиск. Для административных вопросов пропусти.`
+  return `${exact} Для анализа зависимостей и связанных тестов используй локальный граф. ${catalog} Передай mode:'${mode}', query — имя функции без модуля либо путь файла.${revision} Это локальный анализ без сети. Проверь результат по исходникам; при недоступности или неполноте используй обычный поиск. Для административных вопросов пропусти.`
 }
 
 // The upstream plugin owns mode selection and rendering. Only forward its

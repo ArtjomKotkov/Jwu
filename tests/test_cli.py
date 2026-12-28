@@ -11,6 +11,7 @@ runner = CliRunner()
 
 def _patch_store(monkeypatch, tmp_path):
     db = tmp_path / "state.db"
+    monkeypatch.setenv("JWU_DB_PATH", str(db))
     monkeypatch.setattr(cli, "_store", lambda: Store(db))
 
 
@@ -212,7 +213,10 @@ def test_job_cancel_and_delete_cli(monkeypatch, tmp_path):
         assert store.create_job("PEER-1").id == jid
 
     # закрыть как неактуальную → выпадает из active
-    assert runner.invoke(cli.app, ["job", "cancel", str(jid)]).exit_code == 0
+    monkeypatch.setenv("JWU_WORKSPACE", "work")
+    assert runner.invoke(cli.app, ["job", "cancel", str(jid)]).exit_code == 1
+    token = json.loads(runner.invoke(cli.app, ["job", "show", str(jid), "--json"]).stdout)["lifecycle_token"]
+    assert runner.invoke(cli.app, ["job", "cancel", str(jid), "--lifecycle-token", token]).exit_code == 0
     assert json.loads(runner.invoke(cli.app, ["jobs", "--status", "active", "--json"]).stdout) == []
 
     refused = runner.invoke(cli.app, ["job", "delete", str(jid)], input="n\n")
@@ -234,6 +238,21 @@ def test_job_cancel_and_delete_cli(monkeypatch, tmp_path):
 def test_job_delete_missing_exits_nonzero(monkeypatch, tmp_path):
     _patch_store(monkeypatch, tmp_path)
     assert runner.invoke(cli.app, ["job", "delete", "999", "--yes"]).exit_code == 1
+
+
+def test_job_delete_cannot_erase_new_journal_entry(monkeypatch, tmp_path):
+    _patch_store(monkeypatch, tmp_path)
+    with Store(tmp_path / "state.db") as writer:
+        job = writer.create_job("A-1")
+
+        def confirm(*args, **kwargs):
+            writer.add_job_record(job.id, "new")
+            return True
+
+        monkeypatch.setattr(cli.typer, "confirm", confirm)
+        result = runner.invoke(cli.app, ["job", "delete", str(job.id)])
+        assert result.exit_code == 1
+        assert writer.get_job(job.id).records[-1].text == "new"
 
 
 from jwu.core.models import Issue as _Issue
@@ -531,6 +550,7 @@ def test_import_reads_legacy_bundle_format(tmp_path):
 def _patch_open_store(monkeypatch, tmp_path):
     """Подменить обе фабрики Store: команды воркспейсов ходят через _open_store."""
     db = tmp_path / "state.db"
+    monkeypatch.setenv("JWU_DB_PATH", str(db))
     monkeypatch.setattr(cli, "_open_store", lambda: Store(db))
 
     def _scoped():
@@ -844,6 +864,7 @@ def test_db_prune_is_dry_by_default(monkeypatch, tmp_path):
 
     monkeypatch.setattr(cli, "_open_store", lambda: Store(db))
 
+    monkeypatch.setenv("JWU_DB_PATH", str(db))
     res = runner.invoke(cli.app, ["db", "prune", "--json"])
     assert res.exit_code == 0, res.output
     dry = json.loads(res.stdout)
@@ -873,6 +894,7 @@ def test_db_stats_reports_size_and_counts(monkeypatch, tmp_path):
     store.close()
 
     monkeypatch.setattr(cli, "_open_store", lambda: Store(db))
+    monkeypatch.setenv("JWU_DB_PATH", str(db))
     res = runner.invoke(cli.app, ["db", "stats", "--json"])
     assert res.exit_code == 0, res.output
     payload = json.loads(res.stdout)
@@ -937,6 +959,7 @@ def test_rule_edit_and_rm(monkeypatch, tmp_path):
 
 def test_global_rules_cli(monkeypatch, tmp_path):
     db = tmp_path / "state.db"
+    monkeypatch.setenv("JWU_DB_PATH", str(db))
     monkeypatch.setattr(cli, "_open_store", lambda: Store(db))
     with Store(db) as store:
         legacy = store.add_rule("Старое правило")
@@ -968,6 +991,7 @@ def test_workspace_current_json_carries_rules(monkeypatch, tmp_path):
     from jwu.core import workspaces
 
     db = tmp_path / "state.db"
+    monkeypatch.setenv("JWU_DB_PATH", str(db))
     store = Store(db)
     ws = workspaces.create(store, "home")
     folder = tmp_path / "repo"
@@ -1039,16 +1063,18 @@ class _CreateSvc:
     def close(self): pass
 
     def create_issue(self, project, summary, *, dry_run=False, from_job=None,
-                     check_duplicates=True, **kw):
+                     check_duplicates=True, custom_fields=None, expected_plan="", **kw):
         from jwu.core.jira import build_create_fields
         if from_job is not None:
             kw["description"] = f"черновик из работы #{from_job}"
         fields = build_create_fields(project, summary, **kw)
-        check = {"ok": not self.problems, "problems": list(self.problems),
+        check = {"ok": not self.problems, "problems": list(self.problems), "plan_id": "plan",
                  "project": project, "issue_types": ["Task"], "required": ["Summary"]}
         if dry_run or self.problems:
             return {"ok": False, "dry_run": dry_run, "fields": fields, "check": check,
                     "similar": list(self.similar) if check_duplicates else [], "issue": {}}
+        if expected_plan != "plan":
+            return {"ok": False, "check": {"problems": ["preview changed"]}}
         if self.error is not None:
             raise self.error
         self.created.append(fields)
@@ -1085,7 +1111,7 @@ def test_issue_create_with_yes_creates_and_returns_key(monkeypatch, tmp_path):
     body = tmp_path / "task.md"
     body.write_text("Шаги:\n# открыть\n# нажать", encoding="utf-8")
     res = runner.invoke(cli.app, ["issue", "create", "-p", "PROJ", "-s", "Падает экспорт",
-                                  "-F", str(body), "--type", "Bug", "--label", "urgent",
+                                  "-F", str(body), "--type", "Bug", "--label", "urgent", "--expected-plan", "plan",
                                   "--yes", "--json"])
     assert res.exit_code == 0
     payload = json.loads(res.stdout)
@@ -1099,7 +1125,7 @@ def test_issue_create_with_yes_creates_and_returns_key(monkeypatch, tmp_path):
 def test_issue_create_reads_description_from_stdin(monkeypatch):
     svc = _patch_create_svc(monkeypatch, _CreateSvc())
     res = runner.invoke(cli.app, ["issue", "create", "-p", "PROJ", "-s", "тема",
-                                  "-F", "-", "--yes", "--json"], input="из stdin\nвторая строка")
+                                  "-F", "-", "--yes", "--expected-plan", "plan", "--json"], input="из stdin\nвторая строка")
     assert res.exit_code == 0
     assert svc.created[0]["description"] == "из stdin\nвторая строка"
 
@@ -1131,7 +1157,7 @@ def test_issue_create_reports_jira_error(monkeypatch):
     _patch_create_svc(monkeypatch, _CreateSvc(
         error=JiraError("400: summary: Summary слишком длинный", 400)))
     res = runner.invoke(cli.app, ["issue", "create", "-p", "PROJ", "-s", "тема",
-                                  "--yes", "--json"])
+                                  "--yes", "--expected-plan", "plan", "--json"])
     assert res.exit_code == 1
     assert "Summary слишком длинный" in json.loads(res.stdout)["error"]
 
@@ -1234,7 +1260,7 @@ def test_issue_create_from_job_builds_description(monkeypatch):
     """--from-job собирает описание из лога работы; со своим текстом не сочетается."""
     svc = _patch_create_svc(monkeypatch, _CreateSvc())
     res = runner.invoke(cli.app, ["issue", "create", "-p", "PROJ", "-s", "тема",
-                                  "--from-job", "7", "--yes", "--json"])
+                                  "--from-job", "7", "--yes", "--expected-plan", "plan", "--json"])
     assert res.exit_code == 0
     assert svc.created[0]["description"] == "черновик из работы #7"
 

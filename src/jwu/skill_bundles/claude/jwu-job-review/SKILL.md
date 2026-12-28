@@ -85,15 +85,15 @@ description: Use when the user wants to run a code review of current changes ins
       - из метаданных PR (`target_branch`), если PR есть;
       - иначе из ROADMAP/конвенции проекта (обычно `develop`/`main`/`release-X.Y`);
       - если непонятно — **спроси пользователя**, не угадывай.
-   2. Обнови ссылку на ремоут: `git fetch origin <TARGET>` (на ошибке — сообщи, не вались).
+   2. При разрешённом обновлении проверь origin и цель, затем `jwu_git fetch origin <TARGET>`. При ошибке обозначь ограничение.
    3. Возьми **всё, что отличает рабочее дерево от `origin/<TARGET>`**:
       ```bash
-      git diff origin/<TARGET>                # дерево + индекс vs target (committed+staged+unstaged)
-      git status --short                       # untracked отдельно (строки `??`)
+      jwu_git diff origin/<TARGET>             # дерево + индекс vs target (committed+staged+unstaged)
+      jwu_git status --short                   # untracked отдельно (строки `??`)
       ```
       В промпт ревьюверу клади обе части. Untracked-файлы тоже важны — новые модули,
-      миграции, конфиги легко проворонить, если смотреть только `git diff`.
-   4. Если изменений вообще нет (`git diff origin/<TARGET>` пустой и untracked нет) —
+      миграции, конфиги легко проворонить, если смотреть только `jwu_git diff`.
+   4. Если изменений вообще нет (`jwu_git diff origin/<TARGET>` пустой и untracked нет) —
       сообщи пользователю «ревьюить нечего» и **не запускай** субагента.
    5. Большой дифф можно резать по файлам/чанкам, но в промпт должен пойти **весь**
       дифф (включая untracked), чтобы покрыть пункты «миграции», «потеря правок из
@@ -123,11 +123,11 @@ description: Use when the user wants to run a code review of current changes ins
 
    ## Локальный diff (рабочее дерево vs origin/<TARGET>)
    ```diff
-   <вывод git diff origin/<TARGET>>
+   <вывод jwu_git diff origin/<TARGET>>
    ```
 
    ## Новые untracked-файлы
-   <git status --short, только строки `??`; если пусто — «нет»>
+   <jwu_git status --short, только строки `??`; если пусто — «нет»>
    ```
 
    Обязательно подставь ключ задачи в «## Задача из Jira» — это критично для пункта

@@ -9,7 +9,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Callable, Optional, Protocol
 
 if TYPE_CHECKING:
@@ -121,10 +122,23 @@ def factories() -> dict[str, Factory]:
     return out
 
 
+def restricted_config(cfg, slots):
+    """Передать адаптеру только чтение перечисленных секретов."""
+    if cfg is None or not hasattr(cfg, "secrets"):
+        return cfg
+
+    def read(slot, **kw):
+        if slot not in slots:
+            raise ValueError("Секрет не относится к операции аддона")
+        return cfg.secrets.get(slot, **kw)
+
+    return replace(cfg, secrets=SimpleNamespace(get=read))
+
+
 def factory(name: str, cfg: "Config") -> Callable[[], Optional[ChatSource]]:
     """Ленивый конструктор источника ``name`` по конфигу: сеть нужна не каждой кнопке.
 
     Адаптера нет (аддон не стоит или выключен) — фабрика вернёт None, как «не настроен».
     """
     make = factories().get(name)
-    return (lambda: make(cfg)) if make else (lambda: None)
+    return (lambda: make(restricted_config(cfg, (name + ".token",)))) if make else (lambda: None)

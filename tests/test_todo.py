@@ -1,11 +1,10 @@
-"""Доска /jwu-todo, раздача по сессиям, живые сессии, инструкции, порты."""
+"""Доска /jwu-todo, атомарный выбор, инструкции, порты."""
 
 import json
-import os
 
 import pytest
 
-from jwu.core import guides, jobspace, todo
+from jwu.core import guides, jobspace, local_ops, syncstate, todo
 from jwu.core.models import PR, BuildStatus, Issue, Reviewer
 from jwu.core.store import Store
 
@@ -42,6 +41,173 @@ def _seed(store):
     store.save_pr_snapshot(run, _pr(3, "AB-7: ждёт", ), ["mine"])
     store.save_pr_snapshot(run, _pr(9, "B-1: чужой", author="alice"), ["review"])
     store.finish_sync_run(run, {"tasks:mine": 7, "prs:mine": 3, "prs:review": 1})
+    syncstate.record(store, store.workspace_id)
+
+
+@pytest.mark.parametrize("status", ["active", "paused", "done", "cancelled"])
+def test_manual_and_todo_respect_cycles(store, status):
+    _seed(store)
+    ws = store.workspace_id
+    def row():
+        return next(i for i in todo.build(store, ws, "me").items if i.key == "AB-3")
+    old = row()
+    first, _, _ = local_ops.start_job(store, task_key=old.key)
+    if status != "active":
+        store.set_job_status(first.id, status)
+    assert not todo.take(store, ws, "me", **select(old))["taken"]
+    result = todo.take(store, ws, "me", **select(row()))
+    if status in ("active", "paused"):
+        assert result["skipped"][0]["job_id"] == first.id
+        with pytest.raises(ValueError, match="продолжить"):
+            local_ops.start_job(store, task_key=old.key)
+    else:
+        assert result["taken"][0]["job_id"] != first.id
+
+
+def test_take_only_fresh_selection(store):
+    _seed(store)
+    ws = store.workspace_id
+    rows = {i.key: i for i in todo.build(store, ws, "me").items}
+    todo.mark_dirty(store, issue="AB-3")
+    assert todo.take(store, ws, "me", **select(rows["AB-3"]))["skipped"][0]["action"] == "refresh"
+    assert todo.take(store, ws, "me", **select(rows["AB-5"]))["taken"]
+    syncstate.record(store, ws, failed=["mine"])
+    assert todo.take(store, ws, "me", **select(rows["AB-6"]))["skipped"][0]["action"] == "refresh"
+
+
+def test_take_requires_new_selection_after_next_snapshot(store):
+    _seed(store)
+    ws = store.workspace_id
+    old = todo.build(store, ws, "me").items[0]
+    syncstate.record(store, ws)
+    assert not todo.take(store, ws, "me", **select(old))["taken"]
+    assert not store.list_jobs()
+
+
+@pytest.mark.parametrize("change_head", [False, True])
+def test_worker_during_daemon_sync_checks_exact_issue_and_pr(store, monkeypatch, change_head):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from jwu.core import daemon
+    from jwu.core.service import Service
+    _seed(store)
+    monkeypatch.setattr(daemon, "pass_in_progress", lambda s: "running")
+    ws = store.workspace_id
+    item = next(i for i in todo.build(store, ws, "me", session="S").items if i.key == "P/r#1")
+    calls = []
+    def refresh(entries):
+        calls.extend(entries)
+        if change_head:
+            pr = next(p for p in store.latest_prs() if p.id == 1)
+            pr.latest_commit = "b" * 40
+            store.save_pr_snapshot(store.start_sync_run(["point"]), pr, ["mine"])
+        return {"refreshed": ["AB-1", "P/r#1"], "failed": []}
+    monkeypatch.setattr(Service, "for_workspace", lambda *a, **kw: nullcontext(SimpleNamespace(refresh_points=refresh)))
+    result = todo.take(store, ws, "me", session="S", **select(item))
+    assert calls == [dict(kind="issue", key="AB-1"), dict(kind="pr", project="P", repo="r", id=1)]
+    assert bool(result["taken"]) != change_head
+    assert len(store.list_jobs()) == int(not change_head)
+
+
+def test_selected_issue_point_snapshot_wins_over_older_full_run(store, monkeypatch):
+    from contextlib import nullcontext
+    from jwu.core.service import Service
+    _seed(store)
+    ws = store.workspace_id
+    run = store.start_sync_run(["mine", "prs:mine"])
+    store.finish_sync_run(store.start_sync_run(["mentions"]), {"mentions": 1})
+    assert store.pending_board_sync()
+    issue = next(i for i in store.latest_issues() if i.key == "AB-4")
+    item = next(i for i in todo.build(store, ws, "me", session="S").items if i.key == issue.key)
+    with Store(store.path, ws) as db:
+        svc = Service.__new__(Service)
+        svc.store = db
+        svc.tasks_client = object()
+        def fetch(key):
+            assert key == issue.key
+            return issue.model_copy(update={"description": "fresh"})
+        svc.issue = fetch
+        monkeypatch.setattr(Service, "for_workspace", lambda *a, **kw: nullcontext(svc))
+        assert todo.take(store, ws, "me", session="S", **select(item))["taken"]
+    store.save_issue_snapshot(run, issue, ["mine"])
+    store.finish_sync_run(run, {"tasks:mine": 1})
+    assert store.latest_issues("mine")[0].description == "fresh"
+    assert not store.pending_board_sync()
+
+
+def test_github_selection_respects_owner_and_branch():
+    row = todo.Item(1, "todo", "r#42", "Issue", issue_key="r#42")
+    one = _pr(2, "Fix #42")
+    two = _pr(3, "Other")
+    two.source_branch = "fix/42-bug"
+    foreign = _pr(4, "Fix #42")
+    foreign.project = "elsewhere"
+    assert todo.attachments(row, [one, two, foreign], "P") == ["P/r#2", "P/r#3"]
+
+
+def test_point_refresh_rejects_removed_reviewer(store, monkeypatch):
+    _seed(store)
+    ws = store.workspace_id
+    store.start_sync_run(["mine", "mentions"])
+    row = next(i for i in todo.build(store, ws, "rev").items if i.key == "P/r#9")
+    def refresh(db, board, rows):
+        pr = next(p for p in db.latest_prs() if p.id == 9)
+        pr.reviewers = []
+        db.save_pr_snapshot(db.start_sync_run(["point"]), pr, ["review"])
+        return True
+    monkeypatch.setattr(todo, "_refresh_selection", refresh)
+    assert not todo.take(store, ws, "rev", **select(row))["taken"]
+    assert not store.list_jobs()
+
+
+def test_resume_and_take_compete_for_one_cycle(store):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    _seed(store)
+    ws = store.workspace_id
+    old = store.create_job("AB-3", "first")
+    store.set_job_status(old.id, "cancelled")
+    token = store.get_job(old.id).lifecycle_token
+    shown = next(i for i in todo.build(store, ws, "me").items if i.key == old.task_key)
+    start = Barrier(2)
+    def compete(resume):
+        with Store(store.path, ws) as peer:
+            start.wait(timeout=10)
+            if resume:
+                try:
+                    peer.reopen_job(old.id, lifecycle_token=token)
+                except ValueError:
+                    return False
+                return True
+            return bool(todo.take(peer, ws, "me", **select(shown))["taken"])
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(compete, [False, True])) == [False, True]
+    assert len(store.list_jobs(status="active", task_key=old.task_key)) == 1
+
+
+def test_sibling_pr_blocks_take_and_changes_revision(store):
+    _seed(store)
+    ws = store.workspace_id
+    other = _pr(1, "AB-1: сосед")
+    other.repository = "other"
+    def show():
+        run = store.start_sync_run(["prs:mine"])
+        for pr in (_pr(1, "AB-1", conflicted=True), other):
+            store.save_pr_snapshot(run, pr, ["mine"])
+        store.finish_sync_run(run, {"prs:mine": 2})
+        return next(i for i in todo.build(store, ws, "me").items if i.key == "P/r#1")
+    old = show()
+    for field in ("latest_commit", "source_branch", "target_branch"):
+        setattr(other, field, "new")
+        current = show()
+        assert old.revision != current.revision
+        old = current
+    owner = store.create_job("", "other")
+    store.link_job_pr(owner.id, 1, "P", "other")
+    assert todo.take(store, ws, "me", **select(show()))["skipped"][0]["job_id"] == owner.id
+    with pytest.raises(ValueError, match="продолжить"):
+        local_ops.start_job(store, task_key="AB-1")
 
 
 def test_board_groups_and_order(store):
@@ -58,11 +224,53 @@ def test_board_groups_and_order(store):
     assert "| № | PR | Задача |" in md and "🟠 Critical" in md and "**Сессия:** S1" in md
 
 
-def test_take_is_bound_to_shown_numbers_and_exclusive(store):
+def select(item):
+    return {"keys": [item.key], "revisions": [item.revision]}
+
+
+def test_two_connections_compete_after_reading_same_action(store, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    _seed(store)
+    ws = store.workspace_id
+    item = todo.build(store, ws, "me").items[0]
+    barrier = Barrier(2)
+    build = todo.build
+
+    def together(*args, **kwargs):
+        snapshot = build(*args, **kwargs)
+        barrier.wait(timeout=10)
+        return snapshot
+
+    def take(name):
+        with Store(store.path, ws) as peer:
+            return todo.take(peer, ws, "me", session=name, shown_by="", **select(item))
+
+    monkeypatch.setattr(todo, "build", together)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        replies = list(pool.map(take, ("A", "B")))
+    assert sorted(len(r["taken"]) for r in replies) == [0, 1]
+    assert len(store.list_jobs()) == 1
+
+
+def test_same_key_in_two_workspaces_needs_own_revision(store):
+    _seed(store)
+    first = todo.build(store, store.workspace_id, "me").items[0]
+    store.use_workspace(store.create_workspace("another", name="Another").id)
+    _seed(store)
+    second = todo.build(store, store.workspace_id, "me").items[0]
+    assert (first.n, first.key) == (second.n, second.key)
+    assert not todo.take(store, store.workspace_id, "me", **select(first))["taken"]
+    assert not store.list_jobs()
+    assert todo.take(store, store.workspace_id, "me", **select(second))["taken"]
+
+
+def test_take_is_bound_to_shown_action_and_exclusive(store):
     _seed(store)
     board = todo.build(store, store.workspace_id, "me", session="S1")
-    n_conflict = next(i.n for i in board.items if i.key == "P/r#1")
-    res = todo.take(store, store.workspace_id, "me", numbers=[n_conflict], session="S1")
+    conflict = next(i for i in board.items if i.key == "P/r#1")
+    res = todo.take(store, store.workspace_id, "me", **select(conflict), session="S1")
     assert [t["key"] for t in res["taken"]] == ["P/r#1"]
     job = store.get_job(res["taken"][0]["job_id"])
     assert job.task_key == "AB-1" and job.title == "Конфликт и красная сборка PR #1"
@@ -71,31 +279,118 @@ def test_take_is_bound_to_shown_numbers_and_exclusive(store):
     board2 = todo.build(store, store.workspace_id, "me", session="S2")
     taken = next(i for i in board2.items if i.key == "P/r#1")
     assert taken.taken["session"] == "S1"
-    res2 = todo.take(store, store.workspace_id, "me", group="simple", session="S2")
+    res2 = todo.take(store, store.workspace_id, "me", group="simple", session="S2", **select(taken))
     assert res2["taken"] == []
-    # неизвестный номер — пропуск с причиной
-    res3 = todo.take(store, store.workspace_id, "me", numbers=[99], session="S2")
-    assert res3["skipped"][0]["reason"].startswith("нет такого номера")
+    with pytest.raises(ValueError):
+        todo.take(store, store.workspace_id, "me", numbers=[99], session="S2")
 
 
-def test_sessions_alive_and_release(store):
+def test_board_no_session_registry_and_one_read_per_pr_view(store, monkeypatch):
     _seed(store)
-    todo.build(store, store.workspace_id, "me", session="Dead")
-    todo.take(store, store.workspace_id, "me", numbers=[1], session="Dead")
-    todo.heartbeat(store, "Alive", pid=os.getpid(), cwd="/x")
-    todo.heartbeat(store, "Dead", pid=999999, cwd="/y")
-    seen = todo.sessions(store)
-    assert seen["Alive"]["alive"] and not seen["Dead"]["alive"]
-    released = todo.release(store, "Dead")
-    assert len(released) == 1 and store.get_job(released[0]).status == "paused"
-    board = todo.build(store, store.workspace_id, "me", session="Alive")
-    assert next(i for i in board.items if i.key == "P/r#1").taken is None
+    store.set_meta("session:legacy", '{"cwd":"/private/path"}')
+    calls = []
+    latest = store.latest_prs
+
+    def count(view=None):
+        calls.append(view)
+        return latest(view)
+
+    monkeypatch.setattr(store, "latest_prs", count)
+    board = todo.build(store, store.workspace_id, "me")
+    assert calls == [None, "mine", "review"]
+    assert "sessions" not in board.to_dict() and "/private/path" not in json.dumps(board.to_dict())
+    assert store.meta_items("session:") == {"session:legacy": '{"cwd":"/private/path"}'}
+    assert not store.get_workspace_meta("todo:board:-")
 
 
-def test_random_session_name_avoids_taken():
-    name = todo.random_session_name()
-    assert "-" in name and name[0].isupper()
-    assert todo.random_session_name({name}) != name or True
+@pytest.mark.parametrize("changed", ["action", "head"])
+def test_take_rejects_changed_action_or_head(store, changed):
+    _seed(store)
+    ws = store.workspace_id
+    item = next(i for i in todo.build(store, ws, "me", session="S").items if i.key == "P/r#1")
+    run = store.start_sync_run(["prs:mine"])
+    pr = _pr(1, "AB-1: конфликт", conflicted=changed != "action", failed=True, needs_work=changed == "action")
+    if changed == "head":
+        pr.latest_commit = "a" * 40
+    store.save_pr_snapshot(run, pr, ["mine"])
+    store.finish_sync_run(run, {"prs:mine": 1})
+    result = todo.take(store, ws, "me", **select(item), session="S")
+    assert not result["taken"] and "заново" in result["skipped"][0]["reason"]
+    assert not store.list_jobs()
+
+
+def test_take_rejects_replaced_snapshot_via_cli(store, monkeypatch):
+    from typer.testing import CliRunner
+    from jwu.cli import main as cli
+
+    _seed(store)
+    monkeypatch.setattr(cli, "_store", lambda: Store(store.path))
+    runner = CliRunner()
+    opts = ["--session", "S", "--no-refresh", "--json"]
+    response = runner.invoke(cli.app, ["todo", *opts])
+    item = next(i for i in json.loads(response.stdout)["items"] if i["key"] == "AB-4")
+    args = ["todo", str(item["n"]), *opts, "--key", item["key"], "--revision"]
+    assert runner.invoke(cli.app, args[:-1]).exit_code == 2
+    assert runner.invoke(cli.app, args[:-3]).exit_code == 2
+    assert not store.list_jobs()
+    assert not json.loads(runner.invoke(cli.app, [*args, "stale"]).stdout)["taken"]
+    assert json.loads(runner.invoke(cli.app, [*args, item["revision"]]).stdout)["taken"]
+
+
+def test_take_checks_for_concurrent_sync_after_build(store, monkeypatch):
+    _seed(store)
+    ws = store.workspace_id
+    shown = todo.build(store, ws, "me", session="S")
+    build = todo.build
+
+    def race(*args, **kw):
+        board = build(*args, **kw)
+        with Store(store.path) as other:
+            run = other.start_sync_run(["prs:mine"])
+            other.finish_sync_run(run, {"prs:mine": 0})
+        return board
+
+    monkeypatch.setattr(todo, "build", race)
+    result = todo.take(store, ws, "me", **select(shown.items[0]), session="S")
+    assert result["skipped"] and not result["taken"] and not store.list_jobs()
+
+
+def test_old_session_cannot_pause_reopened_job_or_fake_ownership(store):
+    _seed(store)
+    ws = store.workspace_id
+    board = todo.build(store, ws, "me", session="S")
+    item = next(i for i in board.items if i.key == "AB-4")
+    jid = todo.take(store, ws, "me", **select(item), session="S")["taken"][0]["job_id"]
+    original = store.get_job(jid)
+    store.set_job_status(jid, "paused", lifecycle_token=original.lifecycle_token)
+    store.reopen_job(jid, lifecycle_token=store.get_job(jid).lifecycle_token)
+    store.add_job_record(jid, "Взято сессией «S»")
+    assert not store.get_job(jid).assigned_session
+    assert store.get_job(jid).status == "active"
+    with pytest.raises(ValueError, match="устарел"):
+        store.set_job_status(jid, "cancelled", lifecycle_token=original.lifecycle_token)
+    store.set_job_status(jid, "paused")
+    store.create_job("AB-4")
+    with pytest.raises(ValueError, match="активная работа"):
+        store.reopen_job(jid, lifecycle_token=store.get_job(jid).lifecycle_token)
+
+
+def test_reservation_and_close_exclude_each_other(store, tmp_path):
+    job = store.create_job("AB-1")
+    args = (job.id, job.uid, str(tmp_path / "copy"), str(tmp_path / "repo"), "topic")
+    store.reserve_job_worktree(*args)
+    with Store(store.path) as peer:
+        with pytest.raises(ValueError, match="резервацию"):
+            peer.close_job(job.id, summary="must roll back", lifecycle_token=job.lifecycle_token)
+        assert peer.get_job(job.id) == job
+        other = peer.create_job("AB-2")
+        peer.close_job(other.id, lifecycle_token=other.lifecycle_token)
+    with pytest.raises(ValueError, match="завершённой"):
+        store.add_job_resource(other.id, "port", "1234")
+    with pytest.raises(ValueError, match="завершённой"):
+        store.reserve_job_worktree(other.id, other.uid, *args[2:])
+
+
 
 
 def test_guides_workspace_overrides_global(store):
@@ -141,6 +436,8 @@ def test_silent_sync_defers_notifications_to_next_normal(store):
     sent = []
 
     class Sender:
+        chat_id, token = "42", "fixture"
+
         def send(self, text, **kw):
             sent.append(text)
             return [1]
@@ -171,7 +468,7 @@ def test_two_prs_for_one_task_are_flagged_and_linked(store):
     board = todo.build(store, store.workspace_id, "me", session="S")
     item = next(i for i in board.items if i.key == "P/r#1")
     assert any("ещё PR по задаче: other#4" in p for p in item.problems)
-    res = todo.take(store, store.workspace_id, "me", numbers=[item.n], session="S")
+    res = todo.take(store, store.workspace_id, "me", **select(item), session="S")
     job = store.get_job(res["taken"][0]["job_id"])
     assert {(p.repo, p.pr_id) for p in job.prs} == {("r", 1), ("other", 4)}
 
@@ -185,14 +482,16 @@ def test_addon_board_group_first_taken_by_addon_and_hides_its_jobs(store, monkey
     made = []
 
     def take(st, key, session):
-        job = st.create_job("", f"🔸 {key}")
+        from jwu.addon_api import assign_locked
+        job = assign_locked(st, key, session, f"🔸 {key}")
         made.append((key, session))
-        return job.id
+        return {"job_id": job.id, "created": True}
 
     mod = types.ModuleType("fake")
+    mod.JWU_API = 4
     mod.board_groups = lambda: [{"group": "asks", "title": "🔸 Вопросы",
                                  "items": lambda st, wid, login: [{"key": "В1", "title": "почему падает", "problems": ["ivan"]}],
-                                 "take": take, "hide_job": lambda job: job.title.startswith("🔸")}]
+                                 "take_locked": take, "hide_job": lambda job: job.title.startswith("🔸")}]
     monkeypatch.setattr(addons, "_entry_points", lambda: [types.SimpleNamespace(
         name="fake", dist=types.SimpleNamespace(version="1"), load=lambda: mod)])
     monkeypatch.setattr(addons, "_cache", None)
@@ -202,7 +501,7 @@ def test_addon_board_group_first_taken_by_addon_and_hides_its_jobs(store, monkey
         item = board.items[0]
         assert (item.group, item.key, item.problems) == ("asks", "В1", ["ivan"])
         assert "### 🔸 Вопросы · 1" in todo.render_md(board)
-        res = todo.take(store, store.workspace_id, "me", numbers=[item.n], session="S1")
+        res = todo.take(store, store.workspace_id, "me", **select(item), session="S1")
         assert res["taken"][0]["group"] == "asks" and made == [("В1", "S1")]
         board = todo.build(store, store.workspace_id, "me", session="S1")
         assert not any(i.group == "close" for i in board.items)       # служебная работа аддона — не «закрыть»
@@ -227,17 +526,16 @@ def test_board_move_reply_close_groups(store):
     assert groups["move"].key == "P/r#8" and "перевести задачу в тестирование" in groups["move"].problems[-1]
     assert groups["reply"].issue_key == "AB-9" and "Петя" in groups["reply"].problems[0]
     assert groups["close"].key == f"#{gone.id}"
-    res = todo.take(store, store.workspace_id, "me", numbers=[groups["close"].n], session="S")
+    res = todo.take(store, store.workspace_id, "me", **select(groups["close"]), session="S")
     assert res["taken"] == [] and "jwu-close-job" in res["skipped"][0]["reason"]
 
 
-def test_render_shows_only_live_sessions():
+def test_render_has_no_session_registry():
     from jwu.core.todo import Board, render_md
 
-    board = Board(items=[], synced_ago="сейчас", session="A",
-                  sessions={"A": {"alive": True}, "B": {"alive": True}, "Z": {"alive": False, "seen_ago": "15 ч"}})
+    board = Board(items=[], synced_ago="сейчас", session="A")
     text = render_md(board)
-    assert "🟢 A (эта) · 🟢 B" in text
+    assert "Сессии:" not in text
     assert "Z" not in text and "молчит" not in text and "освободи" not in text
 
 
@@ -259,6 +557,36 @@ def test_approved_pr_unknown_conflict_not_in_move(store):
     assert [i for i in board.items if i.group == "move" and i.pr and i.pr["id"] == 9] == []
 
 
+@pytest.mark.parametrize("field", ["ci_unavailable", "queue_unavailable"])
+def test_unknown_ci_never_suggests_build_or_move(store, field):
+    ws = store.workspace_id
+    for required in ("*", "-"):
+        store.set_workspace_settings(ws, {todo.BUILD_REQUIRED_SETTING: required})
+        for head in ("old", "new"):
+            run = store.start_sync_run(["prs:mine"])
+            pr = _approved_pr(1, latest_commit=head, **{field: True})
+            store.save_pr_snapshot(run, pr, ["mine"])
+            store.finish_sync_run(run, {"prs:mine": 1})
+            assert "недоступ" in todo.build_cell(pr, True)
+            assert not any(i.group in ("build", "move") for i in todo.build(store, ws, "me").items)
+        run = store.start_sync_run(["prs:mine"])
+        store.save_pr_snapshot(run, _approved_pr(1, latest_commit="new"), ["mine"])
+        store.finish_sync_run(run, {"prs:mine": 1})
+        assert [i.group for i in todo.build(store, ws, "me").items] == ["build" if required == "*" else "move"]
+
+
+def test_unavailable_pr_list_suppresses_stale_build_and_move(store):
+    from jwu.core import syncstate
+
+    run = store.start_sync_run(["prs:mine"])
+    store.save_pr_snapshot(run, _approved_pr(1), ["mine"])
+    store.finish_sync_run(run, {"prs:mine": 1})
+    syncstate.record(store, store.workspace_id, failed=["prs:mine"])
+    for required in ("*", "-"):
+        store.set_workspace_settings(store.workspace_id, {todo.BUILD_REQUIRED_SETTING: required})
+        assert not any(i.group in ("build", "move") for i in todo.build(store, store.workspace_id, "me").items)
+
+
 def test_board_build_gate_like_conflict(store):
     """Где CI присылает сборки, без зелёной на последнем коммите PR не «двигают»:
     нет и не в очереди — «🧪 Запустить сборку»; в очереди или идёт — «двигать», но «дождаться»."""
@@ -273,6 +601,7 @@ def test_board_build_gate_like_conflict(store):
     store.save_pr_snapshot(run, _approved_pr(4, builds=running), ["mine"])        # идёт
     store.save_pr_snapshot(run, _approved_pr(5, repo="nobuilds"), ["mine"])       # CI статусы не шлёт
     store.finish_sync_run(run, {"tasks:mine": 5, "prs:mine": 5})
+    syncstate.record(store, store.workspace_id)
     board = todo.build(store, store.workspace_id, "me", session="S")
     by_pr = {i.pr["id"]: i for i in board.items if i.pr}
     assert by_pr[1].group == "move" and "сборка: ✓ зелёная" in by_pr[1].problems
@@ -283,7 +612,7 @@ def test_board_build_gate_like_conflict(store):
     assert by_pr[5].group == "move" and "CI сборку не сообщает" in by_pr[5].problems[-1]
     md = todo.render_md(board)
     assert todo.GROUP_TITLES["build"] in md and "| Сборка |" in md and "⏳ в очереди" in md
-    res = todo.take(store, store.workspace_id, "me", numbers=[by_pr[2].n], session="S")
+    res = todo.take(store, store.workspace_id, "me", **select(by_pr[2]), session="S")
     assert store.get_job(res["taken"][0]["job_id"]).title.startswith("Запустить сборку PR #2")
 
 
@@ -317,12 +646,12 @@ def test_configured_review_check_gates_build_on_current_head(store):
     }
     assert "нейроревью не пройдено" in by_pr[1].problems
     assert "Ожидает нейроревью" in todo.render_md(board)
-    result = todo.take(store, store.workspace_id, "me", numbers=[by_pr[2].n], session="S")
+    result = todo.take(store, store.workspace_id, "me", **select(by_pr[2]), session="S")
     assert not result["taken"] and result["skipped"]
-    store.set_workspace_meta(todo._shown_meta("old"), json.dumps([
+    store.set_workspace_meta("todo:board:old", json.dumps([
         {"n": 1, "key": by_pr[1].key, "group": "build"},
     ]))
-    result = todo.take(store, store.workspace_id, "me", numbers=[1], session="old")
+    result = todo.take(store, store.workspace_id, "me", keys=[by_pr[1].key], revisions=["old"], session="old")
     assert not result["taken"] and "нейроревью не пройдено" in result["skipped"][0]["reason"]
 
 
@@ -431,7 +760,7 @@ def test_take_starts_new_review_fix_cycle_after_close(store):
         board = todo.build(store, store.workspace_id, "me", session=session)
         item = next(i for i in board.items if i.key == key)
         assert item.group == "fixes" and item.taken is None
-        result = todo.take(store, store.workspace_id, "me", numbers=[item.n], session=session, keys=[key])
+        result = todo.take(store, store.workspace_id, "me", **select(item), session=session)
         assert not result["skipped"]
         return result["taken"][0]["job_id"]
 
@@ -452,24 +781,22 @@ def test_take_resolves_by_shown_board_not_rebuilt(store):
     n = {i.key: i.n for i in shown.items}
     assert n["AB-3"] < n["P/r#2"]                       # обе в «правках», AB-3 выше
     # взяли AB-3 для воркера — взятое уезжает вниз группы, свежая доска поменяла бы номера местами
-    res = todo.take(store, store.workspace_id, "me", numbers=[n["AB-3"]], session="Worker-A", shown_by="Orc",
-                    keys=["AB-3"])
+    rows = {i.key: i for i in shown.items}
+    res = todo.take(store, store.workspace_id, "me", **select(rows["AB-3"]), session="Worker-A", shown_by="Orc")
     assert [t["key"] for t in res["taken"]] == ["AB-3"]
     # следующее взятие по тому же показу: номер P/r#2 — это P/r#2, а не AB-3
-    res = todo.take(store, store.workspace_id, "me", numbers=[n["P/r#2"]], session="Orc")
+    res = todo.take(store, store.workspace_id, "me", **select(rows["P/r#2"]), session="Orc")
     assert [t["key"] for t in res["taken"]] == ["P/r#2"]
     # работа по пункту закрыта, пункт снова свободен — номер всё равно значит показанное
     store.set_job_status(res["taken"][0]["job_id"], "done")
-    res = todo.take(store, store.workspace_id, "me", numbers=[n["AB-5"]], session="Worker-B", shown_by="Orc",
-                    keys=["AB-5"])
+    res = todo.take(store, store.workspace_id, "me", **select(rows["AB-5"]), session="Worker-B", shown_by="Orc")
     assert [t["key"] for t in res["taken"]] == ["AB-5"]
     # ожидаемый ключ разошёлся с показанным — отказ, ничего не взято
     res = todo.take(store, store.workspace_id, "me", numbers=[n["AB-6"]], session="Worker-C", shown_by="Orc",
-                    keys=["AB-999"])
+                    keys=["AB-999"], revisions=[rows["AB-6"].revision])
     assert res["taken"] == [] and "покажи доску заново" in res["skipped"][0]["reason"]
     # взятие не перезаписало показанную доску
-    rows = json.loads(store.get_workspace_meta("todo:board:Orc"))
-    assert [r["key"] for r in rows] == [i.key for i in shown.items]
+    assert store.get_workspace_meta("todo:board:Orc") is None
     with pytest.raises(ValueError):
         todo.take(store, store.workspace_id, "me", numbers=[1, 2], session="X", keys=["AB-1"])
 
@@ -478,8 +805,8 @@ def test_review_job_not_closed_as_gone_task(store):
     """Работа ревью чужого PR: задача не моя — это не повод «закрыть работу»."""
     _seed(store)
     board = todo.build(store, store.workspace_id, "me", session="S")
-    n = next(i.n for i in board.items if i.key == "P/r#9")
-    job_id = todo.take(store, store.workspace_id, "me", numbers=[n], session="S")["taken"][0]["job_id"]
+    item = next(i for i in board.items if i.key == "P/r#9")
+    job_id = todo.take(store, store.workspace_id, "me", **select(item), session="S")["taken"][0]["job_id"]
     board = todo.build(store, store.workspace_id, "me", session="S")
     assert not [i for i in board.items if i.group == "close"]
     # PR смержили — ревью больше не нужно
@@ -550,11 +877,13 @@ def test_point_refresh_after_jwu_action(store, monkeypatch):
 
 def test_fresh_marker_shown_until_next_sync(store):
     _seed(store)
-    store.set_meta("daemon:last_pass", "2026-11-03T05:00:00+00:00")
+    store.set_workspace_meta("sync:state", json.dumps({"success": "2026-11-03T05:00:00+00:00"}))
     store.set_workspace_meta(todo.FRESH_META, json.dumps({"AB-5": "2026-11-03T06:00:00+00:00"}))
     item = next(i for i in todo.build(store, store.workspace_id, "me").items if i.key == "AB-5")
     assert item.fresh and "обновлено jwu" in todo.render_md(todo.build(store, store.workspace_id, "me"))
-    store.set_meta("daemon:last_pass", "2026-11-03T07:00:00+00:00")             # синк прошёл позже
+    store.set_meta("daemon:last_pass", "2026-11-03T07:00:00+00:00")
+    assert next(i for i in todo.build(store, store.workspace_id, "me").items if i.key == "AB-5").fresh
+    store.set_workspace_meta("sync:state", json.dumps({"success": "2026-11-03T07:00:00+00:00"}))
     item = next(i for i in todo.build(store, store.workspace_id, "me").items if i.key == "AB-5")
     assert item.fresh == ""
 
@@ -586,13 +915,14 @@ def test_mention_merged_into_task_item_and_goal(store):
         Mention(task_key="AB-16", comment_id="9", author="QA", text="[~me] не работает", created="2026-11-05T05:00:00+00:00"),
         Mention(task_key="AB-99", comment_id="7", author="PM", text="[~me] глянь", created="2026-11-05T05:00:00+00:00",
                 summary="Чужая")])
+    syncstate.record(store, store.workspace_id)
     board = todo.build(store, store.workspace_id, "me", session="A")
     rows = [(i.group, i.key) for i in board.items]
     assert rows.count(("todo", "AB-16")) == 1 and ("reply", "AB-16 ↩") not in rows
     assert ("reply", "AB-99 ↩") in rows                                  # задачи нет на доске — своя строка
     item = next(i for i in board.items if i.key == "AB-16")
     assert item.reply.startswith("QA:") and "↩ QA" in todo.render_md(board)
-    res = todo.take(store, store.workspace_id, "me", numbers=[item.n], session="A", keys=["AB-16"])
+    res = todo.take(store, store.workspace_id, "me", **select(item), session="A")
     assert res["taken"][0]["goal"] == "Разбор возврата QA"
 
 
@@ -606,8 +936,9 @@ def test_taken_via_other_item_and_asked_number(store):
     shown = todo.build(store, store.workspace_id, "me", session="A")
     n = {i.key: i.n for i in shown.items}
     # пока смотрели, доска поменялась: AB-3 взяли и он уехал вниз «правок» — P/r#5 на свежей доске выше
-    todo.take(store, store.workspace_id, "me", numbers=[n["AB-3"]], session="Other", shown_by="A")
-    res = todo.take(store, store.workspace_id, "me", numbers=[n["P/r#5"]], session="A", keys=["P/r#5"])
+    rows = {i.key: i for i in shown.items}
+    todo.take(store, store.workspace_id, "me", **select(rows["AB-3"]), session="Other", shown_by="A")
+    res = todo.take(store, store.workspace_id, "me", numbers=[n["P/r#5"]], session="A", **select(rows["P/r#5"]))
     assert res["taken"][0]["n"] == n["P/r#5"]
     fresh = todo.build(store, store.workspace_id, "me", session="B")
     first = next(i for i in fresh.items if i.key == "P/r#1")

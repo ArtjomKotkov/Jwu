@@ -54,6 +54,48 @@ def test_post_is_never_retried():
         client.close()
 
 
+@pytest.mark.parametrize("method,attempts", [("GET", 3), ("HEAD", 3), ("OPTIONS", 3),
+                                             ("POST", 1), ("PUT", 1), ("DELETE", 1)])
+def test_connect_attempts_have_one_budget(method, attempts):
+    import httpcore
+    from types import SimpleNamespace
+
+    calls = []
+
+    def fail(*args, **kwargs):
+        calls.append(kwargs["timeout"])
+        raise httpcore.ConnectTimeout("offline")
+
+    with jhttp.new_client(retries=2, sleep=lambda _: None) as c:
+        c._transport._pool._network_backend = SimpleNamespace(connect_tcp=fail, sleep=lambda _: None)
+        with pytest.raises(httpx.ConnectTimeout):
+            c.request(method, "https://fixture.invalid")
+    assert len(calls) == attempts
+
+
+def test_connect_deadline_checked_before_every_attempt(monkeypatch):
+    import httpcore
+    from types import SimpleNamespace
+    now = [0.0]
+    calls = []
+
+    def fail(*args, **kwargs):
+        calls.append(kwargs["timeout"])
+        now[0] += kwargs["timeout"]
+        raise httpcore.ConnectTimeout("offline")
+
+    def advance(seconds):
+        now[0] += seconds
+
+    monkeypatch.setattr(jhttp, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setenv("JWU_HTTP_CONNECT_TIMEOUT", "5")
+    with jhttp.new_client(timeout=30, retries=2, sleep=advance) as c:
+        c._transport._pool._network_backend = SimpleNamespace(connect_tcp=fail, sleep=advance)
+        with jhttp.deadline(6, "test"), pytest.raises(jhttp.DeadlineExceeded):
+            c.get("https://fixture.invalid")
+    assert calls == [5] and now[0] == 5.5
+
+
 def test_env_controls_timeout_and_retries(monkeypatch):
     monkeypatch.setenv("JWU_HTTP_TIMEOUT", "7.5")
     monkeypatch.setenv("JWU_HTTP_RETRIES", "0")

@@ -86,6 +86,21 @@ def apply(c, plan, **change):
                       expected_plan=plan['plan_id'], approval='commit_and_push')
 
 
+def test_policy_on_push_server_blocks_before_commit(case, monkeypatch):
+    monkeypatch.setattr(gitpolicy, "remote_server", lambda url: "git.example.test")
+    gitpolicy.save(case.s, gitpolicy.from_toml("""
+        [git]
+        default = "allow"
+        [[git.rule]]
+        server = "git.example.test"
+        branch = "review/one"
+        push = "deny"
+    """))
+    result = cp.execute(case.s, case.req, case.bb)
+    assert result["blocked"] == "deny" and not result["push_attempted"]
+    assert case.local() == case.parent and case.tip() == case.old
+
+
 def test_preview_and_apply(case):
     c = case
     index = Path(git('rev-parse', '--absolute-git-dir', cwd=c.wt).strip())/'index'
@@ -105,6 +120,87 @@ def test_preview_and_apply(case):
     assert git('rev-parse', 'develop', cwd=c.remote).strip() == c.old
     assert not git('branch', '--list', 'job-local', cwd=c.remote)
     assert not apply(c, plan)['ok']
+
+
+def _chain(c, parent, count, label):
+    tree = git('rev-parse', f'{parent}^{{tree}}', cwd=c.wt).strip()
+    for i in range(count):
+        parent = git('commit-tree', tree, '-p', parent, '-m', f'{label} {i}', cwd=c.wt).strip()
+    return parent
+
+
+def _merge(c, *parents):
+    tree = git('rev-parse', 'HEAD^{tree}', cwd=c.wt).strip()
+    args = [arg for parent in parents for arg in ('-p', parent)]
+    sha = git('commit-tree', tree, *args, '-m', 'merge', cwd=c.wt).strip()
+    git('update-ref', 'HEAD', sha, cwd=c.wt)
+    return sha
+
+
+def _target(c, count=1):
+    target = _chain(c, c.old, count, 'target')
+    git('push', 'origin', f'{target}:refs/heads/develop', cwd=c.wt)
+    c.raw['toRef']['latestCommit'] = target
+    return target
+
+
+def test_large_target_merge_preview_and_push(case):
+    c = case
+    target = _target(c, 105)
+    merge = _merge(c, c.parent, target)
+    plan = preview(c)
+    assert plan['commits'] == [f'{c.parent} not published yet', f'{merge} merge']
+    assert plan['merged_target'] == dict(ref='refs/heads/develop', sha=target, count=105, merge_sha=merge)
+    assert apply(c, plan)['ok']
+    assert c.tip() == c.local()
+    assert git('rev-parse', 'develop', cwd=c.remote).strip() == target
+
+
+@pytest.mark.parametrize('kind', ['foreign', 'octopus', 'reversed', 'over_limit', 'fork', 'side_only'])
+def test_untrusted_merge_or_long_source_rejected(case, kind):
+    c = case
+    target = _target(c)
+    other = _chain(c, c.old, 1, 'other')
+    parents = [c.parent, target]
+    if kind == 'foreign':
+        parents[1] = other
+    elif kind == 'octopus':
+        parents.append(other)
+    elif kind == 'reversed':
+        parents.reverse()
+    elif kind == 'over_limit':
+        parents[0] = _chain(c, c.parent, 99, 'own')
+    elif kind == 'side_only':
+        # The published source is reachable only through the target side.
+        parents[0] = git('commit-tree', 'HEAD^{tree}', '-m', 'unrelated', cwd=c.wt).strip()
+    else:
+        repo = c.raw['toRef']['repository']
+        c.raw['toRef']['repository'] = dict(repo, id=42)
+    head = _merge(c, *parents)
+    result = cp.execute(c.s, c.req, c.bb)
+    assert not result['ok'] and not result['push_attempted']
+    assert c.local() == head and c.tip() == c.old
+
+
+@pytest.mark.parametrize('after_commit', [False, True])
+def test_target_moves_with_stale_bitbucket(case, monkeypatch, after_commit):
+    c = case
+    target = _target(c)
+    head = _merge(c, c.parent, target)
+    plan = preview(c)
+    moved = _chain(c, target, 1, 'later')
+    name = '_publish' if after_commit else '_commit'
+    original = getattr(cp, name)
+
+    def drift(*args, **kwargs):
+        git('push', 'origin', f'{moved}:refs/heads/develop', cwd=c.wt)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(cp, name, drift)
+    result = apply(c, plan)
+    assert not result['ok'] and not result['push_attempted'] and c.tip() == c.old
+    assert result['committed'] is after_commit
+    assert c.local() == (result['local_sha'] if after_commit else head)
 
 
 def test_approval_is_distinct_and_snapshot_is_exact(case):

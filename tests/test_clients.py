@@ -273,6 +273,7 @@ def test_jira_create_issue_shows_jira_errors_verbatim():
 
 @respx.mock
 def test_jira_create_meta_returns_project_block():
+    respx.get(f"{JIRA}/rest/api/2/issue/createmeta/PROJ/issuetypes").respond(404)
     respx.get(f"{JIRA}/rest/api/2/issue/createmeta").mock(
         return_value=httpx.Response(200, json=jira_createmeta_raw()))
     with JiraClient(JIRA, "tok") as jira:
@@ -283,6 +284,7 @@ def test_jira_create_meta_returns_project_block():
 
 @respx.mock
 def test_jira_create_meta_empty_for_unavailable_project():
+    respx.get(f"{JIRA}/rest/api/2/issue/createmeta/NOPE/issuetypes").respond(404)
     respx.get(f"{JIRA}/rest/api/2/issue/createmeta").mock(
         return_value=httpx.Response(200, json={"projects": []}))
     with JiraClient(JIRA, "tok") as jira:

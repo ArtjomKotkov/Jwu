@@ -32,6 +32,14 @@ REVIEWER_PREFIX = "review.reviewer."
 FILTER_SETTING = "review.filter_agent"
 
 
+def queue(svc, ws, *, prepare_directory=False, **filters):
+    items = svc.prs("review", with_conflicts=False, with_builds=False)
+    result = plan(svc.store, ws.id, ws.slug, items, svc.pr_username(), client=svc.pr_client, **filters)
+    if prepare_directory:
+        Path(result["dir"]).mkdir(parents=True, exist_ok=True)
+    return result
+
+
 def reviews_dir(slug: str, day: str | None = None) -> Path:
     """Каталог сводки за день: ``<data>/reviews/<slug>/<YYYY-MM-DD>``."""
     return data_dir() / "reviews" / slug / (day or date.today().isoformat())

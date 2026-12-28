@@ -185,6 +185,7 @@ def _integration_checks(store, ws) -> list["Check"]:
 
 def _addon_checks(store, ws) -> list["Check"]:
     from . import addons
+    from ..addon_api import WorkspaceState
 
     out: list[Check] = []
     for addon in addons.load():
@@ -198,14 +199,14 @@ def _addon_checks(store, ws) -> list["Check"]:
             out.append(Check(f"Аддон {addon.name}", "warn", addon.error))
         else:
             out.append(Check(f"Аддон {addon.name}", "ok", addon.version or "загружен"))
-        for name, status, detail in addon.call("doctor", store, ws, default=[]) or []:
+        for name, status, detail in addon.call("doctor", WorkspaceState(store), ws, default=[]) or []:
             out.append(Check(name, status, detail))
     return out
 
 
 def _jobflow_checks(store, ws) -> list["Check"]:
     """Флоу работ: папка рабочих копий и живые сессии."""
-    from . import jobspace, todo
+    from . import jobspace
 
     out: list[Check] = []
     folder = jobspace.jobs_dir(store, ws.id)
@@ -214,13 +215,6 @@ def _jobflow_checks(store, ws) -> list["Check"]:
     else:
         out.append(Check("Рабочие копии", "warn", "папка не задана — работа с правками кода остановится",
                          "jwu workspace jobs-dir ~/jwu-jobs/<воркспейс>"))
-    seen = todo.sessions(store)
-    if seen:
-        alive = sum(1 for s in seen.values() if s.get("alive"))
-        status = "ok" if alive == len(seen) else "warn"
-        out.append(Check("Сессии Claude Code", status, f"живых {alive} из {len(seen)}"
-                         + ("" if status == "ok" else " — молчащие держат свои работы"),
-                         "" if status == "ok" else "в сессии: «освободи <имя>» или /jwu-todo"))
     return out
 
 
@@ -334,7 +328,7 @@ def check_mcp() -> list[Check]:
     entry = (cfg.get("mcpServers") or {}).get("jwu")
     if not entry:
         return [Check("MCP в Claude Code", "fail", "сервер jwu не зарегистрирован",
-                      "jwu install")]
+                      "jwu install --for claude")]
     cmd = entry.get("command", "")
     if cmd and not Path(cmd).expanduser().exists():
         return [Check("MCP в Claude Code", "fail", f"команда {cmd} не существует",
@@ -410,6 +404,77 @@ def check_codex() -> list[Check]:
     return out
 
 
+def check_opencode() -> list[Check]:
+    """Только глобальные файлы. Эффективные права конкретного проекта проверяет аудит."""
+    from ..opencode_install import bundled_agents, home, parse_config, shared
+    from ..opencode_profile import LOCAL_HEADERS, RULES, profile_file, with_local_header
+    from ..install_files import read_json
+    from ..skills_install import _skill_files, workflow_content
+
+    root = home()
+    if not root.exists() and not shutil.which("opencode"):
+        return [Check("OpenCode", "skip", "не найден")]
+    out = []
+    label = "MCP в OpenCode"
+    path = root / "opencode.json"
+    audit = "Проверьте каталог и права Build: scripts/check_opencode_jwu.py с утверждённым --baseline"
+    try:
+        if path.with_suffix(".jsonc").exists():
+            out.append(Check(label, "warn", "opencode.jsonc требует ручной проверки", audit))
+        elif not path.is_file():
+            out.append(Check(label, "warn", "нет opencode.json", audit))
+        else:
+            config = parse_config(path.read_text(encoding="utf-8"))
+            entry = config["mcp"]["servers"].get("jwu")
+            if not entry:
+                out.append(Check(label, "warn", "нет mcp.servers.jwu", audit))
+            elif not shutil.which(entry["command"][0]):
+                out.append(Check(label, "fail", "исполняемый jwu-mcp не найден"))
+            elif not shared(entry):
+                out.append(Check(label, "warn", "Не подтверждён общий MCP OpenCode V2", audit))
+            else:
+                out.append(Check(label, "ok", "один jwu-mcp в opencode.json", audit))
+    except (OSError, ValueError):
+        out.append(Check(label, "fail", "ошибка opencode.json или конфликт регистрации Jwu", audit))
+
+    def compare(name, candidates):
+        try:
+            path = root / LOCAL_HEADERS
+            if path.is_symlink():
+                raise ValueError("Небезопасный файл заголовков")
+            headers = read_json(path.read_text(encoding="utf-8")) if path.exists() else {}
+            if not isinstance(headers, dict):
+                raise ValueError("Неверный формат заголовков")
+            changed = []
+            for target, content in candidates:
+                rel = target.relative_to(root).as_posix()
+                data = target.read_bytes() if target.is_file() and not target.is_symlink() else None
+                if data is None or data != with_local_header(rel, content, data, headers):
+                    changed.append(rel)
+        except (OSError, ValueError):
+            return Check(name, "fail", "не удалось сверить файлы с поставкой")
+        if changed:
+            return Check(name, "warn", "нет или отличаются: " + ", ".join(changed))
+        return Check(name, "ok", "совпадают с поставкой")
+
+    def skills():
+        dest = root / "skills"
+        for folder in skill_bundle("opencode").iterdir():
+            if (folder / "SKILL.md").is_file():
+                for source, target in _skill_files(folder, dest / folder.name):
+                    yield target, source.read_bytes()
+        yield dest / "jwu-session-init" / "references" / "jwu-workflow.md", workflow_content("opencode")
+        yield root / RULES, profile_file(RULES)
+
+    out.append(compare("Скиллы в OpenCode", skills()))
+
+    def agents():
+        for name, content in bundled_agents():
+            yield root / "agents" / name, content
+    out.append(compare("Субагенты в OpenCode", agents()))
+    return out
+
+
 def check_skills() -> list[Check]:
     out: list[Check] = []
     dest = default_dest()
@@ -478,6 +543,7 @@ def run(store: "Store", *, explicit_workspace: Optional[str] = None, network: bo
     checks += check_mcp()
     checks += check_cursor()
     checks += check_codex()
+    checks += check_opencode()
     checks += check_ffmpeg()
     checks += check_skills()
     checks += check_memory(store)

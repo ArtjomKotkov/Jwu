@@ -71,13 +71,16 @@ def check_removing(conn, path: Path, *, exclude_resource: int | None = None) -> 
         if row["resource_id"] == exclude_resource:
             continue
         try:
-            resource = json.loads(row["entry"])["resource"]
+            entry = json.loads(row["entry"])
+            resource = entry["resource"]
             if resource["id"] != row["resource_id"] or resource["kind"] not in {"worktree", "report"}:
                 raise PathConflict("Некорректный ресурс незавершённого удаления")
-            source = canonical(resource["ref"])
+            sources = [canonical(resource["ref"])]
+            if resource["kind"] == "worktree":
+                sources.append(canonical(entry["snapshot"]["admin"]))
         except (ValueError, KeyError, TypeError) as exc:
             raise PathConflict("Неоднозначная запись незавершённого удаления; нужна ручная сверка") from exc
-        if overlaps(path, source):
+        if any(overlaps(path, source) for source in sources):
             kind = "рабочей копии" if resource["kind"] == "worktree" else "отчёта"
             raise PathConflict(f"Путь пересекается с незавершённым удалением {kind}")
 
@@ -87,7 +90,8 @@ def check_job_removal(conn, resource_id: int, ref: str) -> None:
     source = canonical(ref)
     for row in conn.execute(
         "SELECT ref FROM job_resources WHERE removed_at = '' AND id != ? AND kind IN ('worktree', 'path', 'report') "
-        "UNION ALL SELECT ref FROM job_worktree_reservations UNION ALL SELECT ref FROM worktree_removals", (resource_id,),
+        "UNION ALL SELECT ref FROM job_worktree_reservations UNION ALL SELECT ref FROM worktree_removals "
+        "UNION ALL SELECT admin FROM worktree_removals", (resource_id,),
     ):
         try:
             other = canonical(row["ref"])

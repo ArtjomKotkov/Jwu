@@ -29,7 +29,48 @@ def repo(tmp_path, monkeypatch):
     def files(*args):
         return "\0".join(p.name for p in root.iterdir()) + "\0"
 
-    return SimpleNamespace(root=str(root), branch="main", head="abc", git=files)
+    return SimpleNamespace(root=str(root), branch="main", head="abc", files=files)
+
+
+def test_missing_status_never_scans_or_creates_cache(repo, monkeypatch, tmp_path):
+    monkeypatch.setattr(repo, "files", lambda: pytest.fail("unexpected scan"))
+    meta, graph = index.get_graph(lambda: repo, status=True, expected_head="abc")
+    assert graph is None and not meta["built"] and not meta["current"]
+    assert meta["bytes"] == 0 and meta["fingerprint"] is None
+    with pytest.raises(ValueError, match="checkout"):
+        index.get_graph(lambda: repo, status=True, expected_head="def")
+    assert not (tmp_path / "data").exists()
+
+
+def test_missing_status_rechecks_head(repo):
+    changed = SimpleNamespace(**{**vars(repo), "head": "def"})
+    with pytest.raises(ValueError, match="changed"):
+        index.get_graph(iter([repo, changed]).__next__, status=True, expected_head="abc")
+
+
+def test_status_existing_index_read_only(repo, monkeypatch):
+    from unittest.mock import Mock
+
+    monkeypatch.setattr(index, "python", lambda: Path(__file__))
+    graph = {"nodes": [["total()", "pay.py", 1]], "edges": []}
+    monkeypatch.setattr(index, "extract", lambda *_: graph)
+    monkeypatch.setattr(repo, "files", Mock(wraps=repo.files))
+    index.get_graph(lambda: repo)
+    assert repo.files.call_count == 4
+    repo.files.reset_mock()
+    cache = index.home() / "indexes"
+    assert index.get_graph(lambda: repo, status=True)[0]["current"]
+    assert repo.files.call_count == 2
+    repo.files.reset_mock()
+    next(cache.glob("*.lock")).unlink()
+    saved = next(cache.glob("*.json"))
+    before = saved.stat().st_mtime_ns
+    meta, _ = index.get_graph(lambda: repo, status=True)
+    assert meta["current"] and not meta["built"] and repo.files.call_count == 2
+    (Path(repo.root) / "pay.py").write_text("def total(xs): return max(xs)\n")
+    assert not index.get_graph(lambda: repo, status=True)[0]["current"]
+    assert list(cache.iterdir()) == [saved] and saved.stat().st_mtime_ns == before
+    assert lookup(graph, "tot", "search")["matches"] == ["pay.py:1 total()"]
 
 
 def test_sensitive_and_links(repo, tmp_path):

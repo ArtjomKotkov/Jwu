@@ -39,17 +39,17 @@ def serve():
 
     from jwu_graphify import index, lookup
 
-    server = FastMCP("jwulive")
+    server = FastMCP("jwu")
     root = Path.cwd()
     py = index.python()
     index.python = lambda: py
     index.home = lambda: root.parent / ("index-" + root.name)
     ctx = SimpleNamespace(
-        root=str(root), branch="demo", head=HEAD, git=lambda *a: "\0".join(FILES) + "\0"
+        root=str(root), branch="demo", head=HEAD, files=lambda: "\0".join(FILES) + "\0"
     )
 
     @server.tool()
-    def resolve_workspace(directory: str) -> dict:
+    def jwu_resolve_workspace(directory: str) -> dict:
         return {
             "source": "cwd",
             "workspace": "demo",
@@ -58,7 +58,7 @@ def serve():
         }
 
     @server.tool()
-    def project_rules(workspace: str) -> dict:
+    def jwu_project_rules(workspace: str) -> dict:
         return {"rules": [], "next_offset": None}
 
     @server.tool()
@@ -80,7 +80,10 @@ def serve():
         if root.name in ("review-pr", "review-queue"):
             assert expected_head == HEAD
         meta, g = index.get_graph(lambda: ctx, mode == "status", expected_head)
-        result = lookup(g, query, mode, target, min(limit, 12)) if g and query else {}
+        result = (
+            lookup(g, query, mode, target, min(limit, 12))
+            if mode != "status" and g and query else {}
+        )
         with (root.parent / (root.name + ".log")).open("a") as f:
             print(
                 json.dumps(
@@ -106,7 +109,7 @@ def run(key):
     cfg = {
         "mcp": {
             "servers": {
-                "jwulive": {
+                "jwu": {
                     "type": "local",
                     "command": [
                         sys.executable,
@@ -148,10 +151,10 @@ def run(key):
             ("glob", "*"),
             ("grep", "*"),
             ("execute", "*"),
-            ("jwulive_resolve_workspace", "*"),
-            ("jwulive_project_rules", "*"),
-            ("jwulive_jwu_graph", "*"),
-            ("jwulive_jwu_addons", "*"),
+            ("jwu_jwu_resolve_workspace", "*"),
+            ("jwu_jwu_project_rules", "*"),
+            ("jwu_jwu_graph", "*"),
+            ("jwu_jwu_addons", "*"),
         ]
     ]
     text = (

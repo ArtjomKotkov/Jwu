@@ -1,6 +1,11 @@
 """Политика git (core.gitpolicy): уровни, правила воркспейса и репозитория, допуски, TOML, память."""
 
+import asyncio
+import sqlite3
+from types import SimpleNamespace
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from threading import Barrier
 
 import pytest
 
@@ -14,6 +19,91 @@ def store(tmp_path):
     s.use_workspace(s.get_workspace_by_slug("work").id)
     yield s
     s.close()
+
+
+GRANT = dict(remote="example/app", branch="topic", op="tag", head="abc")
+
+
+def _race(store, fn):
+    barrier = Barrier(2, timeout=10)
+
+    def compete(index):
+        with Store(store.path, store.workspace_id) as other:
+            barrier.wait()
+            return fn(other, index)
+
+    with ThreadPoolExecutor(2) as pool:
+        return list(pool.map(compete, range(2)))
+
+
+def test_grant_notification_claim_survives_interruption(store):
+    req = gp.request_grant(store, **GRANT)
+
+    def interrupted(st, request):
+        assert not st.conn.in_transaction
+        with Store(st.path, st.workspace_id) as other:
+            assert gp.notify_grant(other, request, lambda *_: pytest.fail("duplicate")) == "unknown"
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        gp.notify_grant(store, req, interrupted)
+    assert gp.notify_grant(store, req, lambda *_: pytest.fail("replay")) == "unknown"
+    assert gp.notify_failures(store, req["id"]) == 0
+
+
+def test_first_answer_wins_across_channels(store):
+    requests = _race(store, lambda peer, _: gp.request_grant(peer, **GRANT))
+    assert len({r["id"] for r in requests}) == 1 and sum(r["new"] for r in requests) == 1
+    gid = requests[0]["id"]
+
+    def answer(peer, index):
+        try:
+            return gp.answer_grant(peer, gid, allow=bool(index), via=("cli", "telegram")[index])["status"]
+        except gp.PolicyError as exc:
+            assert "уже" in str(exc)
+
+    answers = _race(store, answer)
+    assert answers.count(None) == 1
+    winner = gp.grant_status(store, gid)["status"]
+    assert answers[0 if winner == "denied" else 1] == winner
+    assert [a["decision"] for a in gp.audit_log(store)] == [f"grant:{winner}"]
+
+
+def test_consumption_and_result_are_separate(store):
+    gid = gp.grant_direct(store, **GRANT)["id"]
+    assert sum(bool(r) for r in _race(store, lambda peer, _: gp.consume_grant(peer, **GRANT))) == 1
+    state = asyncio.run(gp.wait_grant(store, gid, timeout=0))
+    assert (state["status"], state["decision"], state["result"]) == ("used", "granted", "unknown")
+    assert [r["decision"] for r in gp.audit_log(store)].count("grant:used") == 1
+
+
+def test_expired_or_disabled_grant_is_not_actionable(store, monkeypatch):
+    gid = gp.grant_direct(store, **GRANT)["id"]
+    policy = gp.load(store)
+    policy.grant_via = ["telegram"]
+    gp.save(store, policy)
+    assert gp.grant_status(store, gid)["status"] == "revoked"
+    assert gp.consume_grant(store, **GRANT) is None
+    later = gp._now() + timedelta(seconds=policy.grant_ttl + 1)
+    monkeypatch.setattr(gp, "_now", lambda: later)
+    state = asyncio.run(gp.wait_grant(store, gid, timeout=0))
+    assert state["status"] == "expired" and state["decision"] == "granted"
+
+
+@pytest.mark.parametrize("stage", ["answer", "consume"])
+def test_audit_failure_rolls_back_grant_transition(store, stage):
+    gid = gp.request_grant(store, **GRANT)["id"]
+    if stage == "consume":
+        gp.answer_grant(store, gid, allow=True, via="cli")
+    store.conn.execute("CREATE TRIGGER fail_audit BEFORE INSERT ON git_audit "
+                       "BEGIN SELECT RAISE(ABORT,'audit unavailable'); END")
+    with pytest.raises(sqlite3.IntegrityError, match="audit unavailable"):
+        if stage == "answer":
+            gp.answer_grant(store, gid, allow=True, via="cli")
+        else:
+            gp.consume_grant(store, **GRANT)
+    assert gp.grant_status(store, gid)["status"] == ("pending" if stage == "answer" else "granted")
+    assert not store.conn.in_transaction
 
 
 def test_defaults_written_on_first_access(store):
@@ -97,6 +187,24 @@ def test_local_merge_inherits_effective_sync_until_explicitly_configured(store):
     assert gp.decide(gp.load(store), "local_merge", remote="other/repo", branch="topic").level == "allow"
 
 
+def test_add_inherits_effective_commit_without_changing_it(store):
+    policy = gp.ensure(store)
+    repo = gp.Repo(remote="proj/app", rules=[gp.Rule(branch=["locked/*"], ops={"commit": "deny"})])
+    policy.repos.append(repo)
+    gp.save(store, policy)
+    loaded = gp.from_toml(gp.to_toml(gp.load(store)))
+    assert "add" not in loaded.ops
+    for branch, where in [("topic", "job"), ("topic", "main"), ("locked/a", "job"), ("main", "main")]:
+        commit = gp.decide(loaded, "commit", remote=repo.remote, branch=branch, where=where)
+        add = gp.decide(loaded, "add", remote=repo.remote, branch=branch, where=where)
+        assert add.op == "add" and add.level == commit.level and commit.rule in add.rule
+    repo.rules.append(gp.Rule(branch=["topic"], where="job", ops={"add": "grant"}))
+    gp.save(store, policy)
+    loaded = gp.load(store)
+    assert gp.decide(loaded, "add", remote=repo.remote, branch="topic", where="job").level == "grant"
+    assert gp.decide(loaded, "commit", remote=repo.remote, branch="topic", where="job").level == "allow"
+
+
 def test_validation_errors():
     with pytest.raises(gp.PolicyError, match="уровня"):
         gp.Rule(branch=["x"], ops={"push": "maybe"}).validate()
@@ -172,7 +280,7 @@ def test_request_expires_without_answer(store):
     assert gp.pending_grants(store) == []
     with pytest.raises(gp.PolicyError, match="истёк"):
         gp.answer_grant(store, req["id"], allow=True, via="cli", policy=pol)
-    assert "истёк" in gitgrant.handle_callback(store, f"git:ok:{store.workspace_id}:{req['id']}")[0]
+    assert gp.grant_status(store, req["id"])["status"] == "expired"
     again = gp.request_grant(store, remote="proj/app", branch="develop", op="push", head="h")
     assert again["new"] and again["id"] != req["id"]                      # агент спросит заново
     assert "grant:expired" in [a["decision"] for a in gp.audit_log(store)]
@@ -220,29 +328,118 @@ def test_memory_export_import_keeps_local_policy(store, tmp_path):
     try:
         rep = memory.import_memory(other, tmp_path / "mem")
         other.use_workspace(other.get_workspace_by_slug("work").id)
-        assert rep.added.get("git_policy") == 1 and gp.load(other).ops["push"] == "deny"
+        assert rep.skipped.get("git_policy") == 1
+        assert not gp.has_policy(other, other.workspace_id)
+        gp.save(other, gp.from_toml((tmp_path / "mem/work/git-policy.toml").read_text()))
+        assert gp.load(other).ops["push"] == "deny"
         rep = memory.import_memory(other, tmp_path / "mem")
         assert rep.skipped.get("git_policy") == 1
     finally:
         other.close()
 
 
-def test_bot_buttons_answer_grant(store):
+def test_bot_buttons_answer_grant(store, monkeypatch):
     from jwu.core import gitgrant
 
     gp.ensure(store)
     req = gp.request_grant(store, remote="proj/app", branch="develop", op="push", head="h", detail="2 коммита")
-    mk = gitgrant.markup(req, 600)
+    monkeypatch.setattr(gitgrant, "_sender", lambda _: SimpleNamespace(chat_id=42, close=lambda: None))
+    mk = gitgrant.markup(req, 600, gp.grant_snapshot(req, gp.load(store)))
     ok, no = [b["callback_data"] for b in mk["inline_keyboard"][0]]
-    assert ok == f"git:ok:{store.workspace_id}:{req['id']}" and no == f"git:no:{store.workspace_id}:{req['id']}"
+    assert ok.startswith(f"git:ok:{store.workspace_id}:{req['id']}:") and len(ok) <= 64
     assert "Нужен допуск" in gitgrant._text(req) and "2 коммита" in gitgrant._text(req)
-    text, _ = gitgrant.handle_callback(store, ok)
+    text, _ = gitgrant.handle_callback(store, ok, owner_chat="42")
     assert text.startswith("✅ Разрешено")
-    text, _ = gitgrant.handle_callback(store, no)            # второй раз — уже отвечен
+    text, _ = gitgrant.handle_callback(store, no, owner_chat="42")
     assert "уже" in text
     req2 = gp.request_grant(store, remote="proj/app", branch="develop", op="push", head="h2")
-    assert gitgrant.handle_callback(store, f"git:no:{req2['id']}")[0].startswith("⛔")
-    assert gitgrant.handle_callback(store, "git:zzz")[0] == "Кнопка допуска устарела."
+    assert "устарела" in gitgrant.handle_callback(store, f"git:no:{req2['id']}", owner_chat="42")[0]
+    deny = gitgrant.markup(req2, 600, gp.grant_snapshot(req2, gp.load(store)))["inline_keyboard"][0][1]
+    assert gitgrant.handle_callback(store, deny["callback_data"], owner_chat="42")[0].startswith("⛔")
+    assert gitgrant.handle_callback(store, "git:zzz", owner_chat="42")[0] == "Кнопка допуска устарела."
+
+
+def test_grant_button_only_for_private_recipient(store, monkeypatch):
+    from jwu.core import bot, gitgrant
+
+    calls = []
+    sender = SimpleNamespace(chat_id="42", token="fixture", close=lambda: None, answer_callback=lambda *args: calls.append(args),
+                             edit=lambda *args, **kw: None, send=lambda *args, **kw: None)
+    monkeypatch.setattr(gitgrant, "_sender", lambda _: sender)
+    req = gp.request_grant(store, **GRANT)
+    assert gitgrant.notify(store, req)
+    data = gitgrant.markup(req, 600, gp.grant_snapshot(req, gp.load(store)))["inline_keyboard"][0][0]["callback_data"]
+
+    def press(uid=42, kind="private", is_bot=False):
+        cq = {"id": "fixture", "from": {"id": uid, "is_bot": is_bot}, "data": data,
+              "message": {"chat": {"id": 42, "type": kind}, "message_id": 1}}
+        return bot.handle_callback({"callback_query": cq}, store=store, sender=sender, cfg=None)
+
+    assert press(43) is None and press(kind="group") is None and press(is_bot=True) is None
+    assert not calls
+    assert "изменился" in gitgrant.handle_callback(store, data, owner_chat="43")[0]
+    sender.token = "replacement"
+    assert "изменился" in press()["reply"]
+    assert not gitgrant.notify(store, req)
+    sender.token = "fixture"
+    assert gp.grant_status(store, req["id"])["status"] == "pending"
+    assert "Разрешено" in press()["reply"]
+    assert "уже" in press()["reply"]
+
+
+def test_private_grant_delivery_and_lost_reply(store, monkeypatch):
+    from jwu.core import bot, gitgrant, notify
+
+    deliveries = []
+    req = gp.request_grant(store, **GRANT, detail="fixture")
+
+    def lost(*args, **kw):
+        raise notify.NotifyError("offline")
+
+    sender = SimpleNamespace(chat_id="-42", token="fixture", close=lambda: None, answer_callback=lambda *a: None,
+                             edit=lost, send=lambda text, markup=None: deliveries.append((text, markup)))
+    monkeypatch.setattr(notify, "notifier_from_config", lambda cfg: sender)
+    assert not gitgrant.notify(store, req) and not deliveries
+    sender.chat_id = "42"
+    assert gitgrant.notify(store, req)
+    text, markup = deliveries.pop()
+    assert req["head_sha"] in text and req["detail"] in text
+    data = markup["inline_keyboard"][0][0]["callback_data"]
+    cq = {"id": "fixture", "from": {"id": 42, "is_bot": False}, "data": data,
+          "message": {"chat": {"id": 42, "type": "private"}, "message_id": 1}}
+    for _ in range(2):
+        bot.handle_callback({"callback_query": cq}, store=store, sender=sender, cfg=None)
+    assert gp.grant_status(store, req["id"])["status"] == "granted"
+    assert sum(r["decision"] == "grant:granted" for r in gp.audit_log(store)) == 1
+    assert gp.consume_grant(store, **GRANT)
+    assert not gp.consume_grant(store, **GRANT)
+
+
+def test_changed_owner_preview_and_agent_terminal(store, monkeypatch):
+    from jwu.cli import main
+
+    monkeypatch.setattr(main.sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(main.sys.stdout, "isatty", lambda: True)
+    monkeypatch.setenv("OPENCODE_SESSION_ID", "fixture")
+    assert not main._owner_terminal()
+    req = gp.request_grant(store, **GRANT)
+    with pytest.raises(gp.PolicyError, match="терминал"):
+        main._answer_git_request(store, req["id"], deny=False)
+    monkeypatch.setattr(main, "_owner_terminal", lambda: True)
+
+    def change(*args, **kwargs):
+        with Store(store.path, store.workspace_id) as peer:
+            policy = gp.load(peer)
+            policy.grant_ttl += 60
+            gp.save(peer, policy)
+        return True
+
+    monkeypatch.setattr(main.typer, "confirm", change)
+    with pytest.raises(gp.PolicyError, match="изменились"):
+        main._answer_git_request(store, req["id"], deny=False)
+    assert gp.grant_status(store, req["id"])["status"] == "pending"
+    monkeypatch.setattr(main.typer, "confirm", lambda *a, **k: True)
+    assert main._answer_git_request(store, req["id"], deny=False)["status"] == "granted"
 
 
 def test_cli_policy_rules_and_check(tmp_path, monkeypatch):
@@ -267,30 +464,36 @@ def test_cli_policy_rules_and_check(tmp_path, monkeypatch):
     assert run("grant", "1").exit_code == 2                 # не терминал — допуска нет
 
 
-def test_bot_button_answers_grant_of_other_workspace(store):
-    """Бот одного контура отвечает на запрос из контура без своего бота."""
-    from jwu.core import gitgrant
+def test_bot_button_answers_grant_of_other_workspace(store, monkeypatch):
+    """Запрос без своего бота не пересылается и не подтверждается из чужого чата."""
+    from jwu.core import gitgrant, notify, workspaces
 
     other = store.create_workspace("lab", name="Лаборатория")
     home = store.workspace_id
     store.use_workspace(other.id)
     gp.ensure(store)
     req = gp.request_grant(store, remote="proj/lab", branch="develop", op="push")
-    ok = gitgrant.markup(req, 600)["inline_keyboard"][0][0]["callback_data"]
+    monkeypatch.setattr(workspaces, "config_for_workspace", lambda store, ws: ws.id)
+    foreign = SimpleNamespace(chat_id=42, token="fixture", close=lambda: None)
+    monkeypatch.setattr(notify, "notifier_from_config", lambda wid: foreign if wid == home else None)
+    assert gitgrant._sender(store) is None
+    assert not gitgrant.notify(store, req)
+    ok = gitgrant.markup(req, 600, gp.grant_snapshot(req, gp.load(store)))["inline_keyboard"][0][0]["callback_data"]
     store.use_workspace(home)                       # нажали в боте «чужого» контура
-    text, _ = gitgrant.handle_callback(store, ok)
-    assert text.startswith("✅") and store.workspace_id == home
+    text, _ = gitgrant.handle_callback(store, ok, owner_chat="42")
+    assert "устарела" in text and store.workspace_id == home
     store.use_workspace(other.id)
-    assert gp.consume_grant(store, remote="proj/lab", branch="develop", op="push") is not None
+    assert gp.consume_grant(store, remote="proj/lab", branch="develop", op="push") is None
 
 
-def test_bot_start_message_lists_local_contours(store):
+def test_bot_start_message_lists_local_contours(store, monkeypatch):
     from jwu.core import daemon
 
     work = store.get_workspace_by_slug("work")
     lab = store.create_workspace("lab", name="Лаборатория")
+    monkeypatch.setattr("socket.gethostname", lambda: "synthetic-host.local")
     text = daemon.start_message(store, [work], 900, [lab])
-    assert "Слежу за контурами:" in text and "Лаборатория</b> — локальный" in text
+    assert "synthetic-host" not in text and "Лаборатория" not in text and "work" not in text
 
 
 def test_wait_grant_returns_when_answered(tmp_path):

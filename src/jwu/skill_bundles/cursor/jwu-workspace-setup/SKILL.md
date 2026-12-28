@@ -67,7 +67,7 @@ description: Use to connect a project/repository to jwu — creating or joining 
 
    Провайдер по умолчанию `local`: личному проекту внешний трекер не нужен. Иначе —
    `jwu init --yes --provider github` (или `--provider jira --bitbucket`), потом
-   `jwu configure -W <slug>`. Сменить позже: `jwu workspace provider github`.
+   `jwu -W <slug> configure`. Сменить позже: `jwu -W <slug> workspace provider github`.
 
 5. **Расставь теги**, если репозиториев несколько — это ответ на «где что лежит»:
 

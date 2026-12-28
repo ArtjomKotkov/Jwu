@@ -6,7 +6,12 @@
 
 from __future__ import annotations
 
+import hashlib
+import logging
+import threading
 import time
+from dataclasses import dataclass, field
+from functools import wraps
 from typing import TYPE_CHECKING, Optional
 
 import httpx
@@ -17,6 +22,16 @@ if TYPE_CHECKING:
     from jwu.core.config import Config
 
 TELEGRAM_API = "https://api.telegram.org"
+_log = logging.getLogger(__name__)
+
+
+def _hide_bot_url(record: logging.LogRecord) -> bool:
+    # httpx на INFO пишет полный URL вместе с токеном.
+    return not any(isinstance(arg, httpx.URL) and arg.path.startswith("/bot")
+                   and arg.path.count("/") >= 2 for arg in record.args or ())
+
+
+logging.getLogger("httpx").addFilter(_hide_bot_url)
 
 
 def _last_path():
@@ -53,39 +68,109 @@ def _remember_last(chat_id: str, message_id: int) -> None:
 
 
 _SHARED: dict[str, httpx.Client] = {}
-_SHARED_LOCK = __import__("threading").Lock()
+_SHARED_LOCK = threading.Lock()
 
 
-class TelegramDown(NotifyError):
-    """Бот не отвечает: нет связи, таймаут, 5xx. Повод слать через резервного бота."""
+class TelegramError(NotifyError):
+    delivery_unknown = False
+    retry_after: Optional[int] = None
 
 
-DOWN_FOR = 300.0                  # бот не ответил — столько секунд сразу идём в резерв
-_DOWN: dict[str, float] = {}      # токен → до какого времени (monotonic) считаем лежащим
-# Сорвавшийся длинный опрос — обычно сетевая заминка, а не лежащий бот: в резерв — только
-# после стольких срывов подряд (отправка, которая не ушла, переключает сразу).
-POLL_FAILS_TO_DOWN = 3
-_POLL_FAILS: dict[str, int] = {}  # токен → срывов опроса подряд
-NOTICE_EVERY = 3600.0             # «пишу через резервный» — не чаще раза в час на бота
-_NOTICED: dict[str, float] = {}
+class TelegramDown(TelegramError):
+    """Нет связи с ботом. Повтор допустим только при известном отказе."""
 
 
-def mark_down(token: str) -> None:
-    _DOWN[token] = time.monotonic() + DOWN_FOR
+DOWN_FOR = 300.0
+FRESH_FOR = 60.0
+_HEALTH_LOCK = threading.Lock()
+
+
+@dataclass
+class _Health:
+    failed_since: dict[str, float] = field(default_factory=dict)
+    last_failure: dict[str, float] = field(default_factory=dict)
+    success: dict[str, float] = field(default_factory=dict)
+    bypass_until: float = 0
+    noticed: bool = False
+
+
+_DOWN: dict[str, _Health] = {}
 
 
 def is_down(token: str) -> bool:
-    return _DOWN.get(token, 0.0) > time.monotonic()
+    with _HEALTH_LOCK:
+        return token in _DOWN and _DOWN[token].bypass_until > time.monotonic()
 
 
-def _unavailable(exc: Exception) -> TelegramDown:
-    return TelegramDown(f"Telegram недоступен: {exc}")
+def _record(bot, operation: str, error: Optional[TelegramError]) -> None:
+    with _HEALTH_LOCK:
+        state = _DOWN.setdefault(bot.token, _Health())
+        now = time.monotonic()
+        if error:
+            state.success.pop(operation, None)
+            if isinstance(error, TelegramDown) and operation != "check":
+                state.failed_since.setdefault(operation, now)
+                state.last_failure[operation] = now
+                if operation == "send":
+                    state.bypass_until = now + DOWN_FOR
+            _log.warning("telegram role=%s operation=%s failure=%s", bot.role, operation, error)
+            return
+        state.success[operation] = now
+        if operation == "send":
+            state.bypass_until = 0
+        if state.failed_since.pop(operation, None) is not None:
+            state.last_failure.pop(operation, None)
+            _log.warning("telegram role=%s operation=%s recovered", bot.role, operation)
+        if not state.failed_since:
+            state.noticed = False
 
 
-def _failed(resp: httpx.Response, text: str = "") -> NotifyError:
-    # Токен в URL — в ошибку его не тащим.
-    msg = f"Telegram ответил {resp.status_code}: {text or resp.text[:200]}"
-    return TelegramDown(msg) if resp.status_code >= 500 else NotifyError(msg)
+def _tracked(operation: str):
+    def decorate(method):
+        @wraps(method)
+        def call(self, *args, **kwargs):
+            try:
+                result = method(self, *args, **kwargs)
+            except TelegramError as exc:
+                _record(self, operation, exc)
+                raise
+            _record(self, operation, None)
+            return result
+        return call
+    return decorate
+
+
+def _unavailable(exc: Exception, *, sending: bool = False) -> TelegramDown:
+    error = TelegramDown(f"Telegram недоступен: {type(exc).__name__}")
+    error.delivery_unknown = sending and not isinstance(
+        exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout))
+    return error
+
+
+def _failed(resp: httpx.Response, text: str = "", *, sending: bool = False) -> TelegramError:
+    try:
+        body = resp.json()
+    except ValueError:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    if "message is not modified" in str(body.get("description")):
+        text = "message is not modified"
+    msg = f"Telegram ответил {resp.status_code}" + (f": {text}" if text else "")
+    if resp.status_code >= 500:
+        error = TelegramDown(msg)
+        # Ответ шлюза не подтверждает, что Telegram отклонил запрос.
+        error.delivery_unknown = sending and body.get("ok") is not False
+        return error
+    error = TelegramError(msg)
+    if resp.status_code == 429:
+        params = body.get("parameters")
+        delay = params.get("retry_after") if isinstance(params, dict) else None
+        try:
+            error.retry_after = max(1, int(delay or resp.headers.get("Retry-After", 1)))
+        except (TypeError, ValueError, OverflowError):
+            error.retry_after = 1
+    return error
 
 
 def _shared_client(token: str, timeout: float) -> httpx.Client:
@@ -112,6 +197,7 @@ class TelegramNotifier:
             raise NotifyError("Telegram не настроен: нужны токен бота и chat_id")
         self.token = token
         self.chat_id = chat_id
+        self._message_key = hashlib.sha256(f"telegram:{chat_id}:{token}".encode()).hexdigest()
         self.role = role                  # main | backup — у каждого бота своё смещение опроса
         self.offset_meta = OFFSET_META if role == "main" else f"{OFFSET_META}:{role}"
         self._owns_client = False    # общий клиент процесса не закрываем вместе с отправщиком
@@ -124,8 +210,9 @@ class TelegramNotifier:
 
     def last_message_id(self) -> int:
         """id последнего сообщения бота в этом чате — склейка уведомлений дописывает только в него."""
-        return last_message_id(self.chat_id)
+        return last_message_id(self._message_key)
 
+    @_tracked("send")
     def send(self, text: str, *, reply_to: Optional[int] = None,
              keyboard: bool = False, markup: Optional[dict] = None, silent: bool = False) -> list[int]:
         """Отправить текст (при необходимости — несколькими сообщениями). Вернуть их id.
@@ -153,15 +240,21 @@ class TelegramNotifier:
                 elif keyboard:
                     payload["reply_markup"] = KEYBOARD
             try:
-                resp = self._client.post(f"{self._api}/bot{self.token}/sendMessage", json=payload)
-            except httpx.HTTPError as exc:
-                raise _unavailable(exc) from exc
-            if resp.status_code >= 400:
-                raise _failed(resp)
-            body = resp.json() if resp.content else {}
-            ids.append(int((body.get("result") or {}).get("message_id", 0) or 0))
+                body = self._post("sendMessage", payload)
+                result = body.get("result")
+                if body.get("ok") is not True or not isinstance(result, dict):
+                    raise ValueError
+                ids.append(int(result.get("message_id") or 0))
+            except TelegramError as exc:
+                if ids:
+                    exc.delivery_unknown = True
+                raise
+            except (ValueError, TypeError, AttributeError, OverflowError):
+                error = TelegramDown("Telegram: некорректный ответ sendMessage")
+                error.delivery_unknown = True
+                raise error from None
         if ids:
-            _remember_last(self.chat_id, ids[-1])
+            _remember_last(self._message_key, ids[-1])
         return ids
 
     def set_commands(self) -> bool:
@@ -173,6 +266,7 @@ class TelegramNotifier:
             return False
         return resp.status_code < 400
 
+    @_tracked("poll")
     def get_updates(self, offset: Optional[int] = None, *, limit: int = 100,
                     timeout: int = 0) -> list[dict]:
         """Входящие сообщения боту. ``timeout`` > 0 — long polling: Telegram держит запрос
@@ -186,19 +280,34 @@ class TelegramNotifier:
             resp = self._client.get(f"{self._api}/bot{self.token}/getUpdates", params=params,
                                     timeout=httpx.Timeout(float(max(10, timeout + 10))))
         except httpx.HTTPError as exc:
-            raise _unavailable(exc) from exc
+            raise _unavailable(exc) from None
         if resp.status_code >= 400:
             raise _failed(resp)
-        return list((resp.json() or {}).get("result") or [])
+        try:
+            body = resp.json()
+            if body.get("ok") is True and isinstance(body.get("result"), list):
+                return body["result"]
+        except (ValueError, AttributeError):
+            pass
+        raise TelegramDown("Telegram: некорректный ответ getUpdates")
 
     def _post(self, method: str, payload: dict) -> dict:
+        sending = method in ("sendMessage", "editMessageText")
         try:
             resp = self._client.post(f"{self._api}/bot{self.token}/{method}", json=payload)
         except httpx.HTTPError as exc:
-            raise _unavailable(exc) from exc
+            raise _unavailable(exc, sending=sending) from None
         if resp.status_code >= 400:
-            raise _failed(resp)
-        return resp.json() if resp.content else {}
+            raise _failed(resp, sending=sending)
+        try:
+            body = resp.json() if resp.content else {}
+        except ValueError:
+            body = None
+        if not isinstance(body, dict) or (sending and body.get("ok") is not True):
+            error = TelegramDown(f"Telegram: некорректный ответ {method}")
+            error.delivery_unknown = sending
+            raise error
+        return body
 
     def edit(self, message_id: int, text: str, *, markup: Optional[dict] = None) -> None:
         """Заменить текст и кнопки своего сообщения (меню, склейка уведомлений)."""
@@ -232,23 +341,26 @@ class TelegramNotifier:
         try:
             resp = self._client.get(f"{self._api}/bot{self.token}/getMe")
         except httpx.HTTPError as exc:
-            raise _unavailable(exc) from exc
+            raise _unavailable(exc) from None
         if resp.status_code >= 400:
             raise _failed(resp, "токен бота неверный?")
-        return (resp.json() or {}).get("result") or {}
+        try:
+            body = resp.json()
+            if body.get("ok") is True and isinstance(body.get("result"), dict) and body["result"]:
+                return body["result"]
+        except (ValueError, AttributeError):
+            pass
+        raise TelegramDown("Telegram: некорректный ответ getMe")
 
 
 class FallbackNotifier:
-    """Основной бот + резервный: основной не ответил — то же сообщение уходит через резервный.
-
-    Лежащий бот (TelegramDown на отправке или ``POLL_FAILS_TO_DOWN`` срывов опроса подряд)
-    помечается на ``DOWN_FOR`` секунд: следующие отправки сразу идут в резерв, не ожидая
-    таймаута; о переходе резервный бот пишет в чат (не чаще ``NOTICE_EVERY``). Порядок ``first``/``second`` — кто главный для этого отправщика:
-    ответ на нажатие в резервном боте собирается как ``swapped()`` и уходит через него же.
-    """
+    """Резерв для новых отправок и подтверждённых отказов. Опрос у каждого бота свой."""
 
     def __init__(self, first: TelegramNotifier, second: TelegramNotifier) -> None:
+        if str(first.chat_id) != str(second.chat_id):
+            raise NotifyError("Основной и резервный боты должны использовать один чат")
         self.first, self.second = first, second
+        self.sent_by_first = False
         self.token = first.token
         self.chat_id = first.chat_id
         self.role = first.role
@@ -262,61 +374,66 @@ class FallbackNotifier:
             return [self.second, self.first]
         return [self.first, self.second]
 
-    def _went_down(self, bot: TelegramNotifier, why: str) -> None:
-        """Пометить бот лежащим. Это основной и он только что лёг — сказать в чат через резервный."""
-        was = is_down(bot.token)
-        mark_down(bot.token)
-        if was or bot.role != "main":
-            return
-        now = time.monotonic()
-        if now - _NOTICED.get(bot.token, -NOTICE_EVERY) < NOTICE_EVERY:
-            return
-        _NOTICED[bot.token] = now
-        other = self.second if bot is self.first else self.first
+    def _notice(self, operation: str) -> None:
+        main, backup = (self.first, self.second) if self.role == "main" else (self.second, self.first)
+        with _HEALTH_LOCK:
+            state = _DOWN.get(main.token)
+            spare = _DOWN.get(backup.token)
+            if not state or state.noticed or not spare or spare.failed_since:
+                return
+            now = time.monotonic()
+            since = state.failed_since.get(operation)
+            success = spare.success.get(operation)
+            if since is None or success is None or now - success > FRESH_FOR:
+                return
+            last = state.last_failure[operation]
+            if last - since < DOWN_FOR or now - last > FRESH_FOR:
+                return
+            state.noticed = True
+        what = "опрос" if operation == "poll" else "отправка"
         try:
-            other.send(f"⚠️ Основной бот не отвечает ({why}) — пока пишу сюда, через резервный. "
-                       "Проверить его — «🩺 Проверить основной бот» в меню.")
+            backup.send(f"⚠️ Основной бот не отвечает ({what}) уже 5 минут или дольше. "
+                        "Проверить его — «🩺 Проверить основной бот» в меню.")
         except NotifyError:
             pass
 
-    def _try(self, method: str, *args, any_error: bool = False, **kwargs):
+    def send(self, text: str, **kwargs) -> list[int]:
+        self.sent_by_first = False
         last: Optional[Exception] = None
-        for bot in self.bots():
+        for bot in ([self.first] if kwargs.get("reply_to") is not None else self.bots()):
             try:
-                return getattr(bot, method)(*args, **kwargs)
+                result = bot.send(text, **kwargs)
             except TelegramDown as exc:
-                self._went_down(bot, f"сообщение не ушло: {exc}")
-                last = exc
-            except NotifyError as exc:
-                if not any_error:
+                if exc.delivery_unknown:
+                    if bot.role == "main":
+                        self._notice("send")
                     raise
                 last = exc
+            else:
+                self.sent_by_first = bot is self.first
+                if bot.role == "backup":
+                    self._notice("send")
+                return result
         raise last  # type: ignore[misc]
 
-    def send(self, text: str, **kwargs) -> list[int]:
-        return self._try("send", text, **kwargs)
-
     def edit(self, message_id: int, text: str, **kwargs) -> None:
-        # сообщение мог отправить любой из двух — чужое бот править не может (400), пробуем оба
-        self._try("edit", message_id, text, any_error=True, **kwargs)
+        self.first.edit(message_id, text, **kwargs)
 
     def delete(self, message_id: int) -> bool:
-        return any(bot.delete(message_id) for bot in self.bots())
+        return self.first.delete(message_id)
 
     def answer_callback(self, callback_id: str, text: str = "") -> None:
         self.first.answer_callback(callback_id, text)     # нажатие пришло в этот бот — ему и отвечать
 
     def get_updates(self, offset: Optional[int] = None, **kwargs) -> list[dict]:
-        token = self.first.token
         try:
             got = self.first.get_updates(offset, **kwargs)
-        except TelegramDown as exc:
-            _POLL_FAILS[token] = _POLL_FAILS.get(token, 0) + 1
-            if _POLL_FAILS[token] >= POLL_FAILS_TO_DOWN:
-                self._went_down(self.first, f"{_POLL_FAILS[token]} опроса подряд сорвались: {exc}")
-                _POLL_FAILS[token] = 0
+        except TelegramDown:
+            if self.role == "main":
+                self._notice("poll")
             raise
-        _POLL_FAILS.pop(token, None)
+        if self.role == "backup":
+            self._notice("poll")
         return got
 
     def set_commands(self) -> bool:
@@ -326,19 +443,23 @@ class FallbackNotifier:
         return self.first.get_me()
 
     def last_message_id(self) -> int:
-        return last_message_id(self.chat_id)
+        return self.first.last_message_id()
 
     def check_main(self) -> str:
         """Кнопка резервного бота «проверить основной»: отвечает ли он. Ожил — снять отметку «лежит»."""
         import html
 
-        main = self.second
+        main = self.first if self.role == "main" else self.second
         try:
             me = main.get_me()
-        except NotifyError as exc:
-            mark_down(main.token)
+        except TelegramError as exc:
+            _record(main, "check", exc)
+            with _HEALTH_LOCK:
+                _DOWN[main.token].bypass_until = time.monotonic() + DOWN_FOR
             return f"❌ Основной бот не отвечает: {html.escape(str(exc))}\nПишу через резервный, проверю ещё раз сам."
-        _DOWN.pop(main.token, None)
+        with _HEALTH_LOCK:
+            _DOWN.pop(main.token, None)
+        _log.warning("telegram role=main operation=check recovered")
         return (f"✅ Основной бот @{html.escape(me.get('username', '?'))} отвечает — "
                 "уведомления снова идут через него. Кнопки и команды — тоже в нём.")
 

@@ -9,7 +9,7 @@ import pytest
 from typer.testing import CliRunner
 
 from jwu.cli import main as cli
-from jwu.core import jobspace, sweep, todo
+from jwu.core import jobcleanup, jobspace, resource_inventory, sweep
 from jwu.core.store import Store
 
 
@@ -48,6 +48,75 @@ def _tree(repo, path, branch):
     git("worktree", "add", "-b", branch, str(path), cwd=repo)
 
 
+@pytest.fixture()
+def docker(monkeypatch):
+    monkeypatch.delenv("DOCKER_HOST", raising=False)
+    monkeypatch.delenv("DOCKER_CONTEXT", raising=False)
+    monkeypatch.setattr(jobcleanup, "_socket_identity", lambda _: [1, 2, 3])
+    endpoint = "unix:///fake.sock"
+    image = "sha256:" + "f" * 64
+    responses = {"info": [(0, "daemon-1"), (0, "daemon-1")],
+                 "label=com.docker.compose.project": (0, image),
+                 "inspect": (0, json.dumps([image, "", "jwu-job999"]))}
+
+    def run(cmd):
+        if cmd == ["docker", "context", "inspect"]:
+            return 0, json.dumps([{"Endpoints": {"docker": {"Host": endpoint}}}])
+        assert cmd[:3] == ["docker", "--host", endpoint]
+        if cmd[3] == "info":
+            return responses["info"].pop(0)
+        kind, action = cmd[3:5]
+        if action == "inspect":
+            assert kind == "image" and cmd[-1] == image
+            return responses["inspect"]
+        assert action == "ls"
+        return responses.get(cmd[-1] if kind == "image" else kind, (0, ""))
+
+    return responses, run
+
+
+def test_compose_image_and_shared_grid_are_report_only(env, docker):
+    store, _, _ = env
+    responses, run = docker
+    jobs = [store.create_job(key) for key in ("APP-1", "APP-2")]
+    for job in jobs:
+        jobspace.register_resource(store, job.id, "container", "grid", relation="attached")
+    store.set_job_status(jobs[0].id, "done")
+    responses["container"] = (0, json.dumps(["a" * 64, str(jobs[0].uid), "selenium-grid"]))
+    before = [resource_inventory.inventory(store, job) for job in jobs]
+    assert all(r["items"][0]["shared"] for r in before)
+    plan = sweep.scan(store, runner=run)
+    assert plan["docker_inventory"] == {"complete": True, "errors": {}}
+    assert plan["closed_jobs"][0]["items"][0].startswith("container ")
+    assert [item["uid"] for item in plan["orphan_docker"]] == [999]
+    assert plan["orphan_docker"][0]["items"][0].startswith("image sha256:")
+    result = sweep.apply(store, sweep.GROUPS, force=True, runner=run, plan=plan)
+    assert not any(result["done"].values())
+    assert [resource_inventory.inventory(store, job) for job in jobs] == before
+
+
+@pytest.mark.parametrize("info", [[(1, "private")], [(0, "daemon-1"), (0, "daemon-2")]])
+def test_unknown_or_changed_daemon_discards_docker_results(env, docker, info):
+    responses, run = docker
+    responses["info"] = info
+    plan = sweep.scan(env[0], runner=run)
+    assert not plan["orphan_docker"] and not plan["docker_inventory"]["complete"]
+    assert set(plan["docker_inventory"]["errors"]) == {"container", "image", "volume", "network"}
+    assert "private" not in str(plan)
+
+
+def test_partial_inventory_keeps_good_rows_and_hides_diagnostics(env, docker):
+    responses, run = docker
+    responses.update(volume=(124, "private"), network=(0, "invalid"),
+                     container=(0, '["grid","13","jwu-job14"]\n["other","42",""]'),
+                     inspect=(1, "private"))
+    plan = sweep.scan(env[0], runner=run)
+    assert [item["uid"] for item in plan["orphan_docker"]] == [42]
+    assert not plan["docker_inventory"]["complete"]
+    assert set(plan["docker_inventory"]["errors"]) == {"container", "image", "volume", "network"}
+    assert "private" not in str(plan)
+
+
 def test_scan_finds_orphans_and_keeps_open_and_unsaved(env):
     store, repo, tmp = env
     open_job = store.create_job("APP-1", "открытая")
@@ -76,6 +145,44 @@ def test_scan_finds_orphans_and_keeps_open_and_unsaved(env):
 
     res = sweep.apply(store, ["orphan_worktrees"], force=True, runner=no_docker)
     assert res["errors"] and (jobs / "repo-job999-APP-9").exists()
+
+
+def test_temp_report_handles_legacy_and_scoped_attachments(env):
+    store, _, _ = env
+    root = sweep.temp_root()
+    paths = [root / path for path in ("DEMO-1", "pr/P-r-1", "attachments/1-work/jira/DEMO-1",
+                                      "attachments/2-other/bitbucket/P/r/1")]
+    for p in paths:
+        p.mkdir(parents=True)
+        os.utime(p, (1, 1))
+    (root / "attachments/3-link").symlink_to(root)
+    result = sweep.scan(store, runner=no_docker)
+    assert {row["path"] for row in result["temp"]} == set(map(str, paths))
+    assert all(p.exists() for p in paths)
+
+
+def test_mcp_inventory_excludes_unbound_and_other_workspace(env, monkeypatch):
+    import asyncio
+    from jwu import mcp_server as srv
+
+    store, _, _ = env
+    monkeypatch.setattr(srv, "db_path", lambda: store.path)
+    monkeypatch.setattr(sweep, "_docker_inventory", lambda runner: pytest.fail("global scan"))
+    other = store.create_workspace("another")
+    for wid in (store.workspace_id, other.id):
+        store.use_workspace(wid)
+        job = store.create_job("DEMO-1")
+        store.add_job_resource(job.id, "path", f"/demo/{wid}")
+        store.set_job_status(job.id, "done")
+        path = sweep.temp_root() / "attachments" / f"{wid}-{store.get_workspace(wid).slug}" / "jira/DEMO-1"
+        path.mkdir(parents=True)
+        os.utime(path, (1, 1))
+    for call in (srv.jwu_sweep, srv.jwu_sweep_preview):
+        result = asyncio.run(call(workspace="work"))
+        assert result["scope"] == "workspace" and not result["docker_inventory"]["complete"]
+        assert [row["workspace"] for row in result["closed_jobs"]] == ["work"]
+        assert len(result["temp"]) == 1 and "another" not in str(result)
+        assert f"/demo/{other.id}" not in str(result)
 
 
 def test_temp_plan_cannot_delete_resources_or_paths_registered_after_scan(env):
@@ -121,22 +228,23 @@ def test_temp_cli_reports_without_prompting_or_following_pr_symlink(env, monkeyp
 
     monkeypatch.setattr(sweep, "scan", lambda _: plan)
     monkeypatch.setattr(cli, "_store", lambda: Store(store.path, store.workspace_id))
+    incomplete = CliRunner().invoke(cli.app, ["sweep", "--only", "orphan_docker"])
+    assert "Проверка Docker неполная" in incomplete.output
+    assert "Убирать нечего" not in incomplete.output
     result = CliRunner().invoke(cli.app, ["sweep", "--only", "temp"])
     assert result.exit_code == 0 and "только отчёт" in result.output
     assert old.is_dir() and external.is_dir()
 
 
-def test_dead_session_released_only_after_long_silence(env):
+def test_silence_alone_never_releases_a_session(env):
     store, _, _ = env
-    job = store.create_job("APP-3", "в работе")
-    store.add_job_record(job.id, f"{todo.SESSION_MARK} «Old-Owl»", kind="note")
+    with store.job_write():
+        job = store.create_assigned_job("APP-3", "Old-Owl", "в работе", task_key="APP-3")
     long_ago = "2020-01-01T00:00:00+00:00"
-    store.set_meta(todo.SESSION_META + "Old-Owl", json.dumps({"seen": long_ago, "pid": 0}))
-    from datetime import datetime, timezone
-    store.set_meta(todo.SESSION_META + "Just-Now", json.dumps({"seen": datetime.now(timezone.utc).isoformat(), "pid": 0}))
+    store.set_meta("session:Old-Owl", json.dumps({"seen": long_ago, "pid": 0}))
 
     plan = sweep.scan(store, runner=no_docker)
-    assert [(s["session"], s["jobs"]) for s in plan["dead_sessions"]] == [("Old-Owl", [job.id])]
+    assert "dead_sessions" not in plan
     sweep.apply(store, ["dead_sessions"], runner=no_docker, plan=plan)
-    assert store.get_job(job.id).status == "paused"
-    assert "Just-Now" in todo.sessions(store)
+    assert store.get_job(job.id).status == "active"
+    assert store.get_meta("session:Old-Owl")

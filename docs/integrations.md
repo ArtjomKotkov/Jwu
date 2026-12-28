@@ -1,95 +1,135 @@
-# Интеграции: Confluence и SSH-стенды
+# Интеграции: Confluence, Zephyr Scale и SSH
+
+Из Jwu можно обновить документацию задачи, подобрать тест-кейсы и посмотреть
+логи стенда. В примерах `demo` — воркспейс проекта. Замените его, адреса
+и идентификаторы своими. Для отправки изменений кода см. [политику Git](git.md).
 
 ## Confluence
 
-Чтение, создание и правка страниц. **Удаления нет** — ни в CLI, ни в MCP.
+Jwu использует настройки входа Jira, включая прокси. Укажите адрес
+**доверенного** сервера Confluence и пространство по умолчанию. Найдите
+страницу по CQL и проверьте её содержимое и версию:
 
 ```bash
-jwu confluence setup --url https://conf.example.com [--space KEY]   # креды — как у Jira контура
-jwu confluence page 123456 [--body]           # заголовок, путь, версия, адрес, текст (storage)
-jwu confluence children 123456                # дочерние страницы
-jwu confluence search 'space = KEY and title ~ "Оплата"'
-jwu confluence create --title "Оплата" -F page.html --parent 123456 [--format wiki] [--yes]
-jwu confluence update 123457 [--title …] [-F page.html] [-m "что поменял"] [--yes]
+jwu -W demo confluence setup --url https://wiki.example.org --space APP
+jwu -W demo confluence search 'space = APP and title ~ "Оплата"'
+jwu -W demo confluence children 123456
+jwu -W demo confluence page 123457 --body
 ```
 
-Без `--yes` — превью: где появится страница или что меняется в версии. Доступ тот же, что у
-Jira (гейт + вход логином Jira). Текст — storage (XHTML) либо вики-разметка (`--format wiki`,
-конвертирует сам Confluence). Занятый заголовок в пространстве — отказ до записи. Без
-`--parent` страница создаётся в пространстве по умолчанию (`setup --space`); не задано —
-`jwu doctor` предупредит.
+Для новой страницы подготовьте `page.html` в формате Confluence storage
+(XHTML). Для вики-разметки добавьте `--format wiki`. Эти команды показывают
+превью **без записи**:
+
+```bash
+jwu -W demo confluence create --title "Возврат оплаты" --parent 123456 -F page.html --json
+jwu -W demo confluence update 123457 -F page.html -m "Уточнены сроки возврата" --json
+```
+
+- `create` берёт пространство у родителя. Без `--parent` укажите `--space`
+  или задайте его в `setup`. Занятый заголовок в том же пространстве
+  блокирует создание.
+- `update` заменяет **весь текст** из `-F`. Для переименования достаточно
+  `--title`. Превью показывает версию и размер текста; сверяйте сам файл
+  с текущей страницей отдельно.
+- Без `--json` и `--yes` терминал запросит подтверждение и при согласии
+  выполнит запись. Для согласованной записи без запроса добавьте `--yes`,
+  а для `update` также `--expected-version` со значением `version` из превью.
+  Если версия изменилась, перечитайте страницу и повторите согласование.
+
+Через MCP сначала используйте `jwu_confluence_create_preview` или
+`jwu_confluence_update_preview`. Удаление страниц не поддерживается.
 
 ## Zephyr Scale
 
-Тест-кейсы в Jira (Server/DC): чтение, создание, правка, привязка к задачам, папки. **Удаления
-нет.** Доступ — тот же, что у Jira контура. Кейсы живут в проекте кейсов (настройка), задачи —
-в любом проекте: кейс привязывается к задаче из другого проекта.
+Нужен воркспейс с Jira Server или Data Center и доступом к Zephyr Scale.
+Проект тест-кейсов может отличаться от проекта задачи. Начните с уже
+привязанных кейсов: `for-issue` подскажет подходящие папки.
 
 ```bash
-jwu zephyr setup --project KEY [--agent my-tester]   # проект кейсов; свой агент-тестировщик
-jwu zephyr projects                                  # где включён Zephyr
-jwu zephyr fields                                    # статусы, приоритеты, свои поля проекта
-jwu zephyr folders                                   # дерево папок
-jwu zephyr for-issue APP-123                         # кейсы задачи и куда класть новые
-jwu zephyr case KEY-T1 | search 'projectKey = "KEY" AND folder = "/smoke"'
-jwu zephyr create case.json | update KEY-T1 patch.json | link KEY-T1 APP-123 | folder-create /Раздел
-jwu zephyr rules docs/test-case-rules.md             # регламент тест-кейсов одной командой
+jwu -W demo zephyr projects
+jwu -W demo zephyr setup --project QA
+jwu -W demo zephyr for-issue APP-123
+jwu -W demo zephyr case QA-T1
+jwu -W demo zephyr search 'projectKey = "QA" AND folder = "/smoke"'
+jwu -W demo zephyr fields
+jwu -W demo zephyr folders
 ```
 
-Запись без `--yes` показывает, что уйдёт, и спрашивает. Папку для нового кейса jwu
-подсказывает по уже существующим кейсам задачи. Регламент хранится как инструкция воркспейса
-`zephyr-testcase-rules`: скилл `/jwu-zephyr-testcase` и агент читают её сами, так что для
-обновления правил не нужно править скиллы в Claude Code, Cursor и Codex.
+Пример `case.json` для создания кейса:
 
-## Пуш работы
+```json
+{
+  "name": "Возврат оплаты",
+  "precondition": "Есть оплаченный заказ",
+  "steps": [
+    {"step": "Подтвердить возврат", "expected": "Статус заказа изменился на «Возвращён»"}
+  ]
+}
+```
 
-`jwu job push <id>` (в MCP — `jwu_git_push(job_id=…)`) пушит ветку рабочей копии работы, и только её:
-без force, не при незакоммиченном и не когда ветка на origin ушла вперёд или разошлась, — и
-под политикой git воркспейса: в ветки задач — с «да», в общие (develop, release*) — только по
-допуску пользователя, в master/main — никогда. Остальной пишущий git агент делает через
-`jwu_git_*`, голый git из Bash режет хук. Подробно — [git.md](git.md).
+Следующие команды меняют Zephyr. Каждая запросит подтверждение, если
+не передан `--yes`. Для привязки и правки подставьте ключ созданного кейса.
+В `patch.json` включите только изменяемые поля; `steps` заменяет список шагов.
+
+```bash
+jwu -W demo zephyr create case.json
+jwu -W demo zephyr link QA-T2 APP-123
+jwu -W demo zephyr update QA-T2 patch.json
+jwu -W demo zephyr folder-create /payments
+```
+
+`link` добавляет связи к существующим. Удаление кейсов не поддерживается.
+Для подготовки кейсов агентом загрузите регламент командой
+`jwu -W demo zephyr rules test-case-rules.md`. Он сохранится как инструкция
+`zephyr-testcase-rules`. Своего агента можно указать в `setup` через `--agent`.
+В MCP `jwu_zephyr_context` одним запросом собирает кейсы задачи, папки,
+поля проекта, имя агента и ссылку на регламент, если он загружен.
 
 ## SSH-стенды
 
-`jwu_ssh` в основном MCP jwu читает логи и статус systemd-юнитов и Docker-контейнеров.
-Стенды и настроенные права показывает `jwu_ssh_servers`. Для нового инструмента
-установи свежий jwu и перезапусти клиент с основным MCP jwu. Рабочий контур
-определяется по папке сессии или по `JWU_WORKSPACE` при запуске MCP.
+В основном MCP инструмент `jwu_ssh_servers` показывает стенды и права,
+`jwu_ssh` читает статус и логи конкретного юнита systemd или контейнера
+Docker. Для логов можно задать `lines` от 1 до 1000 (по умолчанию 100).
+Воркспейс должен совпадать с папкой сессии или `JWU_WORKSPACE` процесса MCP.
+
+Сверьте ключ сервера в `known_hosts`. Встроенный OpenSSH использует ключ
+или `ssh-agent`, без интерактивного ввода пароля. Для ключа с парольной
+фразой загрузите его в агент и используйте `--agent`. Настройте доступ
+в своём терминале. `ssh add` перезаписывает одноимённый стенд.
 
 ```bash
-jwu ssh add test --host test.example.com --user deploy --key ~/.ssh/id_ed25519
-jwu ssh policy test logs systemd api.service allow
-jwu ssh policy test status docker api ask
-jwu ssh policy test logs docker api grant
-jwu ssh policy test
+jwu -W demo ssh list
+jwu -W demo ssh add test --host test.example.org --user reader --agent
+jwu -W demo ssh policy test status systemd api.service allow
+jwu -W demo ssh policy test logs systemd api.service ask
+jwu -W demo ssh policy test logs docker api grant
+jwu -W demo ssh policy test
 ```
 
-Правило действует на одну комбинацию стенда, действия, типа цели и точного имени.
-Правила SSH настраиваются из своего терминала и хранятся локально на этой машине.
-По умолчанию действует `deny`. `allow` выполняется сразу, `ask` требует подтверждения
-в чате, а `grant` — одноразового допуска через `jwu -W <воркспейс> ssh grant <номер>`.
-Допуск действует 10 минут и привязан к параметрам исходного запроса. Встроенный
-инструмент также учитывает whitelist и blacklist стенда. После смены адреса, способа
-входа или списков команд права для новой конфигурации нужно задать заново.
-SSH-политика действует в MCP jwu. Для изоляции агента с доступом к shell нужны
-ограничения клиента на запись в БД jwu и прямой SSH. Хук Claude Code блокирует
-вызовы CLI для выдачи допусков и редактирования политики.
+Правило привязано к стенду, действию, типу и точному имени цели.
+По умолчанию действует `deny`. При `allow` запрос выполняется сразу,
+при `ask` требуется подтверждение в чате. Для `grant` проверьте параметры
+в своём терминале: например, `jwu -W demo ssh grant 42` выдаёт разовый
+допуск на 10 минут после подтверждения. Для отказа добавьте `--deny`.
+Повторите исходный запрос с тем же `grant_id`.
 
-Встроенное подключение использует OpenSSH, ключ или ssh-agent и проверяет ключ
-сервера по `known_hosts`. Для ключа с passphrase загрузи ключ в агент. Стенды с входом
-по паролю и операции SFTP по-прежнему доступны через отдельный ssh-mcp. Его политика
-настраивается флагами `jwu ssh add --policy/--allow/--deny`, её следует учитывать, если
-он зарегистрирован у клиента вместе с основным MCP jwu.
+Jwu также проверяет списки разрешённых и запрещённых команд стенда.
+После изменения адреса, способа входа или списков настройте правила заново.
+Они действуют только в `jwu_ssh`. Прямой SSH и запись в БД через shell
+ограничивайте отдельно в клиенте.
 
-```bash
-jwu ssh list
-jwu ssh rm test
-jwu ssh install [--dry-run]   # прежняя интеграция ssh-mcp для Claude Code
-jwu ssh config [--print]
-jwu ssh uninstall
-```
+### Отдельный ssh-mcp для Claude Code
 
-- В прежней интеграции `readonly` включает пресет просмотра, а `--policy none` снимает его.
-- Пароль и passphrase хранятся в секретах воркспейса. Конфиг ssh-mcp
-  (`~/.local/share/jwu/ssh/<воркспейс>.toml`) сохраняется с правами 600.
-- ssh-mcp не проверяет ключ сервера.
+Для пароля и SFTP предусмотрена отдельная интеграция. **ssh-mcp не проверяет
+ключ сервера.** У него свои ограничения: `ssh add --policy readonly`
+задаёт набор команд просмотра, `--allow` и `--deny` меняют списки,
+`--policy none` снимает стандартные ограничения. Конфигурация может содержать
+пароль и парольную фразу в открытом виде; Jwu сохраняет её с правами `0600`.
+
+`jwu -W demo ssh install --dry-run` показывает план установки. Для установки
+уберите `--dry-run`. `ssh config` обновляет файл, `ssh uninstall` снимает
+регистрацию в клиенте, сохраняя файл и стенды. `ssh rm test` удаляет
+запись стенда из воркспейса.
+
+[Все руководства](README.md)

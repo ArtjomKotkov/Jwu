@@ -48,6 +48,7 @@ def test_notes_kinds_status_pinning_and_bulk(tmp_path):
 
 def test_cli_note_notes_and_rm(monkeypatch, tmp_path):
     db = tmp_path / "s.db"
+    monkeypatch.setenv("JWU_DB_PATH", str(db))
     monkeypatch.setattr(cli, "_store", lambda: _scoped(db))
     res = runner.invoke(cli.app, ["note", "PROJ/repo#42", "ждём ревью", "--kind", "status", "--json"])
     assert res.exit_code == 0, res.output
@@ -91,6 +92,38 @@ def test_job_done_writes_context_note_to_task_and_pr(monkeypatch, tmp_path):
         assert store.get_notes("PROJ-2") == []
     finally:
         store.close()
+
+
+def test_close_without_phases_keeps_explicit_summary_in_handoff_and_note(tmp_path):
+    store = _scoped(tmp_path / "s.db")
+    try:
+        job = store.create_job("PROJ-1", "Экспорт")
+        store.add_job_record(job.id, "Начали разбор", kind="summary")
+        summary = "Исправили экспорт пустого списка"
+        store.close_job(job.id, summary=summary, lifecycle_token=job.lifecycle_token)
+        data = handoff.from_job(store.get_job(job.id))
+        markdown = handoff.render(data)
+        assert summary in markdown and "пока ничего не отмечено" not in markdown
+        note = handoff.summary_note(data)
+        assert summary in note and "Начали разбор" not in note
+        assert [n.text for n in store.get_notes("PROJ-1")] == [note]
+    finally:
+        store.close()
+
+
+def test_short_note_prioritizes_blocker_and_marks_truncation():
+    job = Job(id=2, title="t" * 300, records=[
+        JobRecord(id=1, kind="summary", text="finished" * 100),
+        JobRecord(id=2, kind="blocker", text="STOP"),
+    ])
+    data = handoff.from_job(job)
+    for limit in (0, 1, 64, 200, 700):
+        text = handoff.summary_note(data, limit=limit)
+        assert len(text) <= limit
+        if limit:
+            assert "…" in text
+        if limit >= 64:
+            assert "блокер #2: STOP" in text
 
 
 def test_handoff_includes_notes_and_summary_note(tmp_path):

@@ -20,7 +20,6 @@ from __future__ import annotations
 import re
 from pathlib import Path
 from typing import Optional
-from urllib.parse import urlsplit
 
 import httpx
 
@@ -386,23 +385,33 @@ class GitHubClient:
         self._raise_for(resp)
         return resp.json() if resp.content else {}
 
-    def _comment_repo(self, key: str) -> tuple[str, str]:
-        owner, repo, _number = self._require_ref(key)
-        return owner, repo
+    def _checked_comment(self, owner: str, repo: str, number: int, comment_id: str | int,
+                         section: str) -> dict:
+        # GitHub адресует комментарии в пределах репозитория, без номера Issue/PR.
+        base = f"/repos/{owner}/{repo}/{section}"
+        raw = self._get(f"{base}/comments/{int(comment_id)}")
+        field = "pull_request_url" if section == "pulls" else "issue_url"
+        expected = f"{self.api_url}{base}/{number}"
+        parent = raw.get(field)
+        if not isinstance(parent, str) or parent.casefold() != expected.casefold():
+            raise GitHubError(f"Не подтверждена принадлежность комментария {comment_id} к {owner}/{repo}#{number}")
+        return raw
 
     def get_comment(self, key: str, comment_id: str | int) -> dict:
-        owner, repo = self._comment_repo(key)
-        raw = self._get(f"/repos/{owner}/{repo}/issues/comments/{int(comment_id)}")
+        owner, repo, number = self._require_ref(key)
+        raw = self._checked_comment(owner, repo, number, comment_id, "issues")
         # в терминах Jira: автор в author.name — так проверка «мой ли» одна на оба трекера
         raw["author"] = {"name": ((raw.get("user") or {}).get("login", "") or "")}
         return raw
 
     def update_comment(self, key: str, comment_id: str | int, body: str) -> dict:
-        owner, repo = self._comment_repo(key)
+        owner, repo, number = self._require_ref(key)
+        self._checked_comment(owner, repo, number, comment_id, "issues")
         return self._patch(f"/repos/{owner}/{repo}/issues/comments/{int(comment_id)}", {"body": body})
 
     def delete_comment(self, key: str, comment_id: str | int) -> None:
-        owner, repo = self._comment_repo(key)
+        owner, repo, number = self._require_ref(key)
+        self._checked_comment(owner, repo, number, comment_id, "issues")
         self._delete(f"/repos/{owner}/{repo}/issues/comments/{int(comment_id)}")
 
     def update_issue(self, key: str, fields: dict) -> None:
@@ -421,6 +430,7 @@ class GitHubClient:
                           text: str, kind: str = "pull") -> dict:
         owner, name = self._split_repo(project, repo)
         section = "pulls" if kind == "pull" else "issues"
+        self._checked_comment(owner, name, pr_id, comment_id, section)
         return self._patch(f"/repos/{owner}/{name}/{section}/comments/{int(comment_id)}", {"body": text})
 
     _NO_CREATE = (
@@ -473,33 +483,30 @@ class GitHubClient:
     def worklogs(self, key: str) -> list[dict]:
         return []
 
-    def download_attachment(self, url: str, dest: Path) -> Path:
+    def download_attachment(self, url: str, dest: Path, *, expected=None, reserve=0) -> Path:
         """Скачать вложение по абсолютной ссылке (в issue они лежат ссылками в тексте).
 
         Вложения GitHub живут на отдельных хостах (user-images.githubusercontent.com и т.п.)
         и авторизации не требуют. Токен туда не отправляем: утечь он может ровно так —
         по невнимательности, вместе с картинкой из чужого комментария.
         """
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        own_host = urlsplit(self.api_url).netloc
-        client = self._client if urlsplit(url).netloc == own_host else httpx.Client(
-            timeout=self._client.timeout, follow_redirects=True
-        )
+        from .attachments import save
+
+        target, base = httpx.URL(url), httpx.URL(self.api_url)
+        own = (target.scheme, target.host, target.port) == (base.scheme, base.host, base.port)
+        if target.userinfo or not target.host or (not own and target.scheme != "https"):
+            raise GitHubError("Недопустимый адрес вложения GitHub")
+        client = self._client if own else new_client(timeout=self._client.timeout)
         try:
-            with client.stream("GET", url) as resp:
-                if resp.status_code >= 400:
-                    resp.read()
-                    raise GitHubError(f"{resp.status_code}: не скачать вложение {url}",
-                                      resp.status_code)
-                with dest.open("wb") as fh:
-                    for chunk in resp.iter_bytes():
-                        fh.write(chunk)
+            with client.stream("GET", target, follow_redirects=not own) as resp:
+                if resp.status_code != 200:
+                    raise GitHubError(f"{resp.status_code}: не скачать вложение GitHub", resp.status_code)
+                return save(resp, dest, expected=expected, reserve=reserve)
         except httpx.HTTPError as exc:
-            raise GitHubError(f"Сеть/GitHub недоступен при скачивании вложения: {exc}") from exc
+            raise GitHubError("Не удалось получить вложение GitHub") from exc
         finally:
             if client is not self._client:
                 client.close()
-        return dest
 
     # --- PR (роль BitbucketClient) ---------------------------------------- #
 
@@ -730,10 +737,9 @@ class GitHubClient:
         В ответ добавляется ``_kind`` — pull | issue: от него зависит адрес удаления.
         """
         owner, name = self._split_repo(project, repo)
-        for kind, url in (("pull", f"/repos/{owner}/{name}/pulls/comments/{int(comment_id)}"),
-                          ("issue", f"/repos/{owner}/{name}/issues/comments/{int(comment_id)}")):
+        for kind, section in (("pull", "pulls"), ("issue", "issues")):
             try:
-                raw = self._get(url)
+                raw = self._checked_comment(owner, name, pr_id, comment_id, section)
             except GitHubError as exc:
                 if exc.status_code == 404:
                     continue
@@ -746,6 +752,7 @@ class GitHubClient:
                           kind: str = "pull") -> None:
         owner, name = self._split_repo(project, repo)
         section = "pulls" if kind == "pull" else "issues"
+        self._checked_comment(owner, name, pr_id, comment_id, section)
         self._delete(f"/repos/{owner}/{name}/{section}/comments/{int(comment_id)}")
 
     def pr_review(self, project: str, repo: str, pr_id: int, user_slug: str, status: str,
@@ -792,26 +799,23 @@ class GitHubClient:
         if not (owner and name and commit_sha):
             return []
         out: list[BuildStatus] = []
-        try:
-            data = self._get(
-                f"/repos/{owner}/{name}/commits/{commit_sha}/check-runs",
-                {"per_page": _PER_PAGE},
-            )
-            out.extend(
-                BuildStatus.from_github_check(raw)
-                for raw in data.get("check_runs", []) or []
-            )
-        except GitHubError:
-            pass
-        try:
-            # Внешние CI (Codecov, Travis и пр.) живут отдельным API статусов коммита.
-            data = self._get(f"/repos/{owner}/{name}/commits/{commit_sha}/status")
-            out.extend(
-                BuildStatus.from_github_status(raw)
-                for raw in data.get("statuses", []) or []
-            )
-        except GitHubError:
-            pass
+        base = f"/repos/{owner}/{name}/commits/{commit_sha}"
+        for endpoint, key, convert in (("check-runs", "check_runs", BuildStatus.from_github_check),
+                                       ("status", "statuses", BuildStatus.from_github_status)):
+            seen = 0
+            for page in range(1, 101):
+                data = self._get(f"{base}/{endpoint}", {"per_page": _PER_PAGE, "page": page})
+                rows = data.get(key)
+                if not isinstance(rows, list):
+                    raise GitHubError(f"Некорректный ответ GitHub: {endpoint}")
+                out.extend(convert(raw) for raw in rows)
+                seen += len(rows)
+                if seen >= data.get("total_count", seen):
+                    break
+                if not rows:
+                    raise GitHubError(f"Неполный ответ GitHub: {endpoint}")
+            else:
+                raise GitHubError(f"Слишком много страниц GitHub: {endpoint}")
         return out
 
     def build_report(self, project: str, repo: str, chosen: BuildStatus) -> BuildReport:

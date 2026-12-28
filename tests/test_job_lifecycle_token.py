@@ -24,6 +24,7 @@ def test_store_reused_job_number_rejects_old_tokens(tmp_path):
 
 def test_cli_close_retry_and_terminal_status(tmp_path, monkeypatch):
     db = tmp_path / "state.db"
+    monkeypatch.setenv("JWU_DB_PATH", str(db))
     monkeypatch.setattr(cli, "_store", lambda: Store(db))
     # A timestamp alone must not be able to identify a lifecycle transition.
     monkeypatch.setattr(store_module, "_now", lambda: "2026-12-02T10:22:00+00:00")

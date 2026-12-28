@@ -46,7 +46,10 @@ def _run(cmd: list[str]) -> tuple[int, str]:
         env = {k: v for k, v in env.items() if not k.startswith("GIT_")}
         env.update(GIT_OPTIONAL_LOCKS="0", GIT_NO_LAZY_FETCH="1", GIT_NO_REPLACE_OBJECTS="1", GIT_TERMINAL_PROMPT="0")
     try:
-        code, stdout, stderr = bounded_process.run(cmd, env=env)
+        if cmd[0] == "docker" and cmd[3:5] == ["container", "stop"]:
+            code, stdout, stderr = bounded_process.run(cmd, env=env, timeout=60)
+        else:
+            code, stdout, stderr = bounded_process.run(cmd, env=env)
     except (OSError, subprocess.TimeoutExpired):
         return 2, ""
     return (2 if stderr else code), os.fsdecode(stdout)
@@ -59,14 +62,28 @@ def _job(store: Store, job_id: int) -> Job:
     return job
 
 
-def _owner(job: Job, session: str) -> int | None:
-    # A trusted local adapter supplies a role selector, not client authentication.
-    if not session or session == "без имени":
+def _owner(job: Job, session: str, *, after_close: bool = False) -> int | None:
+    # Only a previously previewed close can use the assignment immediately before done.
+    assigned = job.closing_session if after_close and job.status == "done" else job.assigned_session
+    if not session or session == "без имени" or assigned != session:
         return None
-    claim = next((rec for rec in reversed(job.records)
-                  if rec.kind == "note" and rec.text.startswith(todo.SESSION_MARK)), None)
-    match = re.fullmatch(r"Взято сессией\s*«([^»]+)»(?::[^\n]*)?", claim.text) if claim else None
-    return claim.id if match and match[1] == session else None
+    # Store returns the assignment only for the matching lifecycle generation.
+    # One assignment per job UID. Negative IDs cannot collide with legacy
+    # journal IDs or the unclaimed CLI sentinel. Never recover authority from text.
+    legacy = [r for r in job.records if todo.looks_like_claim(r.text)]
+    if not job.assigned_key or job.uid <= 0:
+        return None
+    # Retain the original report claim for pre-transfer registrations. Historical
+    # notes cannot veto the current assignment or grant access to a former actor.
+    if len(legacy) == 1 and legacy[0].kind == "note":
+        match = re.fullmatch(r"Взято сессией\s*«([^»]+)»(?::[^\n]*)?", legacy[0].text)
+        if match and match[1] == session:
+            return legacy[0].id
+    return -job.uid
+
+
+def _claim_history(job):
+    return _hash([(r.id, r.kind, r.text) for r in job.records if todo.looks_like_claim(r.text)])
 
 
 class LocalCliSession(str):
@@ -78,7 +95,8 @@ _UNCLAIMED = 0
 
 
 def _direct_job(job: Job, session: str) -> bool:
-    return isinstance(session, LocalCliSession) and not any(todo.looks_like_claim(r.text) for r in job.records)
+    return (isinstance(session, LocalCliSession) and not job.assigned_key
+            and not any(todo.looks_like_claim(r.text) for r in job.records))
 
 
 def _check_owner(job: Job, plan: dict, session: str) -> None:
@@ -89,8 +107,12 @@ def _check_owner(job: Job, plan: dict, session: str) -> None:
                 and entries[0]["snapshot"].get("main_ref") == "refs/heads/main"
                 and entries[0]["snapshot"].get("local_losses") == []):
             return
-    elif plan["claim"] is not None and _owner(job, session) == plan["claim"] and session == plan["session"]:
+    elif (plan["claim"] is not None and session == plan["session"]
+          and ("claim_history" not in plan or plan["claim_history"] == _claim_history(job))
+          and _owner(job, session, after_close=plan["after_close"]) == plan["claim"]):
         return
+    if job.status == "active" and job.lifecycle_token != plan.get("job_generation"):
+        raise jobspace.JobSpaceError("Работа изменилась после превью: запросите новое превью")
     raise jobspace.JobSpaceError("Нужен тот же подтверждённый владелец работы или локальный CLI без назначения")
 
 
@@ -361,7 +383,8 @@ def preview(store: Store, job_id: int, *, session: str, resource_ids: list[int] 
         token = secrets.token_hex(32)
         now = time.time()
         plan = {"entries": entries, "kept": kept, "claim": epoch, "session": session if claim is not None else "",
-                "job_generation": job.lifecycle_token, "after_close": after_close, "closed_generation": None}
+                "job_generation": job.lifecycle_token, "after_close": after_close, "closed_generation": None,
+                "claim_history": _claim_history(job)}
         with _write(store):
             current = _job(store, job_id)
             _check_owner(current, plan, session)
@@ -384,6 +407,8 @@ def _load_plan(store: Store, job: Job, token: str, session: str) -> dict:
     if row is None:
         raise jobspace.JobSpaceError("Превью не найдено для этой работы, истекло или уже применялось")
     plan = json.loads(row["plan"])
+    if not plan["after_close"] and job.status != "active":
+        raise jobspace.JobSpaceError("Этот токен выдан для активной работы, без after_close")
     _check_owner(job, plan, session)
     return plan
 

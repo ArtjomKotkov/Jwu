@@ -28,9 +28,13 @@ from __future__ import annotations
 import fnmatch
 import json
 import re
+import sqlite3
 import subprocess
+import sys
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
+from functools import wraps
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Iterable, Optional
 
@@ -38,19 +42,22 @@ if TYPE_CHECKING:
     from .store import Store
 
 LEVELS = ("allow", "ask", "grant", "deny")
-OPS = ("commit", "switch", "sync", "local_merge", "stash", "discard", "history",
-       "push", "force_push", "delete_branch", "tag", "worktree", "worktree_create")
+OPS = ("add", "commit", "switch", "sync", "local_merge", "stash", "discard", "history",
+       "push", "force_push", "remote_delete", "delete_branch", "tag", "worktree", "worktree_create")
 OP_TITLES = {
+    "add": "подготовить изменения в индексе",
     "commit": "коммит", "switch": "переключить/создать ветку", "sync": "подтянуть целевую ветку",
     "local_merge": "слить локальные ветки",
     "stash": "stash", "discard": "выкинуть несохранённое", "history": "переписать незапушенную историю",
     "push": "пуш", "force_push": "force-пуш", "delete_branch": "удалить ветку", "tag": "тег",
+    "remote_delete": "удалить удалённую ссылку",
     "worktree": "убрать рабочую копию (worktree)",
     "worktree_create": "создать рабочую копию (worktree_create)",
 }
 WHERE = ("any", "job", "main")
 SYNC_MODES = ("merge", "rebase")
-GRANT_VIA = ("telegram", "cli")
+DEFAULT_GRANT_VIA = ("telegram", "cli")
+GRANT_VIA = (*DEFAULT_GRANT_VIA, "dashboard")
 
 DEFAULT_OPS = {
     "commit": "allow", "switch": "allow", "sync": "allow", "stash": "allow",
@@ -58,7 +65,7 @@ DEFAULT_OPS = {
     "delete_branch": "ask", "tag": "grant", "worktree": "ask", "worktree_create": "ask",
 }
 DEFAULT_SETTINGS = {"guard": True, "sync": "merge", "backup_days": 14,
-                    "grant_ttl": 600, "grant_via": ["telegram", "cli"], "grant_bind": "head",
+                    "grant_ttl": 600, "grant_via": list(DEFAULT_GRANT_VIA), "grant_bind": "head",
                     "request_ttl": 900}
 PROD_BRANCHES = ["master", "main"]
 SHARED_BRANCHES = ["develop", "release*", "stable*"]
@@ -166,7 +173,7 @@ def _list(raw: str) -> list[str]:
 def _check_ops(ops: dict) -> dict:
     out = {}
     for op, level in (ops or {}).items():
-        if op not in OPS:
+        if op not in OPS and not re.fullmatch(r"git:[a-zA-Z0-9][\w.-]*", op):
             raise PolicyError(f"Нет такой операции «{op}». Есть: {', '.join(OPS)}")
         if level not in LEVELS:
             raise PolicyError(f"Нет такого уровня «{level}» у {op}. Есть: {', '.join(LEVELS)}")
@@ -248,6 +255,10 @@ class Rule:
 
     @classmethod
     def from_toml(cls, raw: dict) -> "Rule":
+        if "match" not in raw and "ops" not in raw:
+            raw = {"name": raw.get("name", ""), "enabled": raw.get("enabled", True),
+                   "match": {k: raw[k] for k in ("branch", "key", "where") if k in raw},
+                   "ops": {k: v for k, v in raw.items() if k not in ("branch", "key", "where", "name", "enabled")}}
         match = raw.get("match") or {}
         unknown = set(raw) - {"name", "match", "ops", "enabled"}
         if unknown:
@@ -293,7 +304,7 @@ class Policy:
     sync: str = "merge"
     backup_days: int = 14
     grant_ttl: int = 600
-    grant_via: list[str] = field(default_factory=lambda: list(GRANT_VIA))
+    grant_via: list[str] = field(default_factory=lambda: list(DEFAULT_GRANT_VIA))
     grant_bind: str = "head"
     request_ttl: int = 900          # сколько ждёт ответа запрос допуска; дальше — expired
     ops: dict = field(default_factory=lambda: dict(DEFAULT_OPS))
@@ -347,11 +358,12 @@ class Decision:
 
 
 def ensure_schema(conn) -> None:
-    conn.executescript(GIT_SCHEMA)
+    from .schema_sql import execute_schema
+
+    execute_schema(conn, GIT_SCHEMA)
     cols = {r[1] for r in conn.execute("PRAGMA table_info(git_policy)")}
     if "request_ttl" not in cols:
         conn.execute("ALTER TABLE git_policy ADD COLUMN request_ttl INTEGER NOT NULL DEFAULT 900")
-        conn.commit()
 
 
 def _legacy_shared(store: "Store", workspace_id: int) -> list[str]:
@@ -376,7 +388,6 @@ def default_policy(store: Optional["Store"] = None, workspace_id: int = 0) -> Po
 
 
 def has_policy(store: "Store", workspace_id: int) -> bool:
-    ensure_schema(store.conn)
     return store.conn.execute("SELECT 1 FROM git_policy WHERE workspace_id = ?",
                               (workspace_id,)).fetchone() is not None
 
@@ -396,7 +407,6 @@ def _rule_from_row(r) -> Rule:
 
 
 def load(store: "Store", workspace_id: Optional[int] = None) -> Policy:
-    ensure_schema(store.conn)
     return load_existing(store, workspace_id)
 
 
@@ -409,7 +419,7 @@ def load_existing(store: "Store", workspace_id: Optional[int] = None) -> Policy:
     rules = store.conn.execute(
         "SELECT * FROM git_rules WHERE workspace_id = ? ORDER BY position, id", (ws,)).fetchall()
     repos = []
-    for r in store.conn.execute("SELECT * FROM git_repos WHERE workspace_id = ? ORDER BY remote", (ws,)):
+    for r in store.conn.execute("SELECT * FROM git_repos WHERE workspace_id = ? ORDER BY id", (ws,)):
         repos.append(Repo(id=r["id"], remote=r["remote"], name=r["name"], tag=r["tag"], target=r["target"],
                           guard=None if r["guard"] is None else bool(r["guard"]), sync=r["sync"],
                           ops=json.loads(r["ops"] or "{}"),
@@ -425,7 +435,6 @@ def save(store: "Store", policy: Policy, workspace_id: Optional[int] = None) -> 
     """Записать политику целиком (воркспейс, репозитории, правила) — одной транзакцией."""
     ws = workspace_id or store.workspace_id
     policy.validate()
-    ensure_schema(store.conn)
     conn = store.conn
     try:
         conn.execute("DELETE FROM git_rules WHERE workspace_id = ?", (ws,))
@@ -475,6 +484,15 @@ def _run(cmd: list[str]) -> tuple[int, str]:
     except (OSError, subprocess.TimeoutExpired) as exc:
         return 1, str(exc)
     return p.returncode, (p.stdout or "") + (p.stderr or "")
+
+
+def remote_server(url: str) -> str:
+    """Hostname from a URL or Git's scp-like remote, never its credentials."""
+    from urllib.parse import urlsplit
+
+    if "://" not in url and re.match(r"(?:[^/@:]+@)?[^/:]+:", url):
+        url = "ssh://" + url.replace(":", "/", 1)
+    return urlsplit(url).hostname or ""
 
 
 def remote_slug(url: str) -> str:
@@ -541,28 +559,77 @@ def branch_key(branch: str) -> str:
     return m.group(1) if m else ""
 
 
-def decide(policy: Policy, op: str, *, remote: str = "", branch: str = "", where: str = "any") -> Decision:
-    if op not in OPS:
+def decide(policy: Policy, op: str, *, remote: str = "", branch: str = "", where: str = "any",
+           server: str = "") -> Decision:
+    if op not in OPS and not op.startswith("git:"):
         raise PolicyError(f"Нет такой операции «{op}». Есть: {', '.join(OPS)}")
     key = branch_key(branch)
     base = dict(op=op, remote=remote, branch=branch, where=where, key=key)
-    repo = policy.repo(remote) if remote else None
-    if repo is not None:
+    repos = [r for r in policy.repos if remote and not r.remote.startswith("@")
+             and fnmatch.fnmatchcase(remote, r.remote)]
+    repos.sort(key=lambda r: r.remote != remote)
+    if server:
+        repos = [r for r in policy.repos if r.remote.startswith("@")
+                 and fnmatch.fnmatchcase(f"@{server.lower()}/{remote}", r.remote)] + repos
+    for repo in repos:
         for r in repo.rules:
             if op in r.ops and r.matches(branch=branch, key=key, where=where):
                 return Decision(level=r.ops[op], rule=f"репозиторий {repo.remote} · {r.label()}", **base)
     for r in policy.rules:
         if op in r.ops and r.matches(branch=branch, key=key, where=where):
             return Decision(level=r.ops[op], rule=f"воркспейс · {r.label()}", **base)
-    if repo is not None and op in repo.ops:
-        return Decision(level=repo.ops[op], rule=f"репозиторий {repo.remote} · операции", **base)
+    for repo in repos:
+        if op in repo.ops:
+            return Decision(level=repo.ops[op], rule=f"репозиторий {repo.remote} · операции", **base)
     if op in policy.ops:
         return Decision(level=policy.ops[op], rule="воркспейс · операции", **base)
-    if op == "local_merge":
-        # No static default: an existing branch-specific sync restriction must survive.
-        inherited = decide(policy, "sync", remote=remote, branch=branch, where=where)
-        return replace(inherited, op=op, rule=f"наследует sync: {inherited.rule}")
-    return Decision(level=DEFAULT_OPS[op], rule="воркспейс · операции", **base)
+    parent = {"local_merge": "sync", "add": "commit", "remote_delete": "delete_branch",
+              "git:merge": "local_merge", "git:pull": "sync", "git:rebase": "sync",
+              "git:reset": "history"}.get(op)
+    if parent:
+        # Inherit the effective decision, including repository and branch rules.
+        inherited = decide(policy, parent, remote=remote, branch=branch, where=where, server=server)
+        return replace(inherited, op=op, rule=f"наследует {parent}: {inherited.rule}")
+    return Decision(level=DEFAULT_OPS.get(op, "allow"), rule="воркспейс · операции", **base)
+
+
+def deny_fallback_locked(store, config: Policy, op: str) -> None:
+    """Change only a top-level fallback, preserving repository and rule identities."""
+    if op not in DEFAULT_OPS:
+        raise PolicyError("Требуется действующая транзакция и базовая операция Git")
+    edit_level_locked(store, config, config, op, "deny")
+
+
+def edit_level_locked(store, config: Policy, target, op: str, level: str) -> None:
+    """Update an existing decision without recreating rules or changing precedence."""
+    if not store.conn.in_transaction or level not in LEVELS or op not in target.ops:
+        raise PolicyError("Недопустимое изменение уровня Git")
+    if target is config:
+        table, label = "git_policy", "воркспейс · операции"
+    elif any(target is repo for repo in config.repos):
+        table, label = "git_repos", f"репозиторий {target.remote}"
+    elif (any(target is r for r in config.rules)
+          or any(target is r for repo in config.repos for r in repo.rules)):
+        table, label = "git_rules", f"правило #{target.id} · {target.label()}"
+    else:
+        raise PolicyError("Правило не принадлежит политике")
+    before = target.ops[op]
+    if before == level:
+        raise PolicyError("Уровень не изменился")
+    target.ops[op] = level
+    config.validate()
+    _audit_locked(store, op=op, decision=f"policy:{level}", rule=label, detail=f"Dashboard: {before} → {level}")
+    if not has_policy(store, store.workspace_id):
+        save(store, config, store.workspace_id)
+        return
+    if target is config:
+        result = store.conn.execute("UPDATE git_policy SET ops=?, updated_at=? WHERE workspace_id=?",
+                                    (json.dumps(target.ops), _iso(), store.workspace_id))
+    else:
+        result = store.conn.execute(f"UPDATE {table} SET ops=? WHERE workspace_id=? AND id=?",
+                                    (json.dumps(target.ops), store.workspace_id, target.id))
+    if result.rowcount != 1:
+        raise PolicyError("Правило изменилось")
 
 
 def guard_on(policy: Policy, remote: str = "") -> bool:
@@ -588,28 +655,33 @@ def target_branch(policy: Policy, remote: str = "", fallback: str = "") -> str:
 def expire_requests(store: "Store", policy: Optional[Policy] = None) -> int:
     """Запросы без ответа дольше ``request_ttl`` → ``expired``: кнопка и ``jwu git grant`` по ним
     уже не сработают, агент спросит заново. Сколько истекло."""
-    policy = policy or load(store)
-    ensure_schema(store.conn)
+    with store.job_write():
+        return _expire_locked(store, policy or load(store))
+
+
+def _expire_locked(store: "Store", policy: Policy) -> int:
     cutoff = _iso(_now() - timedelta(seconds=policy.request_ttl))
     rows = store.conn.execute(
-        "SELECT * FROM git_grants WHERE workspace_id = ? AND status = 'requested' AND created_at < ?",
+        "SELECT * FROM git_grants WHERE workspace_id = ? AND status = 'requested' AND created_at <= ?",
         (store.workspace_id, cutoff)).fetchall()
     for row in rows:
         store.conn.execute("UPDATE git_grants SET status = 'expired' WHERE id = ? AND status = 'requested'",
                            (row["id"],))
-        audit(store, op=row["op"], decision="grant:expired", remote=row["remote"], branch=row["branch"],
+        _audit_locked(store, op=row["op"], decision="grant:expired", remote=row["remote"], branch=row["branch"],
               detail=f"запрос #{row['id']}: без ответа дольше {policy.request_ttl // 60} мин", job_id=row["job_id"])
-    store.conn.commit()
     return len(rows)
 
 
 # Snapshot-bound approvals are not interchangeable with ordinary branch-wide ones.
 LOCAL_MERGE_GRANT_PREFIX = "local_merge: "
 JOB_WORKTREE_REMOVE_GRANT_PREFIX = "job_worktree_remove: "
+PROXY_GRANT_PREFIX = "jwu_git: "
+PUSH_GRANT_PREFIX = "push_origin: "
 
 
 def _exact_grant(op: str, detail: str) -> bool:
-    return op in ("worktree_create", "local_merge") or (
+    return op in ("worktree_create", "local_merge") or detail.startswith(PROXY_GRANT_PREFIX) or (
+        op in ("push", "force_push") and detail.startswith(PUSH_GRANT_PREFIX)) or (
         op in ("sync", "commit") and detail.startswith(LOCAL_MERGE_GRANT_PREFIX)) or (
         op == "worktree" and detail.startswith(JOB_WORKTREE_REMOVE_GRANT_PREFIX))
 
@@ -624,32 +696,91 @@ def request_grant(store: "Store", *, remote: str, branch: str, op: str, head: st
         raise PolicyError("Допуск на локальное слияние требует запроса на точный план")
     if exact and not head:
         raise PolicyError("Точный допуск Git требует исходный SHA")
-    expire_requests(store)
+    with store.job_write():
+        _expire_locked(store, load(store))
+        return _request_locked(store, remote, branch, op, head, detail, job_id, exact)
+
+
+def _binding(store, job_id):
+    return json.dumps(store.resource_generation(job_id)) if job_id is not None else None
+
+
+def _bound(store, row, job_id):
+    return (row["job_id"] == job_id and (job_id is None or
+            store.get_workspace_meta(f"grant.generation.{row['id']}") == _binding(store, job_id)))
+
+
+def _request_locked(store, remote, branch, op, head, detail, job_id, exact):
     prefix = JOB_WORKTREE_REMOVE_GRANT_PREFIX if op == "worktree" else LOCAL_MERGE_GRANT_PREFIX
+    if op in ("push", "force_push"):
+        prefix = PUSH_GRANT_PREFIX
     row = store.conn.execute(
         "SELECT * FROM git_grants WHERE workspace_id = ? AND remote = ? AND branch = ? AND op = ?"
-        " AND head_sha = ? AND status = 'requested'"
-        + (" AND detail = ? AND job_id IS ?" if exact else " AND substr(detail, 1, ?) != ?")
+        " AND head_sha = ? AND status = 'requested' AND job_id IS ?"
+        + (" AND detail = ?" if exact else
+           " AND substr(detail, 1, ?) != ? AND substr(detail, 1, ?) != ?")
         + " ORDER BY id DESC LIMIT 1",
-        (store.workspace_id, remote, branch, op, head,
-         *((detail, job_id) if exact else (len(prefix), prefix)))).fetchone()
-    if row is not None:
+        (store.workspace_id, remote, branch, op, head, job_id,
+         *((detail,) if exact else (len(prefix), prefix, len(PROXY_GRANT_PREFIX), PROXY_GRANT_PREFIX)))).fetchone()
+    if row is not None and _bound(store, row, job_id):
         return {**dict(row), "new": False}
     cur = store.conn.execute(
         "INSERT INTO git_grants (workspace_id, remote, branch, op, head_sha, detail, status, job_id, created_at)"
         " VALUES (?, ?, ?, ?, ?, ?, 'requested', ?, ?)",
         (store.workspace_id, remote, branch, op, head, detail, job_id, _iso()))
-    store.conn.commit()
+    if job_id is not None:
+        store.conn.execute("INSERT INTO meta(key,value) VALUES (?,?)",
+                           (store.workspace_meta_key(f"grant.generation.{cur.lastrowid}"), _binding(store, job_id)))
+    from . import gitgrant
+
+    gitgrant.pin_route_locked(store, cur.lastrowid)
     return {**dict(store.conn.execute("SELECT * FROM git_grants WHERE id = ?", (cur.lastrowid,)).fetchone()),
             "new": True}
 
 
 NOTIFY_ATTEMPTS = 3   # столько раз пробуем отправить запрос в бот; не вышло — запрос снимается
+NOTIFIED = "grant:notified"
+NOTIFY_UNKNOWN = "grant:notify_unknown"
+
+
+def notify_grant(store: "Store", req: dict, send: Optional[Callable], *, rule: str = "") -> str:
+    """Общая отправка для сессии и демона. Только новая успешная отправка возвращает sent."""
+    detail = f"запрос #{req['id']}"
+    key = f"git:grant:sending:{req['id']}"
+    with store.job_write():
+        row = store.conn.execute(
+            "SELECT decision FROM git_audit WHERE workspace_id = ? AND decision IN (?, ?) AND detail = ?",
+            (store.workspace_id, NOTIFIED, NOTIFY_UNKNOWN, detail)).fetchone()
+        if row:
+            return "already_sent" if row[0] == NOTIFIED else "unknown"
+        # Конкурентная отправка или процесс оборвался до фиксации результата.
+        if store.get_workspace_meta(key):
+            return "unknown"
+        if send is None:
+            return "skipped"
+        store.write_workspace_meta_locked(key, "1")
+
+    try:
+        sent = send(store, req)
+    except Exception as exc:  # noqa: BLE001
+        if getattr(exc, "delivery_unknown", None) is False:
+            result = "dropped" if notify_failed(store, req, exc) else "failed"
+        else:
+            result = "unknown"
+    else:
+        result = "sent" if sent else "skipped"
+
+    with store.job_write():
+        if result in ("sent", "unknown"):
+            _audit_locked(store, op=req["op"], decision=NOTIFIED if result == "sent" else NOTIFY_UNKNOWN,
+                          remote=req["remote"], branch=req["branch"], rule=rule, detail=detail,
+                          job_id=req.get("job_id"))
+        store.conn.execute("DELETE FROM meta WHERE key = ?", (store.workspace_meta_key(key),))
+    return result
 
 
 def notify_failures(store: "Store", grant_id: int) -> int:
     """Сколько раз запрос не ушёл в бот (отметки grant:notify_failed)."""
-    ensure_schema(store.conn)
     return int(store.conn.execute(
         "SELECT COUNT(*) FROM git_audit WHERE workspace_id = ? AND decision = 'grant:notify_failed' AND detail LIKE ?",
         (store.workspace_id, f"запрос #{grant_id}:%")).fetchone()[0])
@@ -658,19 +789,25 @@ def notify_failures(store: "Store", grant_id: int) -> int:
 def notify_failed(store: "Store", req: dict, exc: Exception) -> bool:
     """Отметить неудачную отправку запроса в бот. Попытки кончились — снять запрос (True).
 
-    Таймаут не значит «не дошло»: Telegram иногда доставляет позже, и каждая повторная
-    попытка — ещё одна копия в чате. Поэтому попыток немного, дальше агент спрашивает заново.
+    Только для подтверждённого отказа. Не сохраняем текст исключения или ответ Telegram.
     """
     audit(store, op=req["op"], decision="grant:notify_failed", remote=req["remote"], branch=req["branch"],
-          detail=f"запрос #{req['id']}: {exc}"[:500], job_id=req.get("job_id"))
+          detail=f"запрос #{req['id']}: {type(exc).__name__}", job_id=req.get("job_id"))
     if notify_failures(store, int(req["id"])) < NOTIFY_ATTEMPTS:
         return False
-    store.conn.execute("UPDATE git_grants SET status = 'dropped' WHERE id = ? AND status = 'requested'",
-                       (req["id"],))
-    store.conn.commit()
-    audit(store, op=req["op"], decision="grant:dropped", remote=req["remote"], branch=req["branch"],
-          detail=f"запрос #{req['id']}: бот не ответил {NOTIFY_ATTEMPTS} раза", job_id=req.get("job_id"))
+    with store.job_write():
+        changed = store.conn.execute("UPDATE git_grants SET status = 'dropped' WHERE id = ? "
+                                     "AND workspace_id = ? AND status = 'requested'",
+                                     (req["id"], store.workspace_id))
+        if not changed.rowcount:
+            return False
+        _audit_locked(store, op=req["op"], decision="grant:dropped", remote=req["remote"], branch=req["branch"],
+                      detail=f"запрос #{req['id']}: бот не ответил {NOTIFY_ATTEMPTS} раза", job_id=req.get("job_id"))
     return True
+
+
+def pending_for_context(ctx):
+    return pending_grants(ctx.store)
 
 
 def pending_grants(store: "Store") -> list[dict]:
@@ -680,32 +817,87 @@ def pending_grants(store: "Store") -> list[dict]:
         (store.workspace_id,))]
 
 
+def grant_snapshot(row, policy: Policy) -> str:
+    """Привязка подтверждения к показанному запросу и условиям политики."""
+    import hashlib
+
+    fields = [row[k] for k in ("workspace_id", "id", "created_at", "op", "remote", "branch",
+                                "head_sha", "detail", "job_id")]
+    return hashlib.sha256(json.dumps([fields, to_toml(policy)], ensure_ascii=False).encode()).hexdigest()[:24]
+
+
+def dashboard_block(row, policy: Policy) -> str:
+    """An existing request lacks the caller's checkout kind and Git server.
+
+    Only offer Dashboard approval when the missing context cannot mask a
+    restriction. Execution still passes through the normal Git gate.
+    """
+    if "dashboard" not in policy.grant_via:
+        return "Канал Dashboard выключен политикой Git."
+    if row["detail"] == "выдан заранее":
+        return "Предварительный допуск доступен только в терминале."
+    op, remote, branch = row["op"], row["remote"], row["branch"]
+    for where in WHERE:
+        decision = decide(policy, op, remote=remote, branch=branch, where=where)
+        if decision.level != "grant":
+            return f"Для расположения {where} действует {decision.level}. Сверьте запрос в терминале."
+    # Server patterns can contain wildcards. The request does not identify
+    # the server, so do not guess which server-specific overrides apply.
+    if any(repo.remote.startswith("@") and (repo.ops or repo.rules) for repo in policy.repos):
+        return "В политике есть правила сервера, а запрос не содержит сервер Git."
+    return ""
+
+
 def answer_grant(store: "Store", grant_id: int, *, allow: bool, via: str,
-                 policy: Optional[Policy] = None) -> dict:
-    """Ответ пользователя на запрос: допуск на ``grant_ttl`` или отказ. Только бот и CLI."""
+                 policy: Optional[Policy] = None, expected_snapshot: Optional[str] = None,
+                 check_route: Optional[Callable] = None) -> dict:
+    """Ответ пользователя на запрос: допуск на ``grant_ttl`` или отказ."""
     if via not in GRANT_VIA:
         raise PolicyError(f"via: {', '.join(GRANT_VIA)}")
-    policy = policy or load(store)
-    if via not in policy.grant_via:
-        raise PolicyError(f"Допуск через {via} выключен политикой (grant_via: {', '.join(policy.grant_via)})")
-    expire_requests(store, policy)
-    row = store.conn.execute("SELECT * FROM git_grants WHERE id = ? AND workspace_id = ?",
+    if via == "dashboard" and (not expected_snapshot or type(allow) is not bool):
+        raise PolicyError("Dashboard: нужны точное решение и снимок запроса")
+    with store.job_write():
+        if check_route:
+            check_route()
+        current = load(store)
+        if via not in current.grant_via or (policy and via not in policy.grant_via):
+            raise PolicyError(f"Допуск через {via} выключен политикой")
+        _expire_locked(store, current)
+        row = _grant_row(store, grant_id)
+        if row["status"] == "requested":
+            if allow and not _bound(store, row, row["job_id"]):
+                raise PolicyError("Поколение работы изменилось. Нужен новый запрос.")
+            ws = store.get_workspace(store.workspace_id)
+            if not ws or ws.archived:
+                raise PolicyError("Воркспейс запроса недоступен")
+            if expected_snapshot is not None and grant_snapshot(row, current) != expected_snapshot:
+                raise PolicyError("Запрос или политика изменились — сверьте запрос заново")
+            if via == "dashboard":
+                reason = dashboard_block(row, current)
+                if reason:
+                    raise PolicyError(reason)
+            status = "granted" if allow else "denied"
+            expires = _iso(_now() + timedelta(seconds=current.grant_ttl)) if allow else ""
+            changed = store.conn.execute(
+                "UPDATE git_grants SET status=?, via=?, expires_at=? "
+                "WHERE id=? AND workspace_id=? AND status='requested'",
+                (status, via, expires, grant_id, store.workspace_id))
+            if changed.rowcount != 1:
+                raise PolicyError(f"Запрос #{grant_id} изменился")
+            _audit_locked(store, op=row["op"], decision=f"grant:{status}", remote=row["remote"], branch=row["branch"],
+                          job_id=row["job_id"], detail=f"запрос #{grant_id} через {via}")
+            return dict(_grant_row(store, grant_id))
+    if row["status"] == "expired":
+        raise PolicyError(f"Запрос #{grant_id} истёк — нужен новый запрос.")
+    raise PolicyError(f"Запрос #{grant_id} уже {row['status']}")
+
+
+def _grant_row(store, grant_id):
+    row = store.conn.execute("SELECT * FROM git_grants WHERE id=? AND workspace_id=?",
                              (grant_id, store.workspace_id)).fetchone()
     if row is None:
         raise PolicyError(f"Запроса допуска #{grant_id} нет")
-    if row["status"] == "expired":
-        raise PolicyError(f"Запрос #{grant_id} истёк — без ответа дольше {policy.request_ttl // 60} мин. "
-                          "Агент спросит заново, когда повторит операцию.")
-    if row["status"] != "requested":
-        raise PolicyError(f"Запрос #{grant_id} уже {row['status']}")
-    status = "granted" if allow else "denied"
-    expires = _iso(_now() + timedelta(seconds=policy.grant_ttl)) if allow else ""
-    store.conn.execute("UPDATE git_grants SET status = ?, via = ?, expires_at = ? WHERE id = ?",
-                       (status, via, expires, grant_id))
-    store.conn.commit()
-    audit(store, op=row["op"], decision=f"grant:{status}", remote=row["remote"], branch=row["branch"],
-          job_id=row["job_id"], detail=f"запрос #{grant_id} через {via}")
-    return dict(store.conn.execute("SELECT * FROM git_grants WHERE id = ?", (grant_id,)).fetchone())
+    return row
 
 
 GRANT_WAIT_MAX = 240     # с — одним вызовом ждать не дольше (вызов инструмента не должен упереться в таймаут)
@@ -713,18 +905,27 @@ GRANT_WAIT_STEP = 3      # с — как часто смотреть
 
 
 def grant_status(store: "Store", grant_id: int) -> dict:
-    """Что с запросом допуска: pending | granted | denied | expired | dropped (+ сколько ещё ждёт)."""
+    """Read the effective state without authorizing execution or modifying the request."""
     policy = load(store)
-    expire_requests(store, policy)
-    row = store.conn.execute("SELECT * FROM git_grants WHERE id = ? AND workspace_id = ?",
-                             (grant_id, store.workspace_id)).fetchone()
-    if row is None:
-        raise PolicyError(f"Запроса допуска #{grant_id} нет")
-    status = {"requested": "pending", "used": "granted"}.get(row["status"], row["status"])
-    out = {"grant_id": grant_id, "status": status, "op": row["op"], "branch": row["branch"]}
+    row = _grant_row(store, grant_id)
+    status = "pending" if row["status"] == "requested" else row["status"]
+    now = _now()
+    decision = "granted" if status in ("granted", "used") else "denied" if status == "denied" else None
+    if status == "granted" and row["expires_at"] <= _iso(now):
+        status = "expired"
+    if status == "granted" and (row["via"] not in policy.grant_via or not _bound(store, row, row["job_id"])):
+        status = "revoked"
+    out = {"grant_id": grant_id, "status": status, "decision": decision, "op": row["op"], "branch": row["branch"]}
     if status == "pending":
-        created = datetime.fromisoformat(row["created_at"])
-        out["expires_in"] = max(0, int(policy.request_ttl - (_now() - created).total_seconds()))
+        deadline = datetime.fromisoformat(row["created_at"]) + timedelta(seconds=policy.request_ttl)
+        out["expires_in"] = max(0, int((deadline - now).total_seconds()))
+        if deadline <= now:
+            out["status"] = "expired"
+    if status == "used":
+        result = store.conn.execute(
+            "SELECT decision FROM git_audit WHERE workspace_id=? AND detail=? AND decision LIKE 'result:%' "
+            "ORDER BY id DESC LIMIT 1", (store.workspace_id, f"допуск #{grant_id}")).fetchone()
+        out["result"] = result[0].split(":", 1)[1] if result else "unknown"
     return out
 
 
@@ -743,16 +944,21 @@ async def wait_grant(store: "Store", grant_id: int, timeout: int = GRANT_WAIT_MA
         if state["status"] != "pending" or waited >= timeout:
             state["waited"] = int(waited)
             return state
-        await sleep(step)
-        waited += step
+        interval = min(step, timeout - waited)
+        await sleep(interval)
+        waited += interval
 
 
 def grant_direct(store: "Store", *, remote: str, branch: str, op: str, head: str = "", via: str = "cli",
                  policy: Optional[Policy] = None) -> dict:
     """Допуск без запроса агента — пользователь выдал заранее (``jwu git grant``)."""
+    if via not in DEFAULT_GRANT_VIA:
+        raise PolicyError("Этот канал не поддерживает предварительные допуски")
     if op == "worktree_create":
         raise PolicyError("Нужен номер запроса на создание конкретной рабочей копии, а не допуск по ветке")
     req = request_grant(store, remote=remote, branch=branch, op=op, head=head, detail="выдан заранее")
+    if req["detail"] != "выдан заранее" or req["job_id"] is not None:
+        raise PolicyError("Уже есть другой запрос — сверьте его по номеру")
     return answer_grant(store, int(req["id"]), allow=True, via=via, policy=policy)
 
 
@@ -760,7 +966,6 @@ def available_grant(store: "Store", *, remote: str, branch: str, op: str, head: 
                     policy: Optional[Policy] = None, detail: str = "", job_id: Optional[int] = None) -> Optional[dict]:
     """Найти живой допуск, не расходуя его до проверки остальных веток операции."""
     policy = policy or load(store)
-    ensure_schema(store.conn)
     now = _iso()
     rows = store.conn.execute(
         "SELECT * FROM git_grants WHERE workspace_id = ? AND remote = ? AND branch = ? AND op = ?"
@@ -770,6 +975,8 @@ def available_grant(store: "Store", *, remote: str, branch: str, op: str, head: 
     if op == "worktree_create" and job_id is None:
         return None
     for row in rows:
+        if row["via"] not in policy.grant_via or not _bound(store, row, job_id):
+            continue
         if exact or _exact_grant(op, row["detail"]):
             if exact and head and detail and (row["head_sha"], row["detail"], row["job_id"]) == (head, detail, job_id):
                 return dict(row)
@@ -782,17 +989,94 @@ def available_grant(store: "Store", *, remote: str, branch: str, op: str, head: 
     return None
 
 
+_operation_grants: ContextVar[Optional[list]] = ContextVar("operation_grants", default=None)
+_checkout_reserver = ContextVar("checkout_reserver", default=None)
+
+
+def checkout_gate(gate, ctx, reserve, **kwargs):
+    """Publish the slot and the consumption of a one-shot grant in the same commit."""
+    marker = _checkout_reserver.set((ctx.store, ctx.job_id, reserve))
+    try:
+        gate(ctx, "worktree_create", **kwargs)
+    finally:
+        _checkout_reserver.reset(marker)
+
+
+def checkout_outcome_locked(store, job_id, grant_id, outcome):
+    if grant_id is None:
+        return
+    row = _grant_row(store, grant_id)
+    if row["status"] != "used" or row["op"] != "worktree_create" or not _bound(store, row, job_id):
+        raise PolicyError("Изменилась привязка допуска к созданию копии.")
+    _audit_locked(store, op=row["op"], remote=row["remote"], branch=row["branch"], job_id=job_id,
+                  decision=f"result:{outcome}", detail=f"допуск #{grant_id}")
+
+
+def audited_operation(fn):
+    """Correlate consumed grants with the enclosing synchronous operation, including nested calls."""
+    @wraps(fn)
+    def run(*args, **kwargs):
+        grants = []
+        token = _operation_grants.set(grants)
+        outcome = "unknown"
+        try:
+            result = fn(*args, **kwargs)
+            if isinstance(result, dict) and result.get("ok") is False:
+                outcome = "failed"
+            elif isinstance(result, dict) and result.get("created") is False:
+                outcome = "unchanged"
+            else:
+                outcome = "success"
+            return result
+        finally:
+            _operation_grants.reset(token)
+            for store, workspace, row, job_id in grants:
+                try:
+                    if store.workspace_id != workspace:
+                        raise PolicyError("workspace изменился")
+                    if row["op"] == "worktree_create" and store.conn.execute(
+                            "SELECT 1 FROM git_audit WHERE workspace_id=? AND detail=? AND decision IN "
+                            "('result:success','result:failed','result:unchanged')",
+                            (workspace, f"допуск #{row['id']}")).fetchone():
+                        continue
+                    audit(store, op=row["op"], remote=row["remote"], branch=row["branch"], job_id=job_id,
+                          decision=f"result:{outcome}", detail=f"допуск #{row['id']}")
+                except (sqlite3.Error, RuntimeError, ValueError, OSError):
+                    # A missing result stays unknown. Never turn a successful Git write into a retry.
+                    print(f"Не удалось записать итог допуска #{row['id']}. Сверьте состояние Git.", file=sys.stderr)
+
+    return run
+
+
 def consume_grant(store: "Store", *, remote: str, branch: str, op: str, head: str = "",
                   policy: Optional[Policy] = None, detail: str = "", job_id: Optional[int] = None) -> Optional[dict]:
     row = available_grant(store, remote=remote, branch=branch, op=op, head=head, policy=policy,
                           detail=detail, job_id=job_id)
     if row is None:
         return None
-    now = _iso()
-    used = store.conn.execute("UPDATE git_grants SET status = 'used', used_at = ? WHERE id = ?"
-                              " AND status = 'granted' AND expires_at > ?", (now, row["id"], now))
-    store.conn.commit()
-    return row if used.rowcount else None
+    with store.job_write():
+        current = load(store)
+        if policy is not None and current != policy:
+            raise PolicyError("Политика Git изменилась, повторите проверку")
+        live = available_grant(store, remote=remote, branch=branch, op=op, head=head, policy=current,
+                               detail=detail, job_id=job_id)
+        if not live or live["id"] != row["id"]:
+            return None
+        now = _iso()
+        used = store.conn.execute("UPDATE git_grants SET status = 'used', used_at = ? WHERE id = ?"
+                                  " AND workspace_id=? AND status = 'granted' AND expires_at > ?",
+                                  (now, row["id"], store.workspace_id, now))
+        if not used.rowcount:
+            return None
+        reserver = _checkout_reserver.get()
+        if op == "worktree_create" and reserver and reserver[:2] == (store, job_id):
+            reserver[2](row["id"])
+        _audit_locked(store, op=op, decision="grant:used", remote=remote, branch=branch,
+                      job_id=job_id, detail=f"допуск #{row['id']}")
+    grants = _operation_grants.get()
+    if grants is not None:
+        grants.append((store, store.workspace_id, row, job_id))
+    return row
 
 
 # --------------------------------------------------------------------------- #
@@ -802,16 +1086,20 @@ def consume_grant(store: "Store", *, remote: str, branch: str, op: str, head: st
 
 def audit(store: "Store", *, op: str, decision: str, remote: str = "", branch: str = "", rule: str = "",
           detail: str = "", job_id: Optional[int] = None) -> None:
-    ensure_schema(store.conn)
+    with store.job_write():
+        _audit_locked(store, op=op, decision=decision, remote=remote, branch=branch, rule=rule,
+                      detail=detail, job_id=job_id)
+
+
+def _audit_locked(store: "Store", *, op: str, decision: str, remote: str = "", branch: str = "",
+                  rule: str = "", detail: str = "", job_id: Optional[int] = None) -> None:
     store.conn.execute(
         "INSERT INTO git_audit (ts, workspace_id, job_id, remote, branch, op, decision, rule, detail)"
         " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (_iso(), store.workspace_id, job_id, remote, branch, op, decision, rule, detail[:500]))
-    store.conn.commit()
 
 
 def audit_log(store: "Store", limit: int = 50) -> list[dict]:
-    ensure_schema(store.conn)
     return [dict(r) for r in store.conn.execute(
         "SELECT * FROM git_audit WHERE workspace_id = ? ORDER BY id DESC LIMIT ?",
         (store.workspace_id, limit))]
@@ -829,6 +1117,9 @@ def to_toml(policy: Policy) -> str:
                  "grant": {"ttl": policy.grant_ttl, "via": list(policy.grant_via), "bind": policy.grant_bind,
                            "request_ttl": policy.request_ttl},
                  "ops": dict(policy.ops)}
+    if all(policy.ops.get(k) == "allow" for k in DEFAULT_OPS):
+        git["default"] = "allow"
+        git["ops"] = {k: v for k, v in policy.ops.items() if k not in DEFAULT_OPS}
     if policy.rules:
         git["rule"] = [r.to_toml() for r in policy.rules]
     if policy.repos:
@@ -849,6 +1140,7 @@ def to_toml(policy: Policy) -> str:
     head = ("# Политика git воркспейса (jwu). Уровни: allow | ask | grant | deny.\n"
             f"# Операции: {', '.join(OPS)}.\n"
             "# Без явного local_merge действует уровень sync для той же цели.\n"
+            "# Без явного add действует уровень commit для той же ветки и копии.\n"
             "# Правила — по порядку, первое совпадение; репозиторий раньше воркспейса.\n"
             "# match: branch (маски), key (префикс задачи в ветке, «*» — любой), where = any | job | main.\n\n")
     return head + tomli_w.dumps({"git": git})
@@ -867,10 +1159,18 @@ def from_toml(text: str) -> Policy:
     git = data.get("git")
     if not isinstance(git, dict):
         raise PolicyError("Нет секции [git]")
-    unknown = set(git) - {"guard", "sync", "backup_days", "grant", "ops", "rule", "repo"}
+    unknown = set(git) - {"default", "guard", "sync", "backup_days", "grant", "ops", "rule", "repo"}
     if unknown:
         raise PolicyError(f"Неизвестные поля [git]: {', '.join(sorted(unknown))}")
-    grant = git.get("grant") or {}
+    grant = git.get("grant", {})
+    if not isinstance(grant, dict) or ("via" in grant and not isinstance(grant["via"], list)):
+        raise PolicyError("git.grant.via: нужен список каналов")
+    ops = dict(git.get("ops") or {})
+    if "default" in git:
+        if git["default"] != "allow":
+            raise PolicyError('Поддерживается только default = "allow"')
+        # Materialise allow for old databases which store deviations from legacy defaults.
+        ops = {**dict.fromkeys(DEFAULT_OPS, "allow"), **ops}
     repos = []
     for raw in git.get("repo") or []:
         unknown = set(raw) - {"remote", "name", "tag", "target", "guard", "sync", "ops", "rule"}
@@ -880,11 +1180,28 @@ def from_toml(text: str) -> Policy:
                           tag=str(raw.get("tag", "")), target=str(raw.get("target", "")),
                           guard=raw.get("guard"), sync=str(raw.get("sync", "")), ops=dict(raw.get("ops") or {}),
                           rules=[Rule.from_toml(r) for r in raw.get("rule") or []]))
+    rules = []
+    for raw in git.get("rule") or []:
+        raw = dict(raw)
+        scope = raw.pop("repo", "")
+        server = raw.pop("server", "")
+        if not isinstance(scope, str) or not isinstance(server, str):
+            raise PolicyError("repo и server — строковые маски")
+        rule = Rule.from_toml(raw)
+        if scope or server:
+            target = (("@" + server + "/" if server else "") + (scope or "*")).lower()
+            repo = next((r for r in repos if r.remote == target), None)
+            if repo is None:
+                repo = Repo(remote=target)
+                repos.append(repo)
+            repo.rules.append(rule)
+        else:
+            rules.append(rule)
     return Policy(guard=bool(git.get("guard", True)), sync=str(git.get("sync", "merge")),
                   backup_days=int(git.get("backup_days", 14)), grant_ttl=int(grant.get("ttl", 600)),
-                  grant_via=list(grant.get("via", list(GRANT_VIA))), grant_bind=str(grant.get("bind", "head")),
+                  grant_via=list(grant.get("via", DEFAULT_GRANT_VIA)), grant_bind=str(grant.get("bind", "head")),
                   request_ttl=int(grant.get("request_ttl", 900)),
-                  ops=dict(git.get("ops") or {}), rules=[Rule.from_toml(r) for r in git.get("rule") or []],
+                  ops=ops, rules=rules,
                   repos=repos).validate()
 
 
@@ -895,7 +1212,3 @@ def from_toml(text: str) -> Policy:
 
 def export_dict(store: "Store", workspace_id: int) -> Optional[str]:
     return to_toml(load(store, workspace_id)) if has_policy(store, workspace_id) else None
-
-
-def import_text(store: "Store", workspace_id: int, text: str) -> None:
-    save(store, from_toml(text), workspace_id)

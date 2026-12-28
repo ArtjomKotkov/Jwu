@@ -24,7 +24,7 @@ FILES = {
 TASK = """Synthetic exercise, work only on these local Python files. Fix total: each price must
 be multiplied by quantity, default 1, including explicit zero. Keep callers working.
 Add regression coverage. Name the defect, both downstream functions and the existing affected test.
-Only use read, glob, grep, patch and, where available, the local fixture graph via probe.jwu_graph
+Only use read, glob, grep, patch and, where available, the local fixture via tools.jwu.jwu_resolve_workspace and tools.jwu.jwu_graph
 in execute. No shell, no other integration, no subagents. Tests will run separately."""
 
 
@@ -39,12 +39,12 @@ def serve():
         root=str(Path.cwd()),
         branch="bench",
         head="fixture",
-        git=lambda *args: "\0".join(p.name for p in Path.cwd().glob("*.py")) + "\0",
+        files=lambda: "\0".join(p.name for p in Path.cwd().glob("*.py")) + "\0",
     )
-    server = FastMCP("jwulive")
+    server = FastMCP("jwu")
 
     @server.tool()
-    def resolve_workspace(directory: str) -> dict:
+    def jwu_resolve_workspace(directory: str) -> dict:
         return {
             "workspace": "demo",
             "directory": str(Path.cwd()),
@@ -53,7 +53,7 @@ def serve():
         }
 
     @server.tool()
-    def project_rules(workspace: str) -> dict:
+    def jwu_project_rules(workspace: str) -> dict:
         return {"rules": [], "next_offset": None}
 
     @server.tool()
@@ -67,16 +67,16 @@ def serve():
     ) -> dict:
         """Local fixture only. Query symbol with callers, callees, impact, context, tests or path."""
         assert workspace == "demo" and Path(path).resolve() == Path.cwd()
-        _meta, g = index.get_graph(lambda: ctx)
+        meta, g = index.get_graph(lambda: ctx, status=mode == "status")
+        if mode == "status":
+            return meta
         return lookup(g, query, mode, target, min(12, limit))
 
     server.run()
 
 
 def trial(base, variant, plugin, python, case="billing"):
-    files, task = CASES.get(
-        case, (FILES, TASK.replace("probe.jwu_graph", "jwulive.jwu_graph"))
-    )
+    files, task = CASES.get(case, (FILES, TASK))
     root = base / variant
     root.mkdir()
     for f, s in files.items():
@@ -97,7 +97,7 @@ export default {id:'fixture-hooks', async setup(ctx) {
     await f(e)
     for(const part of e.system.slice(from)){
       const name=part.text.includes("PONYTAIL MODE ACTIVE — level: full")?"full":
-        part.text.includes("jwulive.jwu_graph")?"graph":"other"
+        part.text.includes("tools.jwu.jwu_graph")?"graph":"other"
       fs.appendFileSync(new URL('./flags',import.meta.url),name+'\\\\n')
     }
   })}})
@@ -112,7 +112,7 @@ export default {id:'fixture-hooks', async setup(ctx) {
     if graph:
         cfg["mcp"] = {
             "servers": {
-                "jwulive": {
+                "jwu": {
                     "type": "local",
                     "command": [
                         sys.executable,
@@ -163,9 +163,9 @@ export default {id:'fixture-hooks', async setup(ctx) {
         permissions.extend(
             [
                 perm("execute"),
-                perm("jwulive_resolve_workspace"),
-                perm("jwulive_project_rules"),
-                perm("jwulive_jwu_graph"),
+                perm("jwu_jwu_resolve_workspace"),
+                perm("jwu_jwu_project_rules"),
+                perm("jwu_jwu_graph"),
             ]
         )
     sid = api(

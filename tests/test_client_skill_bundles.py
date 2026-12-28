@@ -7,7 +7,7 @@ import pytest
 from typer.testing import CliRunner
 
 from jwu.cli.main import app
-from jwu.skills_install import EXPECTED_SKILLS, install_skills, skill_bundle
+from jwu.skills_install import EXPECTED_SKILLS, OPENCODE_SKILLS, install_skills, skill_bundle
 
 
 @pytest.fixture
@@ -15,8 +15,9 @@ def client_homes(tmp_path, monkeypatch):
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("OPENCODE_CONFIG_DIR", raising=False)
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
     monkeypatch.setenv("CODEX_HOME", str(home / "codex-custom"))
-    monkeypatch.setenv("HERMES_HOME", str(home / "removed-client"))
     return home
 
 
@@ -28,6 +29,24 @@ def core_bundles_only(monkeypatch):
 
 def names(root: Path):
     return {p.parent.name for p in root.glob("*/SKILL.md")}
+
+
+@pytest.mark.parametrize("target", ["claude", "cursor", "codex"])
+def test_installed_git_workflow(tmp_path, core_bundles_only, target):
+    install_skills(tmp_path, target=target)
+    texts = {p.parent.name: p.read_text() for p in tmp_path.glob("*/SKILL.md")}
+    assert "JWU_GIT_APPROVAL" in texts["jwu-session-init"]
+    assert "jwu_git_grant_wait" in texts["jwu-session-init"]
+    assert "jwu_git_worktree_remove" in texts["jwu-session-init"]
+    for argument in ("resource_id=RID", "delete_branch=False", "preview_token", "user_approved=True"):
+        assert argument in texts["jwu-session-init"]
+    for command in ("jwu_git diff --cached", "jwu_git commit -m", "jwu_git push origin",
+                    "jwu_git_commit_push(", "expected_plan=plan_id", 'approval="commit_and_push"',
+                    "expected_remote_sha", "expected_destination", "Закоммитить и запушить"):
+        assert command in texts["jwu-start-job"]
+    assert "jwu_git diff --cached" in texts["jwu-commit-message"]
+    for name, text in texts.items():
+        assert not re.search(r"\bjwu_(?:job_push|git_(?:stash|tag|branch_delete|commit|sync|switch))\b", text), name
 
 
 @pytest.mark.parametrize("target", ["claude", "cursor", "codex"])
@@ -59,10 +78,49 @@ def test_direct_and_linked_workflow_boundaries(tmp_path, core_bundles_only, targ
         assert "jwu_query" in (tmp_path / f"jwu-{name}/SKILL.md").read_text()
 
 
+@pytest.mark.parametrize("target", ["claude", "cursor", "codex"])
+def test_board_and_build_progress_contracts(target):
+    bundle = skill_bundle(target)
+    board = (bundle / "jwu-todo/SKILL.md").read_text()
+    start = (bundle / "jwu-start-job/SKILL.md").read_text()
+    assert "jwu_board_identity()" in board
+    assert "jwu_todo_refresh(workspace=slug)" in board
+    assert not re.search(r"jwu_todo\([^)]*refresh\s*=\s*True", board)
+    for text in (board, start):
+        calls = re.findall(r"`jwu_todo_take\(([^)]*)\)`", text)
+        assert calls and "--key KEY --revision REV" in text
+        for args in calls:
+            assert all(k in args for k in ("keys=", "revisions=", "workspace="))
+            assert not re.search(r"\b(numbers|group|for_worker|session)=", args)
+    init = (bundle / "jwu-session-init/SKILL.md").read_text()
+    for term in ("Build", "jwu_plan(workspace=SLUG, key=PLAN)", "jwu_plan_progress(",
+                 "expected_scope=scope_digest", "doing", "review", "done", "evidence"):
+        assert term in init
+
+
+@pytest.mark.parametrize("target", ["claude", "cursor", "codex"])
+def test_update_attachment_and_pr_examples(target):
+    bundle = skill_bundle(target)
+    update = (bundle / "jwu-update/SKILL.md").read_text()
+    commands = re.findall(r"`(jwu install[^`]*)`", update)
+    install = f"jwu install --for {target}"
+    assert commands == [install + " --preview", install]
+    for term in ("подтверждение замены", "бэкап", "--remove-retired", "`jwu update` не вызывает"):
+        assert term in update
+    for text in (update, (bundle / "jwu-workspace-setup/SKILL.md").read_text()):
+        assert "jwu -W <slug> configure" in text and "jwu configure -W" not in text
+    attach = (bundle / "jwu-task-attach/SKILL.md").read_text()
+    assert attach.index("SHA-256") < attach.index("новое согласие") < attach.index("paths, dry_run=False")
+    review = (bundle / "jwu-review-pr/SKILL.md").read_text()
+    assert "jwu_pr_attachments(pr_id, download=True" in review
+    assert "jwu_pr_diff(pr_id, numbered=True" in review
+    assert "jwu_pr_diff(pr_id, path, numbered=True" in (bundle / "jwu-pr-comment/SKILL.md").read_text()
+
+
 def test_removed_install_target_is_rejected_without_writes(client_homes):
-    result = CliRunner().invoke(app, ["install", "--for", "jwu-hermes"])
+    result = CliRunner().invoke(app, ["install", "--for", "unknown-client"])
     assert result.exit_code == 2, result.output
-    assert "jwu-hermes" in result.output
+    assert "unknown-client" in result.output
     assert not list(client_homes.iterdir())
 
 
@@ -70,16 +128,19 @@ def test_removed_install_target_is_rejected_without_writes(client_homes):
     ("claude", {".claude"}),
     ("cursor", {".cursor"}),
     ("codex", {"codex-custom"}),
+    ("opencode", {".config/opencode"}),
     ("both", {".claude", ".cursor"}),
-    ("all", {".claude", ".cursor", "codex-custom"}),
+    ("all", {".claude", ".cursor", "codex-custom", ".config/opencode"}),
 ])
 def test_install_targets_write_only_selected_clients(client_homes, core_bundles_only, mode, clients):
     result = CliRunner().invoke(app, ["install", "--for", mode, "--skip-mcp"])
     assert result.exit_code == 0, result.output
-    assert {p.name for p in client_homes.iterdir()} == clients
+    assert {p.name for p in client_homes.iterdir()} == {Path(c).parts[0] for c in clients}
+    if ".config/opencode" in clients:
+        assert {p.name for p in (client_homes / ".config").iterdir()} == {"opencode"}
     for client in clients:
         root = client_homes / client / "skills"
-        assert names(root) == EXPECTED_SKILLS
+        assert names(root) == (OPENCODE_SKILLS if client == ".config/opencode" else EXPECTED_SKILLS)
         instruction = (root / "jwu-orchestrator/SKILL.md").read_text()
         assert "session_mailbox" not in instruction
 
@@ -144,7 +205,7 @@ def test_shared_workflow_is_independent_of_local_installation(tmp_path, monkeypa
         r"|\b[a-z0-9_.-]+/[a-z0-9_.-]+\b"
         r"|(?:\bses_[a-z0-9]+|\b(?:PLAN|[A-Z]{2,12})-\d+\b|#\d+\b|\b[0-9a-f]{12,40}\b)"
         r"|\b(?:ghp_|sk-|xox[baprs]-)[\w-]+",
-        rules[0],
+        rules[0].replace("План: <полное название> N/M", ""),
     )
 
 
@@ -215,4 +276,6 @@ def test_worktree_cleanup_preserves_uncommitted_data(target):
         "ветку и историю не удаляй",
     ):
         assert required in close, (target, required)
-    assert "Для проверенной чистой копии при разрешающей политике отдельный вопрос не нужен" in cleanup
+    assert "--after-close" not in cleanup and "отдельный вопрос не нужен" not in cleanup
+    workflow = (Path(str(bundle)).parent / "jwu-workflow.md").read_text()
+    assert "отдельное согласие на конкретное удаление даже при чистом дереве" in workflow

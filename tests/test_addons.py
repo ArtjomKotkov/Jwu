@@ -23,6 +23,7 @@ class _EP:
 
 def _mod(name, **attrs):
     m = types.ModuleType(name)
+    m.JWU_API = 4
     for k, v in attrs.items():
         setattr(m, k, v)
     return m
@@ -36,6 +37,51 @@ def eps(monkeypatch):
     monkeypatch.setattr(addons, "_cache", None)
     yield found
     addons._cache = None
+
+
+def test_claude_workers_required_without_client_or_entrypoint(tmp_path, monkeypatch):
+    import json
+    from jwu.cli.main import app
+    from jwu.builtin import claude_workers
+
+    config = tmp_path / "addons.json"
+    config.write_text('{"disabled":["claude-workers","telegram"]}')
+    monkeypatch.setattr(addons, "_cache", None)
+    monkeypatch.setattr(addons, "state_path", lambda: config)
+    shadow = _EP("claude-workers", _mod("shadow"))
+    monkeypatch.setattr(addons.metadata, "entry_points", lambda **kw: [shadow])
+    monkeypatch.setenv("PATH", str(tmp_path))
+    assert addons.get("claude-workers").module is claude_workers and not shadow.loaded
+    assert addons.disabled() == {"telegram"}
+    with pytest.raises(ValueError, match="обязательный"):
+        addons.set_enabled("claude-workers", False)
+    runner = CliRunner()
+    assert runner.invoke(app, ["addons", "disable", "claude-workers", "--force"]).exit_code != 0
+    result = runner.invoke(app, ["addons", "list", "--json"])
+    assert result.exit_code == 0, result.exception
+    row, = json.loads(result.stdout)
+    assert row["mandatory"] and row["state"] == "active"
+    assert json.loads(config.read_text())["disabled"] == ["claude-workers", "telegram"]
+
+
+def test_external_workers_do_not_orchestrate_opencode():
+    from pathlib import Path
+    from jwu import mcp_server
+    from jwu.core import codemode
+
+    tools = [t.name for t in mcp_server.mcp._tool_manager.list_tools() if t.name.startswith("jwu_worker_")]
+    assert sorted(tools) == [f"jwu_worker_{action}" for action in ("list", "report", "start", "stop")]
+    assert len(codemode.API) == 40 and mcp_server._tool("jwu_worker_list") is mcp_server.jwu_worker_list
+    bundles = Path(__file__).parents[1] / "src/jwu/skill_bundles"
+    for target in ("opencode", "claude"):
+        text = (bundles / target / "jwu-orchestrator/SKILL.md").read_text()
+        assert ("jwu_worker_" in text) == (target == "claude")
+
+
+def test_previous_api_rejected_before_registration(eps):
+    eps.append(_EP("legacy", types.ModuleType("legacy")))
+    assert addons.active() == []
+    assert "API Jwu 4" in addons.get("legacy").error
 
 
 def test_requires_blocks_chain_when_dependency_missing_or_disabled(eps):
@@ -69,6 +115,43 @@ def test_broken_addon_hooks_are_not_called(eps):
             _EP("fine", _mod("fine", REQUIRES=["bad"], bot_commands=lambda: [("x", "y")]))]
     assert addons.get("bad").state == addons.BROKEN and "нет зависимости" in addons.get("bad").error
     assert addons.get("fine").call("bot_commands", default="nope") == "nope"
+
+
+@pytest.mark.parametrize("client", ["cli", "mcp"])
+def test_failed_registration_leaves_no_commands_or_dependents(eps, monkeypatch, client):
+    import asyncio
+    import typer
+    from mcp.server.fastmcp import FastMCP
+    from jwu import mcp_server
+    from jwu.cli import main
+
+    addons._cache = None
+    calls = []
+
+    def hook(name):
+        def register(target):
+            calls.append(name)
+            decorator = target.command(name) if client == "cli" else target.tool(name=name)
+            decorator(lambda: "ok")
+            if name == "broken":
+                raise RuntimeError("partial")
+        return register
+
+    for name in ("child", "broken", "healthy"):
+        eps.append(_EP(name, _mod(name, REQUIRES=["broken"] if name == "child" else [],
+                                  **{f"register_{client}": hook(name)})))
+    if client == "cli":
+        monkeypatch.setattr(main, "app", typer.Typer())
+        main._load_addon_cli()
+        names = [cmd.name for cmd in main.app.registered_commands]
+    else:
+        monkeypatch.setattr(mcp_server, "mcp", FastMCP("fixture"))
+        mcp_server._load_addon_mcp()
+        names = [t.name for t in asyncio.run(mcp_server.mcp.list_tools())]
+    assert names == ["healthy"] and calls == ["broken", "healthy"]
+    assert addons.get("child").state == addons.BLOCKED
+    assert addons.get("broken").state == addons.BROKEN
+    assert "partial" in addons.get("broken").error
 
 
 def test_cli_list_enable_disable(eps):

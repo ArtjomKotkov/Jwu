@@ -45,6 +45,228 @@ def env(tmp_path, monkeypatch):
         yield db, store, job, root, repos
 
 
+def pr_snapshot(store, repo):
+    from jwu.core.models import PR
+    git(repo, "remote", "add", "origin", "https://example.org/scm/P/api.git")
+    store.set_workspace_settings(store.workspace_id, {"bitbucket.base_url": "https://example.org"})
+    run = store.start_sync_run(["prs:mine"])
+    store.save_pr_snapshot(run, PR(id=12, project="P", repository="api", source_branch="topic",
+                                   url="https://example.org/projects/P/repos/api/pull-requests/12",
+                                   state="OPEN", latest_commit=git(repo, "rev-parse", "HEAD").strip()), ["mine"])
+    store.finish_sync_run(run, {"prs:mine": 1})
+
+
+def test_github_checkout_source_identity_and_ssh(env):
+    from jwu.core import checkout_pr
+    from jwu.core.models import PR, JobPRLink
+    _, store, _, _, _ = env
+    store.update_workspace(store.workspace_id, provider="github")
+    link = JobPRLink(pr_id=7, project="team", repo="app")
+    repo = {"name":"app", "owner":{"login":"team"}}
+    raw = {"number":7, "head":{"repo":repo}, "base":{"repo":repo}, "html_url":"https://github.com/team/app/pull/7"}
+    pr = PR.from_github(raw).model_dump()
+    for origin in ("git@github.com:team/app.git", "https://github.com/team/app.git"):
+        assert checkout_pr._matches(store, link, origin, pr)
+    assert not checkout_pr._matches(store, link, "git@other.example:team/app.git", pr)
+    raw["head"] = {"repo":{"name":"app","owner":{"login":"fork"}}}
+    assert not checkout_pr._matches(store, link, "git@github.com:team/app.git", PR.from_github(raw).model_dump())
+
+
+def test_previous_stand_mount_blocks_inheritance(monkeypatch, tmp_path):
+    from jwu.core import jobcleanup
+
+    class Docker:
+        endpoint, daemon = "local", "same"
+
+        def cmd(self, *args):
+            return list(args)
+
+        def inspect(self, kind, *ids):
+            return [{"Mounts": [{"Type": "bind", "Source": str(tmp_path)}]}]
+
+    monkeypatch.setattr(jobcleanup, "_Docker", lambda runner: Docker())
+    with pytest.raises(jobspace.JobSpaceError, match="подключены"):
+        jobspace._check_stand([{"kind":"container", "meta":{"docker":["local","same","old"]}}],
+                              tmp_path / "copy", lambda cmd: (0, "a"*64))
+    with pytest.raises(jobspace.JobSpaceError, match="подключены"):
+        jobspace._check_stand([], tmp_path / "copy", lambda cmd: (0, "a"*64))
+
+
+@pytest.mark.parametrize("stage", ["refused", "before", "after", "receipt", "retry"])
+def test_interrupted_grant_reconciliation(env, stage):
+    from jwu.core.checkout_recovery import recover
+    from jwu.core.job_inspect import inspect_job
+    _, store, _, root, (repo, _) = env
+    with store.job_write():
+        job = store.create_assigned_job("APP-2", "gone", "recover")
+    policy = gp.load(store)
+    policy.ops["worktree_create"] = "grant"
+    gp.save(store, policy)
+    args = dict(branch="topic", session="gone")
+    from jwu.core import gitops
+    with pytest.raises(gitops.Blocked) as blocked:
+        jobspace.add_worktree(store, job, str(repo), **args)
+    grant = blocked.value.grant_id
+    gp.answer_grant(store, grant, allow=True, via="cli")
+    if stage in {"receipt", "retry"}:
+        store.conn.execute("CREATE TEMP TRIGGER interrupt AFTER INSERT ON job_resources "
+                           "BEGIN SELECT RAISE(FAIL,'interrupted'); END")
+
+    def run(cmd):
+        if cmd[3:5] == ["worktree", "add"]:
+            assert store.checkout_attempt(job.uid)["grant"] == grant
+            if stage == "refused":
+                return 128, "no"
+            if stage == "before":
+                return 124, "timeout"
+            if stage == "after":
+                assert jobspace._run(cmd)[0] == 0
+                return 124, "timeout"
+        return jobspace._run(cmd)
+
+    with pytest.raises(jobspace.JobSpaceError):
+        jobspace.add_worktree(store, job, str(repo), runner=run, **args)
+    card = inspect_job(store, job.id, session="gone")
+    if stage != "refused":
+        assert set(card["pending"]) == {"git_grant", "worktree_registration"}
+        if stage in {"receipt", "retry"}:
+            assert card["next_check"] == "verify_registration"
+            store.conn.execute("DROP TRIGGER interrupt")
+        else:
+            assert card["next_check"] == "reconcile"
+        if stage == "retry":
+            jobspace.add_worktree(store, job, str(repo), **args)
+        else:
+            params = dict(lifecycle_token=job.lifecycle_token)
+            preview = recover(store, job.id, **params)
+            params.update(apply=True, writers_stopped=True, user_approved=True, preview_token=preview["preview_token"])
+            with pytest.raises(ValueError):
+                recover(store, job.id, **(params | {"writers_stopped": False}))
+            store.add_job_record(job.id, "changed")
+            with pytest.raises(ValueError, match="превью"):
+                recover(store, job.id, **params)
+            params["preview_token"] = recover(store, job.id, lifecycle_token=job.lifecycle_token)["preview_token"]
+            assert recover(store, job.id, **params)["applied"]
+            with pytest.raises(ValueError):
+                recover(store, job.id, **params)
+    assert inspect_job(store, job.id, session="next")["pending"] == []
+    assert store.get_job(job.id).assigned_session == "gone"
+    assert bool(store.job_worktree(job.id)) == (stage not in {"before", "refused"})
+    results = [r[0] for r in store.conn.execute(
+        "SELECT decision FROM git_audit WHERE detail=? AND decision LIKE 'result:%' ORDER BY id",
+        (f"допуск #{grant}",))]
+    assert results[-1] == ("result:failed" if stage in {"before", "refused"} else "result:success")
+
+
+def test_owner_cli_releases_only_confirmed_empty_slot(env, monkeypatch):
+    db, store, job, _, (repo, _) = env
+    monkeypatch.setenv("JWU_DB_PATH", str(db))
+    def interrupt(cmd):
+        return (124, "timeout") if cmd[3:5] == ["worktree", "add"] else jobspace._run(cmd)
+    with pytest.raises(jobspace.JobSpaceError):
+        jobspace.add_worktree(store, job, str(repo), runner=interrupt)
+    opts = ["-W", "work", "job", "recover-registration", str(job.id), "--lifecycle-token", job.lifecycle_token]
+    runner = CliRunner()
+    monkeypatch.setattr(cli, "_owner_terminal", lambda: False)
+    assert runner.invoke(cli.app, opts).exit_code != 0
+    monkeypatch.setattr(cli, "_owner_terminal", lambda: True)
+    result = runner.invoke(cli.app, opts)
+    assert result.exit_code == 0 and '"action": "release_empty"' in result.output
+    assert runner.invoke(cli.app, [*opts, "--apply"]).exit_code != 0
+    opts.extend(["--apply", "--writers-stopped"])
+    assert runner.invoke(cli.app, opts, input="n\n").exit_code != 0
+    assert store.worktree_reservation(job.uid)
+    assert runner.invoke(cli.app, opts, input="y\n").exit_code == 0
+    assert not store.worktree_reservation(job.uid)
+
+
+@pytest.mark.parametrize("change", ["gone", "dirty", "endpoint", "stale", "personal", "cache", "unknown"])
+def test_inheritance_requires_current_exact_clean_pr(env, change, monkeypatch):
+    _, store, old, _, (repo, _) = env
+    pr_snapshot(store, repo)
+    store.link_job_pr(old.id, 12, "P", "api")
+    tree = jobspace.add_worktree(store, old, str(repo), branch="topic")
+    store.close_job(old.id, lifecycle_token=old.lifecycle_token)
+    job = store.create_job(old.task_key, "next")
+    store.link_job_pr(job.id, 12, "P", "api")
+    if change == "gone":
+        store.finish_sync_run(store.start_sync_run(["prs:mine"]), {"prs:mine": 0})
+    elif change == "dirty":
+        store.set_workspace_meta("todo:dirty", '[{"kind":"pr","id":12}]')
+    elif change == "endpoint":
+        git(repo, "remote", "set-url", "origin", "https://wrong.invalid/scm/P/api.git")
+    elif change == "stale":
+        with store.conn:
+            store.conn.execute("UPDATE sync_runs SET started_at='2000-01-01T00:00:00+00:00'")
+    else:
+        name = {"personal": ".env", "cache": "__pycache__/file.pyc", "unknown": "private"}[change]
+        (repo / ".git/info/exclude").write_text(name + "\n")
+        file = Path(tree["ref"]) / name
+        file.parent.mkdir(exist_ok=True)
+        file.write_text("hidden-marker")
+    monkeypatch.setattr(jobspace, "_check_stand", lambda *args: pytest.fail("unexpected Docker"))
+    with pytest.raises(jobspace.JobSpaceError) as exc:
+        jobspace.add_worktree(store, store.get_job(job.id), str(repo), branch="topic")
+    assert "hidden-marker" not in str(exc.value)
+    if change in {"personal", "cache", "unknown"}:
+        assert "ignored" in str(exc.value)
+    assert store.job_worktree(old.id)["id"] == tree["id"]
+
+
+@pytest.mark.parametrize("pending", [False, True])
+def test_closed_pr_tree_moves_once_without_git_writes(env, pending, monkeypatch):
+    monkeypatch.setattr(jobspace, "_check_stand", lambda *args: None)
+    _, store, old, root, (repo, _) = env
+    pr_snapshot(store, repo)
+    store.link_job_pr(old.id, 12, "P", "api")
+    tree = jobspace.add_worktree(store, old, str(repo), branch="topic")
+    store.close_job(old.id, lifecycle_token=old.lifecycle_token)
+    with store.job_write():
+        job = store.create_assigned_job(old.task_key, "owner", "continue", task_key=old.task_key)
+    store.link_job_pr(job.id, 12, "P", "api")
+    store.link_job_pr(job.id, 14, "P", "another")
+    job = store.get_job(job.id)
+    if pending:
+        store.reserve_job_worktree(job.id, job.uid, str(root.resolve()/jobspace.worktree_name(repo, job)),
+                                   str(repo.resolve()), "topic", job.lifecycle_token, session="owner")
+        from jwu.core.job_inspect import inspect_job
+        card = inspect_job(store, job.id, session="owner")
+        assert card["next_check"] == "verify_registration"
+        assert "jwu_job_worktree" in card["registration_hint"]
+        assert "registration_hint" not in inspect_job(store, job.id, session="other")
+        assert store.worktree_reservation(job.uid) and store.job_worktree(old.id)
+    before = git(repo, "worktree", "list", "--porcelain")
+    with pytest.raises(jobspace.JobSpaceError, match="назначенному"):
+        jobspace.add_worktree(store, job, str(repo), branch="topic", session="other")
+    with pytest.raises(jobspace.JobSpaceError, match="изменилась"):
+        jobspace.add_worktree(store, job.model_copy(update={"lifecycle_token":"stale"}), str(repo),
+                              branch="topic", session="owner")
+    assert bool(store.worktree_reservation(job.uid)) == pending
+    result = jobspace.add_worktree(store, job, str(repo), branch="topic", session="owner")
+    assert not result["created"] and result["ref"] == tree["ref"]
+    assert store.job_worktree(old.id) is None and not store.worktree_reservation(job.uid)
+    assert jobspace.add_worktree(store, job, str(repo), branch="topic", session="owner")["id"] == result["id"]
+    assert git(repo, "worktree", "list", "--porcelain") == before
+
+
+def test_occupied_branch_does_not_strand_new_job(env):
+    _, store, old, _, (repo, _) = env
+    pr_snapshot(store, repo)
+    store.link_job_pr(old.id, 12, "P", "api")
+    tree = jobspace.add_worktree(store, old, str(repo), branch="topic")
+    job = store.create_job("APP-2", "other")
+    with pytest.raises(jobspace.JobSpaceError):
+        jobspace.add_worktree(store, job, str(repo), branch="topic")
+    store.close_job(old.id, lifecycle_token=old.lifecycle_token)
+    job = store.create_job(old.task_key, "continue")
+    store.link_job_pr(job.id, 12, "P", "api")
+    (Path(tree["ref"])/"local").write_text("keep")
+    with pytest.raises(jobspace.JobSpaceError, match="изменения"):
+        jobspace.add_worktree(store, store.get_job(job.id), str(repo), branch="topic")
+    assert store.job_worktree(old.id)["id"] == tree["id"]
+    assert not store.conn.execute("SELECT * FROM job_worktree_reservations").fetchall()
+
+
 def cli_tree(job, repo, branch="topic", *, approved=False, low_disk_ok=False):
     args = ["job", "worktree", str(job.id), str(repo), "-b", branch, "--json"]
     if approved:
@@ -274,6 +496,7 @@ def test_repeat_verifies_git_root_repository_and_branch(env, mutation):
 
 def test_bad_base_does_not_reserve_the_slot(env):
     _, store, job, root, (repo, other) = env
+    store.add_workspace_path(store.workspace_id, str(other.resolve()))
     with pytest.raises(jobspace.JobSpaceError, match="Не найдена база"):
         jobspace.add_worktree(store, job, str(repo), branch="topic", base="nonexistent")
     assert not list(root.iterdir())
@@ -284,6 +507,7 @@ def test_bad_base_does_not_reserve_the_slot(env):
 @pytest.mark.parametrize("same_repo", [False, True])
 def test_with_separate_connections_only_one_contender_reaches_git(env, same_repo):
     db, observer, job, root, (repo, other) = env
+    observer.add_workspace_path(observer.workspace_id, str(other.resolve()))
     both_preflighted = Barrier(2)
     lost = Event()
     attempts = []
@@ -292,9 +516,9 @@ def test_with_separate_connections_only_one_contender_reaches_git(env, same_repo
         with Store(db, observer.workspace_id) as store:
             reserve = store.reserve_job_worktree
 
-            def synced_reserve(*args):
+            def synced_reserve(*args, **kwargs):
                 both_preflighted.wait(timeout=10)
-                return reserve(*args)
+                return reserve(*args, **kwargs)
 
             store.reserve_job_worktree = synced_reserve
 
@@ -321,6 +545,20 @@ def test_with_separate_connections_only_one_contender_reaches_git(env, same_repo
     assert len(git(repo, "worktree", "list").splitlines()) + len(git(other, "worktree", "list").splitlines()) == 3
 
 
+@pytest.mark.parametrize("code,release", [(128, True), (1, True), (124, False), (-9, False)])
+def test_only_confirmed_empty_checkout_releases_reservation(env, code, release):
+    _, store, job, _, (repo, _) = env
+    def run(cmd):
+        if cmd[3:5] == ["worktree", "add"]:
+            return code, "refused"
+        return jobspace._run(cmd)
+    with pytest.raises(jobspace.JobSpaceError, match="refused"):
+        jobspace.add_worktree(store, job, str(repo), branch="topic", runner=run)
+    assert (store.worktree_reservation(job.uid) is None) == release
+    if release:
+        assert jobspace.add_worktree(store, job, str(repo), branch="topic")["created"]
+
+
 @pytest.mark.parametrize("failure", ["git", "resource", "journal"])
 def test_failure_after_git_keeps_the_slot_after_reopening_db(env, failure):
     db, store, job, root, (repo, other) = env
@@ -343,13 +581,37 @@ def test_failure_after_git_keeps_the_slot_after_reopening_db(env, failure):
     with Store(db, store.workspace_id) as observer:
         assert observer.job_resources(job.id) == []
         assert observer.get_job(job.id).records == []
-        for candidate in (repo, other):
+        for candidate in ((repo, other) if failure == "git" else (other,)):
             with pytest.raises(jobspace.JobSpaceError, match="зарезервирована"):
                 jobspace.add_worktree(observer, job, str(candidate), branch="topic")
         with pytest.raises(JobWorktreeConflict, match="зарезервирована"):
             observer.add_job_resource(job.id, "worktree", str(root / "bypass"))
         assert observer.add_job_resource(job.id, "port", "20001")
+        if failure != "git":
+            def no_add(cmd):
+                assert cmd[3:5] != ["worktree", "add"]
+                return jobspace._run(cmd)
+            result = jobspace.add_worktree(observer, job, str(repo), branch="topic", runner=no_add)
+            assert not result["created"] and observer.job_worktree(job.id)["id"] == result["id"]
+            assert not observer.get_meta(observer.checkout_receipt_key(job.uid))
+            assert len(observer.get_job(job.id).records) == 1
     assert len(git(other, "worktree", "list").splitlines()) == 1
+
+
+def test_retry_does_not_adopt_replaced_checkout(env):
+    _, store, job, root, (repo, _) = env
+    store.conn.execute("CREATE TEMP TRIGGER fail_finish AFTER INSERT ON job_resources "
+                       "BEGIN SELECT RAISE(FAIL, 'forced failure'); END")
+    with pytest.raises(jobspace.JobSpaceError, match="forced failure"):
+        jobspace.add_worktree(store, job, str(repo), branch="topic")
+    store.conn.execute("DROP TRIGGER fail_finish")
+    path = next(root.iterdir())
+    pointer = path / ".git"
+    pointer.rename(path / "original")
+    pointer.write_bytes((path / "original").read_bytes())
+    with pytest.raises(jobspace.JobSpaceError, match="изменилась"):
+        jobspace.add_worktree(store, job, str(repo), branch="topic")
+    assert store.worktree_reservation(job.uid) and not store.job_resources(job.id)
 
 
 @pytest.mark.parametrize("legacy_refs", ["different", "same", "missing-meta"])
@@ -384,6 +646,7 @@ def test_migration_preserves_legacy_rows_and_refuses_to_select_one(env, legacy_r
 
 def test_removed_rows_do_not_consume_the_slot_and_same_job_number_is_scoped(env):
     db, store, job, root, (repo, other) = env
+    store.add_workspace_path(store.workspace_id, str(other.resolve()))
     first = jobspace.add_worktree(store, job, str(repo), branch="topic")
     git(repo, "worktree", "remove", first["ref"])
     store.mark_job_resource_removed(first["id"])
@@ -400,4 +663,9 @@ def test_removed_rows_do_not_consume_the_slot_and_same_job_number_is_scoped(env)
         jobspace.set_jobs_dir(separate, ws.id, str(root))
         distinct = separate.create_job("APP-1", "same number")
         assert distinct.id == job.id and distinct.uid != job.uid
-        assert jobspace.add_worktree(separate, distinct, str(repo), branch="separate", user_approved=True)["created"]
+        with pytest.raises(jobspace.JobSpaceError, match="workspace"):
+            jobspace.add_worktree(separate, distinct, str(repo), branch="separate", user_approved=True)
+        own = db.parent / "separate-repo"
+        git(db.parent, "clone", str(repo), str(own))
+        separate.add_workspace_path(ws.id, str(own.resolve()))
+        assert jobspace.add_worktree(separate, distinct, str(own), branch="separate", user_approved=True)["created"]

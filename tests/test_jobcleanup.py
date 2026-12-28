@@ -64,19 +64,30 @@ def env(tmp_path, monkeypatch, request):
     monkeypatch.setattr(jobcleanup, "_socket_identity",
                         lambda endpoint: docker.socket if endpoint.startswith("unix:") else socket_identity(endpoint))
     with Store(tmp_path / "jobcleanup.db") as store:
-        job = store.create_job("TEST-1")
-        if getattr(request, "param", "board") != "direct":
-            store.add_job_record(job.id, f"{todo.SESSION_MARK} «test-owner»: TEST-1 — задача")
+        if getattr(request, "param", "board") == "direct":
+            job = store.create_job("TEST-1")
+        else:
+            with store.job_write():
+                job = store.create_assigned_job("TEST-1", "test-owner", "", task_key="TEST-1",
+                                                notes=(f"{todo.SESSION_MARK} «test-owner»: TEST-1 — задача",))
         yield store, job, docker
 
 
 def _port(store, job, name="web"):
-    # Only a temporary DB setting; allocation starts from a currently free ephemeral port.
-    with closing(socket.socket()) as probe:
-        probe.bind(("127.0.0.1", 0))
-        base = probe.getsockname()[1]
+    # A free loopback TCP port may already be occupied on UDP or IPv6.
+    for _ in range(20):
+        with closing(socket.socket()) as probe:
+            probe.bind(("127.0.0.1", 0))
+            base = probe.getsockname()[1]
+        try:
+            with jobcleanup._hold_free_port(str(base)):
+                break
+        except jobcleanup._Keep:
+            continue
+    else:
+        pytest.fail("No free port for IPv4/IPv6 TCP and UDP")
     store.set_workspace_settings(store.workspace_id, {jobspace.PORTS_BASE_SETTING: str(base)})
-    port = jobspace.allocate_ports(store, job.id, [name])[name]
+    port = jobspace.allocate_ports(store, job.id, [name], session="test-owner")[name]
     record = next(row for row in store.job_resources(job.id) if row["kind"] == "port" and row["ref"] == str(port))
     return record["id"], port
 
@@ -97,7 +108,7 @@ def test_exact_scoped_apply_from_second_connection_ignores_new_resources(env):
     assert plan["planned"] == [{"resource_id": rid, "kind": "port", "ref": str(port),
                                 "identity": {"port": str(port), "daemon": docker.daemon}}]
     assert plan["preview_token"] and not plan["removed"]
-    second = jobspace.allocate_ports(store, job.id, ["db"])["db"]
+    second = jobspace.allocate_ports(store, job.id, ["db"], session="test-owner")["db"]
     assert second != port
     with Store(store.path, store.workspace_id) as other:
         report = _apply(other, job, docker, plan)
@@ -126,12 +137,12 @@ def test_changed_or_unverifiable_target_kept(env, change, reason):
         docker.socket = [4, 5, 6]
     elif change == "replace":
         store.mark_job_resource_removed(rid)
-        store.add_job_resource(job.id, "port", str(port), {"name": "replace"})
+        store.add_job_resource(job.id, "port", str(port), {"name": "replace"}, session="test-owner")
     elif change == "meta":
         with store.conn:
             store.conn.execute("UPDATE job_resources SET meta = ? WHERE id = ?", ('{"name":"new"}', rid))
     elif change == "dependent":
-        store.add_job_resource(job.id, "compose", "any-project")
+        store.add_job_resource(job.id, "compose", "any-project", session="test-owner")
     elif change == "other_workspace":
         workspace = store.create_workspace("other", name="Test other")
         with Store(store.path, workspace.id) as foreign:
@@ -172,7 +183,8 @@ def test_token_does_not_cross_workspace_and_owner_or_authorize_after_close(env):
         assert other.id == job.id and other.uid != job.uid
         with pytest.raises(jobspace.JobSpaceError, match="этой работы"):
             _apply(scoped, other, docker, plan)
-    store.close_job(job.id, summary="closed, preserve resources", lifecycle_token=job.lifecycle_token)
+    store.close_job(job.id, summary="closed, preserve resources", lifecycle_token=job.lifecycle_token,
+                    session="test-owner")
     with pytest.raises(jobspace.JobSpaceError, match="активной работы"):
         _apply(store, job, docker, plan)
     assert store.job_resources(job.id)[0]["id"] == rid
@@ -198,7 +210,7 @@ def test_empty_and_unsupported_types_do_not_contact_docker(env, tmp_path):
     assert not docker.calls
     for kind in ("path", "network", "container", "volume", "image", "compose", "new-kind"):
         ref = str(tmp_path.resolve() / "outside") if kind == "path" else "outside"
-        store.add_job_resource(job.id, kind, ref)
+        store.add_job_resource(job.id, kind, ref, session="test-owner")
     plan = _preview(store, job, docker)
     assert not plan["preview_token"] and not plan["planned"] and len(plan["kept"]) == 7
     assert not docker.calls
@@ -216,6 +228,7 @@ def _git(path, *args):
 
 @pytest.fixture
 def worktree(tmp_path, env, monkeypatch):
+    monkeypatch.setattr(jobremoval, "check_mounts", lambda *args: None)
     if shutil.which("lsof") is None:
         pytest.skip("real worktree removal integration requires lsof")
     # Do not inherit a host's Git hooks, aliases, filter or initialisation templates.
@@ -252,8 +265,18 @@ def worktree(tmp_path, env, monkeypatch):
     policy = gitpolicy.load(store)
     policy.ops["worktree"] = "allow"
     gitpolicy.save(store, policy)
-    rid = jobspace.register_resource(store, job.id, "worktree", str(copy))
+    rid = jobspace.register_resource(store, job.id, "worktree", str(copy), relation="owned",
+                                     session="test-owner" if board_job else "")
     return repo, copy, rid
+
+
+def _legacy_dependency(store, job, kind, ref):
+    # Запоздалая запись старого клиента: новый запрещает ресурс после done.
+    with store.conn:
+        store.conn.execute(
+            "INSERT INTO job_resources(workspace_id,job_id,kind,ref,created_at) VALUES(?,?,?,?,?)",
+            (store.workspace_id, job.uid, kind, ref, job.created_at),
+        )
 
 
 def _close_preview(store, job, **kw):
@@ -427,7 +450,7 @@ def test_worktree_refuses_changes_since_preview(env, worktree, change):
     elif change == "index":
         _git(copy, "update-index", "--assume-unchanged", "code.txt")
     elif change == "dependent":
-        store.add_job_resource(job.id, "compose", "possibly-a-writer")
+        _legacy_dependency(store, job, "compose", "possibly-a-writer")
     elif change == "remote":
         _git(repo.parent / "origin.git", "update-ref", "-d", "refs/heads/topic")
     result = _apply(store, job, _no_removal, plan)
@@ -584,6 +607,25 @@ def test_unknown_admin_data_is_kept_without_running_git(env, worktree, entry):
     assert "inspection" not in plan["kept"][0] and item.read_bytes() == b"not verified or reconstructible"
 
 
+@pytest.mark.parametrize("target", ["code.txt", "index", "topic-root"])
+def test_metadata_change_invalidates_receipt_even_with_unchanged_stat(env, worktree, monkeypatch, target):
+    store, job, _ = env
+    _, copy, rid = worktree
+    plan = _close_preview(store, job)
+    _close_with(store, job, plan)
+    original = jobremoval._Native.plain_metadata
+    selected = copy.name if target == "topic-root" else target
+
+    def changed(self, fd, node, name):
+        value = original(self, fd, node, name)
+        return "different" if name == selected else value
+
+    monkeypatch.setattr(jobremoval._Native, "plain_metadata", changed)
+    report = _apply(store, job, _no_removal, plan)
+    assert not report["removed"] and report["kept"][0]["resource_id"] == rid
+    assert copy.is_dir() and store.job_worktree(job.id)["id"] == rid
+
+
 @pytest.mark.parametrize("target", ["file", "directory", "gitfile", "admin-file", "admin-directory"])
 def test_xattrs_and_resource_forks_are_kept(env, worktree, target):
     store, job, _ = env
@@ -698,7 +740,7 @@ def test_dependency_registered_after_snapshot_prevents_removal(env, worktree, mo
             if kind == "foreign-path":
                 peer.add_job_resource(other.id, "path", str(copy.with_name(copy.name.swapcase()) / "cache"))
             else:
-                peer.add_job_resource(job.id, kind, _dependent_ref(kind, copy))
+                _legacy_dependency(peer, job, kind, _dependent_ref(kind, copy))
             return result
 
         monkeypatch.setattr(jobremoval, "snapshot", register_after_snapshot)
@@ -724,7 +766,7 @@ def test_armed_removal_blocks_dependencies_but_not_other_jobs(env, worktree):
                 assert not store.conn.in_transaction
                 for kind in _DEPENDENT_RESOURCES:
                     with pytest.raises(JobWorktreeConflict, match="не завершено удаление"):
-                        peer.add_job_resource(job.id, kind, _dependent_ref(kind, copy))
+                        peer.add_job_resource(job.id, kind, _dependent_ref(kind, copy), session="test-owner")
                 with pytest.raises(ValueError, match="Статус изменить нельзя"):
                     peer.reopen_job(job.id, lifecycle_token=peer.get_job(job.id).lifecycle_token)
                 with pytest.raises(JobWorktreeConflict, match="не завершено удаление"):
@@ -738,7 +780,8 @@ def test_armed_removal_blocks_dependencies_but_not_other_jobs(env, worktree):
         report = _apply(store, job, run_git, plan)
         assert report["removed"] and report["removed"][0]["resource_id"] == rid and not copy.exists(), report
         for kind in _DEPENDENT_RESOURCES:
-            assert peer.add_job_resource(job.id, kind, _dependent_ref(kind, copy))
+            with pytest.raises(JobWorktreeConflict, match="завершённой работе"):
+                peer.add_job_resource(job.id, kind, _dependent_ref(kind, copy), session="test-owner")
         with pytest.raises(ValueError, match="Статус изменить нельзя"):
             peer.reopen_job(job.id, lifecycle_token=peer.get_job(job.id).lifecycle_token)
 
@@ -902,7 +945,8 @@ def test_ordinary_close_does_not_arm_cleanup_preview(env):
     store, job, docker = env
     rid, _ = _port(store, job)
     plan = _close_preview(store, job, runner=docker)
-    store.close_job(job.id, summary="ordinary close", lifecycle_token=store.get_job(job.id).lifecycle_token)
+    store.close_job(job.id, summary="ordinary close", lifecycle_token=store.get_job(job.id).lifecycle_token,
+                    session="test-owner")
     with pytest.raises(jobspace.JobSpaceError, match="исходным preview_token"):
         _apply(store, job, docker, plan)
     assert store.job_resources(job.id)[0]["id"] == rid
@@ -1122,6 +1166,42 @@ def test_claim_while_checking_blocks_removal_but_rejected_reopen_does_not(env, w
 
 
 
+
+
+def test_assignment_without_session_log_uses_job_cycle_and_generation(env):
+    store, _, docker = env
+    with store.job_write():
+        job = store.create_assigned_job("TEST-3", "test-owner", "assigned")
+    _port(store, job)
+    current = store.get_job(job.id)
+    assert not current.records
+    assert jobcleanup._owner(current, "test-owner") == -job.uid
+    assert jobcleanup._owner(current, "other") is None
+    plan = _close_preview(store, job, runner=docker)
+    assert plan["preview_token"]
+    store.set_job_status(job.id, "paused", lifecycle_token=job.lifecycle_token)
+    store.reopen_job(job.id, lifecycle_token=store.get_job(job.id).lifecycle_token)
+    assert jobcleanup._owner(store.get_job(job.id), "test-owner") is None
+    with pytest.raises(jobspace.JobSpaceError):
+        _close_with(store, job, plan)
+    assert store.job_resources(job.id)
+
+
+def test_old_or_journal_only_claim_cannot_authorize_cleanup(env):
+    store, job, docker = env
+    _port(store, job)
+    plan = _close_preview(store, job, runner=docker)
+    assert plan["preview_token"]
+    store.set_job_status(job.id, "paused", lifecycle_token=job.lifecycle_token)
+    store.reopen_job(job.id, lifecycle_token=store.get_job(job.id).lifecycle_token)
+    store.add_job_record(job.id, f"{todo.SESSION_MARK} «test-owner»")
+    with pytest.raises(jobspace.JobSpaceError, match="Работа изменилась"):
+        _close_with(store, job, plan)
+    assert not _close_preview(store, job, runner=docker)["preview_token"]
+    manual = store.create_job("TEST-2")
+    store.add_job_record(manual.id, f"{todo.SESSION_MARK} «test-owner»")
+    assert jobcleanup._owner(store.get_job(manual.id), "test-owner") is None
+    assert store.job_resources(job.id) and store.get_job(job.id).status == "active"
 
 
 def test_owner_epoch_is_checked_even_when_same_role_is_reassigned(env):

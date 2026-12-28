@@ -49,10 +49,19 @@ def as_job(store, path):
     return job
 
 
+def expected(plan):
+    return {key: plan[key] for key in ("expected_head", "expected_remote_sha", "expected_destination")}
+
+
+def reviewed_push(ctx, **kwargs):
+    return go.push(ctx, **expected(go.push(ctx, dry_run=True)), **kwargs)
+
+
 def test_context_knows_repo_where_and_target(store, repo):
     ctx = go.context(store, str(repo))
     assert ctx.remote == "proj/app" and ctx.branch == "develop" and ctx.where == "main" and ctx.job_id is None
-    assert gp.load(store).repo("proj/app").target == "develop"      # репозиторий заведён сам
+    assert not gp.load(store).repo("proj/app")
+    assert not store.conn.execute("SELECT 1 FROM git_policy").fetchone()
     job = as_job(store, repo)
     ctx = go.context(store, str(repo))
     assert ctx.where == "job" and ctx.job_id == job.id
@@ -71,6 +80,115 @@ def test_commit_allowed_in_job_copy_blocked_on_develop(store, repo):
     assert res["committed"] and sh(repo, "log", "-1", "--format=%s") == "PROJ-1: fix"
     recs = [r.text for r in store.get_job(ctx.job_id).records]
     assert any("⛔ политика" in t for t in recs) and any("коммит" in t for t in recs)
+
+
+def test_other_workspace_rejected_before_policy(store, repo):
+    from jwu.core import workspaces
+
+    ws = store.get_workspace(store.workspace_id)
+    other = workspaces.create(store, "other")
+    workspaces.add_path(store, other, repo)
+    store.use_workspace(ws.id)
+    with pytest.raises(go.GitOpError, match="workspace"):
+        go.context(store, str(repo), require_workspace=True)
+    assert not store.conn.execute("SELECT 1 FROM git_policy").fetchone()
+
+
+def test_server_rule_denies_indexing_before_add(store, repo):
+    sh(repo, "remote", "set-url", "origin", "https://git.example.test/proj/app.git")
+    gp.save(store, gp.from_toml("""
+        [git]
+        default = "allow"
+        [[git.rule]]
+        server = "git.example.test"
+        add = "deny"
+    """))
+    (repo / "a.txt").write_text("change")
+    with pytest.raises(go.Blocked) as denied:
+        go.commit(go.context(store, str(repo)), "message", files=["a.txt"], user_approved=True)
+    assert denied.value.op == "add" and not sh(repo, "diff", "--cached")
+
+
+def test_commit_rechecks_content_after_gate(store, repo, monkeypatch):
+    ctx = go.context(store, str(repo))
+    (repo / "a.txt").write_text("change")
+    gate = go.gate_all
+    def change(*args, **kwargs):
+        gate(*args, **kwargs)
+        (repo / "a.txt").write_text("other")
+    monkeypatch.setattr(go, "gate_all", change)
+    with pytest.raises(go.GitOpError, match="содержимое"):
+        go.commit(ctx, "message", files=["a.txt"], user_approved=True)
+    assert sh(repo, "rev-parse", "HEAD") == ctx.head and not sh(repo, "diff", "--cached")
+
+
+@pytest.mark.parametrize("shared", ["0", "1"])
+def test_mcp_commit_preview_and_stale_file(store, repo, monkeypatch, shared):
+    import asyncio
+    from jwu import mcp_server as mcp
+    from jwu.core import workspaces
+
+    ws = store.get_workspace(store.workspace_id)
+    workspaces.add_path(store, ws, repo)
+    monkeypatch.setattr(mcp, "_store_only", lambda workspace: store)
+    monkeypatch.setattr(mcp, "_resolve", lambda workspace: ws)
+    monkeypatch.setattr(mcp, "_measure", lambda *args: None)
+    monkeypatch.setattr(mcp, "_registry", lambda: store)
+    monkeypatch.setenv("JWU_MCP_SHARED", shared)
+    path = repo / "a.txt"
+    path.write_text("one")
+    args = dict(path=str(repo), workspace=ws.slug, files=["a.txt"], message="reviewed")
+    def call(**kwargs):
+        return asyncio.run(mcp.jwu_git_commit(**{**args, **kwargs}))
+
+    head = sh(repo, "rev-parse", "HEAD")
+    index = (repo / ".git/index").read_bytes()
+    plan = call()
+    assert plan["head"] == head and not plan["committed"] and plan["files"] == args["files"]
+    assert (repo / ".git/index").read_bytes() == index
+    with pytest.raises(ValueError):
+        call(dry_run=False, user_approved=True)
+    approval = dict(dry_run=False, user_approved=True, expected_plan=plan["plan_id"])
+    with pytest.raises(ValueError, match="превью"):
+        call(**approval, message="other")
+    path.write_text("two")
+    with pytest.raises(ValueError, match="превью"):
+        call(**approval)
+    assert (repo / ".git/index").read_bytes() == index and sh(repo, "rev-parse", "HEAD") == head
+    approval["expected_plan"] = call()["plan_id"]
+    assert call(**approval)["committed"] and sh(repo, "show", "HEAD:a.txt") == "two"
+
+
+@pytest.mark.parametrize("available", [True, False])
+def test_dashboard_only_requires_available_channel(store, repo, available):
+    policy = gp.Policy(grant_via=["dashboard"], ops={"push": "grant"})
+    if not available:
+        policy.rules.append(gp.Rule(where="job", ops={"push": "deny"}))
+    gp.save(store, policy)
+    with pytest.raises(go.Blocked) as exc:
+        go.gate(go.context(store, str(repo)), "push")
+    assert ("jwu_git_grant_wait" in exc.value.ask_user) is available
+    if available:
+        assert "Dashboard" in exc.value.ask_user
+    else:
+        assert "нет подтверждённого канала" in exc.value.reason
+
+
+def test_patch_recheck_preserves_new_claim(store, repo, monkeypatch):
+    from pathlib import Path
+    from types import SimpleNamespace
+    import time
+
+    monkeypatch.setattr(go, "patch_dir", lambda: repo.parent / "patches")
+    path = Path(go._save_patch(go.context(store, str(repo)), "saved", "contents"))
+    monkeypatch.setattr(go, "time", SimpleNamespace(time=lambda: time.time() + 365 * 86400))
+    preview = go.patch_cleanup(store)
+    assert preview["patches"][0]["path"] == str(path)
+    job = store.create_job("APP-9", "keep")
+    store.add_job_resource(job.id, "path", str(path))
+    with pytest.raises(ValueError, match="пересекается"):
+        go.patch_cleanup(store, preview_token=preview["preview_token"], user_approved=True)
+    assert path.read_text() == "contents\n"
 
 
 def test_main_folder_commit_needs_yes(store, repo):
@@ -115,11 +233,15 @@ def test_bound_commit_and_push_from_job_copy(store, repo, tmp_path):
     sh(copy, "switch", "-q", "PROJ-1-fix")
     assert sh(copy, "rev-parse", "HEAD") == head
     assert sh(copy, "diff", "--cached") == ""
-    result = go.commit(ctx, "fix", job_id=job.id, files=["a.txt"], user_approved=True)
+    plan = go.commit(ctx, "fix", job_id=job.id, files=["a.txt"], dry_run=True)
+    assert plan["job_id"] == job.id and plan["head"] == head and plan["files"] == ["a.txt"]
+    result = go.commit(ctx, "fix", job_id=job.id, files=["a.txt"], user_approved=True,
+                       expected_plan=plan["plan_id"])
     assert result["committed"] and sh(copy, "show", "--format=", "--name-only", "HEAD") == "a.txt"
     assert (copy / "unrelated.txt").exists()
     (copy / "unrelated.txt").unlink()
-    assert jobspace.push_worktree(store, job, str(copy), user_approved=True)["pushed"]
+    plan = jobspace.push_worktree(store, job, str(copy), dry_run=True)
+    assert jobspace.push_worktree(store, job, str(copy), user_approved=True, **expected(plan))["pushed"]
     assert sh(copy, "ls-remote", "origin", "refs/heads/PROJ-1-fix").split()[0] == sh(copy, "rev-parse", "HEAD")
 
 
@@ -192,10 +314,73 @@ def test_push_ask_then_approved(store, repo):
     plan = go.push(ctx, dry_run=True)
     assert plan["new_branch"] and len(plan["commits"]) == 1 and not plan["pushed"]
     with pytest.raises(go.Blocked) as e:
-        go.push(ctx)
+        go.push(ctx, **expected(plan))
     assert e.value.level == "ask"
-    assert go.push(ctx, user_approved=True)["pushed"]
+    with pytest.raises(go.GitOpError, match="превью"):
+        go.push(ctx, user_approved=True)
+    for key in expected(plan):
+        with pytest.raises(go.GitOpError, match="превью"):
+            go.push(ctx, user_approved=True, **{**expected(plan), key: "wrong"})
+    assert go.push(ctx, user_approved=True, **expected(plan))["pushed"]
     assert sh(repo, "ls-remote", "origin", "PROJ-1-fix")
+    assert sh(repo, "rev-parse", "--abbrev-ref", "@{upstream}") == "origin/PROJ-1-fix"
+
+
+def test_push_uses_checked_sha_even_if_head_moves_at_send(store, repo, monkeypatch):
+    from jwu.core import todo
+
+    sh(repo, "switch", "-qc", "topic")
+    sh(repo, "commit", "-qm", "verified", "--allow-empty")
+    ctx = go.context(store, str(repo))
+    def runner(cmd):
+        if cmd[3] == "push":
+            sh(repo, "commit", "-qm", "later", "--allow-empty")
+        return go._run(cmd)
+    def fail(*args, **kwargs):
+        raise RuntimeError("private")
+    ctx.runner = runner
+    monkeypatch.setattr(todo, "mark_dirty", fail)
+    result = reviewed_push(ctx, user_approved=True)
+    assert result["pushed"] and result["warnings"] and "private" not in str(result["warnings"])
+    assert sh(repo, "rev-parse", "@{upstream}") == ctx.head != sh(repo, "rev-parse", "HEAD")
+
+
+def test_push_refuses_changed_remote_before_grant(store, repo):
+    sh(repo, "commit", "-qm", "first", "--allow-empty")
+    first = sh(repo, "rev-parse", "HEAD")
+    sh(repo, "commit", "-qm", "second", "--allow-empty")
+    ctx = go.context(store, str(repo))
+    plan = go.push(ctx, dry_run=True)
+    sh(repo, "push", "origin", f"{first}:refs/heads/develop")
+    with pytest.raises(go.GitOpError, match="превью"):
+        go.push(ctx, user_approved=True, **expected(plan))
+    assert not gp.pending_grants(store)
+    assert sh(repo, "ls-remote", "origin", "refs/heads/develop").split()[0] == first
+
+
+def test_push_grant_exact_destination(store, repo, monkeypatch):
+    sh(repo, "commit", "-qm", "local", "--allow-empty")
+    ctx = go.context(store, str(repo))
+    url = sh(repo, "remote", "get-url", "origin")
+    other = repo.parent / "other" / "proj" / "app.git"
+    sh(repo, "clone", "--bare", url, str(other))
+    monkeypatch.setattr(gp, "remote_server", lambda _: "one.example.test")
+    legacy = gp.grant_direct(store, remote=ctx.remote, branch=ctx.branch, op="push", head=ctx.head)
+    def request():
+        with pytest.raises(go.Blocked) as exc:
+            reviewed_push(ctx, user_approved=True)
+        return exc.value.grant_id
+    first = request()
+    assert gp.grant_status(store, legacy["id"])["status"] == "granted"
+    row, = gp.pending_grants(store)
+    assert "one.example.test" in row["detail"] and url not in row["detail"]
+    gp.answer_grant(store, first, allow=True, via="cli")
+    sh(repo, "remote", "set-url", "origin", str(other))
+    second = request()
+    monkeypatch.setattr(gp, "remote_server", lambda _: "two.example.test")
+    assert request() != second
+    assert gp.grant_status(store, first)["status"] == "granted"
+    assert sh(other, "rev-parse", "develop") != ctx.head
 
 
 def test_push_to_develop_needs_grant_not_just_yes(store, repo):
@@ -206,19 +391,74 @@ def test_push_to_develop_needs_grant_not_just_yes(store, repo):
     (repo / "a.txt").write_text("4\n")
     go.commit(ctx, "four", user_approved=True)
     with pytest.raises(go.Blocked) as e:
-        go.push(ctx, user_approved=True)                 # «да» не хватает
+        reviewed_push(ctx, user_approved=True)                 # «да» не хватает
     b = e.value.to_dict()
     assert b["blocked"] == "grant" and b["grant_id"] and "jwu git grant" in b["ask_user"] and len(sent) == 1
     with pytest.raises(go.Blocked):                      # повтор — тот же запрос, без второго уведомления
-        go.push(ctx, user_approved=True)
+        reviewed_push(ctx, user_approved=True)
     assert len(sent) == 1
     gp.answer_grant(store, b["grant_id"], allow=True, via="cli")
-    assert go.push(ctx, user_approved=True)["pushed"]
+    assert reviewed_push(ctx, user_approved=True)["pushed"]
+    state = gp.grant_status(store, b["grant_id"])
+    assert state["status"] == "used" and state["result"] == "success"
     (repo / "a.txt").write_text("5\n")
     go.commit(ctx, "five", user_approved=True)
     ctx.refresh()
     with pytest.raises(go.Blocked):                      # допуск одноразовый и на тот HEAD
-        go.push(ctx, user_approved=True)
+        reviewed_push(ctx, user_approved=True)
+
+
+def test_grant_partial_operation_is_unknown_without_retry(store):
+    calls = []
+
+    def runner(cmd):
+        calls.append(cmd[3])
+        return (124, "timeout") if cmd[3] == "push" else (0, "")
+
+    ctx = go.Ctx(store, ".", ".", "example/app", "topic", "abc", "job", gp.ensure(store), runner=runner)
+    gid = gp.grant_direct(store, remote=ctx.remote, branch=ctx.branch, head=ctx.head, op="tag")["id"]
+    @gp.audited_operation
+    def partial_write():
+        go.gate(ctx, "tag")
+        ctx.git("tag", "test")
+        ctx.git("push", "origin", "refs/tags/test")
+
+    with pytest.raises(go.GitOpError, match="timeout"):
+        partial_write()
+    assert calls == ["tag", "push"]
+    state = gp.grant_status(store, gid)
+    assert state["status"] == "used" and state["result"] == "unknown"
+    assert gp.available_grant(store, remote=ctx.remote, branch=ctx.branch, head=ctx.head, op="tag") is None
+
+
+def test_audit_failure_after_git_never_repeats_write(store, capsys):
+    calls = []
+    ctx = go.Ctx(store, ".", ".", "example/app", "topic", "abc", "job", gp.ensure(store),
+                 runner=lambda cmd: calls.append(cmd[3]) or (0, ""))
+    gid = gp.grant_direct(store, remote=ctx.remote, branch=ctx.branch, head=ctx.head, op="tag")["id"]
+    store.conn.execute("CREATE TRIGGER fail_result BEFORE INSERT ON git_audit "
+                       "WHEN NEW.decision LIKE 'result:%' BEGIN SELECT RAISE(ABORT,'unavailable'); END")
+    @gp.audited_operation
+    def write():
+        go.gate(ctx, "tag")
+        ctx.git("tag", "test")
+
+    write()
+    assert calls == ["tag"] and "Сверьте состояние Git" in capsys.readouterr().err
+    assert gp.grant_status(store, gid)["result"] == "unknown"
+    assert not store.conn.in_transaction
+
+
+def test_changed_policy_stops_grant_before_git(store):
+    ctx = go.Ctx(store, ".", ".", "example/app", "topic", "abc", "job", gp.ensure(store),
+                 runner=lambda cmd: pytest.fail("Git should not run"))
+    gid = gp.grant_direct(store, remote=ctx.remote, branch=ctx.branch, head=ctx.head, op="tag")["id"]
+    policy = gp.load(store)
+    policy.ops["tag"] = "deny"
+    gp.save(store, policy)
+    with pytest.raises(gp.PolicyError, match="изменилась"):
+        go.gate(ctx, "tag")
+    assert gp.grant_status(store, gid)["status"] != "used"
 
 
 def test_push_master_denied(store, repo):
@@ -232,8 +472,35 @@ def test_push_master_denied(store, repo):
     sh(repo, "commit", "-qam", "m")                      # закоммитили мимо jwu — пуш всё равно нет
     ctx.refresh()
     with pytest.raises(go.Blocked) as e:
-        go.push(ctx, user_approved=True)
+        reviewed_push(ctx, user_approved=True)
     assert e.value.level == "deny" and "прод-ветки" in e.value.rule
+
+
+@pytest.mark.parametrize("op", ["sync", "git:merge"])
+def test_sync_uses_stricter_legacy_or_native_rule(store, repo, op):
+    ctx = go.context(store, str(repo))
+    ctx.policy.rules.insert(0, gp.Rule(ops={"sync": "allow", "git:merge": "allow", op: "deny"}))
+    with pytest.raises(go.Blocked) as refusal:
+        go.sync(ctx, target="develop", user_approved=True)
+    assert refusal.value.level == "deny" and not go.backups(ctx)
+
+
+def test_ordinary_push_respects_server_policy(store, repo, monkeypatch):
+    ctx = go.context(store, str(repo))
+    go.switch(ctx, "topic", create=True)
+    sh(repo, "commit", "-qm", "local", "--allow-empty")
+    ctx.refresh()
+    monkeypatch.setattr(gp, "remote_server", lambda url: "git.example.test")
+    ctx.policy = gp.from_toml("""
+        [git]
+        default = "allow"
+        [[git.rule]]
+        server = "git.example.test"
+        push = "deny"
+    """)
+    with pytest.raises(go.Blocked) as refusal:
+        reviewed_push(ctx, user_approved=True)
+    assert refusal.value.level == "deny" and not sh(repo, "ls-remote", "origin", "refs/heads/topic")
 
 
 def test_sync_backup_and_undo(store, repo, tmp_path):
@@ -313,7 +580,7 @@ def test_history_refuses_pushed(store, repo):
     assert go.reset_to(ctx, "HEAD~1", user_approved=True)["ok"]
     assert sh(repo, "status", "--porcelain")                 # правки остались в дереве
     go.commit(ctx, "x again")
-    go.push(ctx, user_approved=True)
+    reviewed_push(ctx, user_approved=True)
     with pytest.raises(go.GitOpError, match="origin"):
         go.amend(ctx, "y", user_approved=True)
     with pytest.raises(go.GitOpError, match="origin"):
@@ -334,34 +601,77 @@ def test_grant_without_bot_does_not_claim_sent(store, repo):
     (repo / "a.txt").write_text("6\n")
     go.commit(ctx, "six", user_approved=True)
     with pytest.raises(go.Blocked) as e:
-        go.push(ctx, user_approved=True)
+        reviewed_push(ctx, user_approved=True)
     assert "Telegram" not in e.value.ask_user and "jwu git grant" in e.value.ask_user
 
 
+class DeliveryRejected(RuntimeError):
+    delivery_unknown = False
+
+
+@pytest.mark.parametrize("daemon_first", [False, True])
+@pytest.mark.parametrize("marked", [False, True])
+def test_unknown_grant_delivery_never_replayed(store, repo, monkeypatch, daemon_first, marked):
+    from jwu.core import gitgrant
+
+    as_job(store, repo)
+    ctx = go.context(store, str(repo))
+    attempts = []
+
+    def uncertain(st, req):
+        attempts.append(req["id"])
+        error = RuntimeError("secret-token message-body")
+        if marked:
+            error.delivery_unknown = True
+        raise error
+
+    monkeypatch.setattr(gitgrant, "notify", uncertain)
+    ctx.notify = None if daemon_first else uncertain
+    with pytest.raises(go.Blocked) as first:
+        go.gate(ctx, "push", user_approved=True)
+    gid = first.value.grant_id
+    if daemon_first:
+        assert gitgrant.resend_pending(store) == 0
+    else:
+        assert "доставка не подтверждена" in first.value.ask_user
+    ctx.notify = uncertain
+    with pytest.raises(go.Blocked) as again:
+        go.gate(ctx, "push", user_approved=True)
+    assert again.value.grant_id == gid and "доставка не подтверждена" in again.value.ask_user
+    assert gitgrant.resend_pending(store) == 0
+    assert attempts == [gid]
+    assert [r["id"] for r in gp.pending_grants(store)] == [gid]
+    log = gp.audit_log(store)
+    assert [r["decision"] for r in log if r["decision"].startswith("grant:notify")] == ["grant:notify_unknown"]
+    assert not any(r["decision"] == go.NOTIFIED for r in log)
+    assert "secret-token" not in str(log) and "message-body" not in str(log)
+
+
 def test_grant_notify_failure_logged_and_resent_by_daemon(store, repo, monkeypatch):
-    """Бот не ответил из сессии — ошибка в журнале, запрос досылает демон, один раз."""
+    """Явный отказ из сессии — ошибка в журнале, запрос досылает демон, один раз."""
     from jwu.core import gitgrant
 
     as_job(store, repo)
     ctx = go.context(store, str(repo))
 
     def boom(st, req):
-        raise RuntimeError("Telegram недоступен: timed out")
+        raise DeliveryRejected("secret-token message-body")
 
     ctx.notify = boom
     (repo / "a.txt").write_text("7\n")
     go.commit(ctx, "seven", user_approved=True)
     with pytest.raises(go.Blocked) as e:
-        go.push(ctx, user_approved=True)
+        reviewed_push(ctx, user_approved=True)
     assert "демон jwu попробует ещё" in e.value.ask_user
     log = gp.audit_log(store)
-    assert any(r["decision"] == "grant:notify_failed" and "timed out" in r["detail"] for r in log)
+    assert any(r["decision"] == "grant:notify_failed" and "DeliveryRejected" in r["detail"] for r in log)
+    assert "secret-token" not in str(log) and "message-body" not in str(log)
     sent = []
     monkeypatch.setattr(gitgrant, "notify", lambda st, req: sent.append(req["id"]) or True)
     assert gitgrant.resend_pending(store) == 1 and sent == [e.value.grant_id]
     assert gitgrant.resend_pending(store) == 0                  # отметка «отправлено» — второй раз не шлём
     with pytest.raises(go.Blocked):                             # и сессия при повторе не шлёт сама
-        go.push(ctx, user_approved=True)
+        reviewed_push(ctx, user_approved=True)
     assert sent == [e.value.grant_id]
 
 
@@ -373,13 +683,13 @@ def test_grant_request_dropped_after_three_failed_sends(store, repo, monkeypatch
     ctx = go.context(store, str(repo))
 
     def boom(st, req):
-        raise RuntimeError("timed out")
+        raise DeliveryRejected("отказ")
 
     ctx.notify = boom
     (repo / "a.txt").write_text("8\n")
     go.commit(ctx, "eight", user_approved=True)
     with pytest.raises(go.Blocked) as e:
-        go.push(ctx, user_approved=True)                       # попытка 1
+        reviewed_push(ctx, user_approved=True)                       # попытка 1
     gid = e.value.grant_id
     monkeypatch.setattr(gitgrant, "notify", boom)
     gitgrant.resend_pending(store)                              # попытка 2
@@ -389,77 +699,38 @@ def test_grant_request_dropped_after_three_failed_sends(store, repo, monkeypatch
     assert any(r["decision"] == "grant:dropped" for r in gp.audit_log(store))
     assert gitgrant.resend_pending(store) == 0
     with pytest.raises(go.Blocked) as e2:                       # повтор — новый запрос
-        go.push(ctx, user_approved=True)
+        reviewed_push(ctx, user_approved=True)
     assert e2.value.grant_id != gid
 
 
-# --- сквош ------------------------------------------------------------------ #
-
-
-def _branch_with_commits(store, repo, n=3):
+def test_undo_preserves_staging_and_fails_closed(store, repo, monkeypatch):
     as_job(store, repo)
     ctx = go.context(store, str(repo))
     go.switch(ctx, "PROJ-1-fix", create=True)
-    for i in range(n):
-        (repo / f"f{i}.txt").write_text(str(i))
-        go.commit(ctx, f"шаг {i}")
-    return ctx
-
-
-def test_squash_dry_run_shows_commits_and_changes_nothing(store, repo):
-    ctx = _branch_with_commits(store, repo)
-    head = ctx.head
-    res = go.squash(ctx, dry_run=True)
-    assert not res["squashed"] and [c.split(" ", 1)[1] for c in res["commits"]] == ["шаг 0", "шаг 1", "шаг 2"]
-    assert len(res["files"]) == 3 and res["pushed"] == 0
-    assert sh(repo, "rev-parse", "HEAD") == head and go.backups(ctx) == []
-
-
-def test_squash_needs_yes_then_keeps_tree_and_backups(store, repo):
-    ctx = _branch_with_commits(store, repo)
-    old = ctx.head
-    with pytest.raises(go.Blocked):                       # history в копии работы — «да»
-        go.squash(ctx, "PROJ-1: всё сразу")
-    res = go.squash(ctx, "PROJ-1: всё сразу", user_approved=True)
-    assert res["squashed"] and sh(repo, "rev-list", "--count", "origin/develop..HEAD") == "1"
-    assert sh(repo, "log", "-1", "--format=%s") == "PROJ-1: всё сразу"
-    assert sh(repo, "diff", old, "HEAD") == ""            # содержимое то же
-    assert res["backup_branch"].startswith("backup/PROJ-1-fix-")
-    assert sh(repo, "rev-parse", res["backup_branch"]) == old
-    assert "next" not in res                              # ничего не было на origin
-    assert any("сквош 3 коммитов" in r.text for r in store.get_job(ctx.job_id).records)
-    go.undo(ctx, res["backup"], user_approved=True)
-    assert sh(repo, "rev-parse", "HEAD") == old
-
-
-def test_squash_skips_merged_target_and_warns_about_force(store, repo, tmp_path):
-    ctx = _branch_with_commits(store, repo, n=2)
-    sh(repo, "push", "-q", "origin", "PROJ-1-fix")
-    other = tmp_path / "other"
-    sh(tmp_path, "clone", "-q", "-b", "develop", str(tmp_path / "proj" / "app.git"), str(other))
-    for k, v in (("user.email", "o@o"), ("user.name", "o")):
-        sh(other, "config", k, v)
-    (other / "theirs.txt").write_text("t")
-    sh(other, "add", "-A")
-    sh(other, "commit", "-qm", "theirs")
-    sh(other, "push", "-q", "origin", "develop")
-    go.sync(ctx)                                          # merge develop в ветку
-    (repo / "late.txt").write_text("l")
-    go.commit(ctx, "после мержа")
-    res = go.squash(ctx, "PROJ-1: итог", user_approved=True)
-    assert "theirs" not in " ".join(res["commits"]) and res["pushed"] >= 2 and "force" in res["next"]
-    assert sh(repo, "diff", "--name-only", "origin/develop", "HEAD").split() == ["f0.txt", "f1.txt", "late.txt"]
-
-
-def test_squash_refuses_dirty_tree_target_and_single_commit(store, repo):
-    ctx = go.context(store, str(repo))
-    with pytest.raises(go.GitOpError, match="целевая ветка"):
-        go.squash(ctx, "x", user_approved=True)
-    ctx = _branch_with_commits(store, repo, n=1)
-    assert "нечего" in go.squash(ctx, "x", user_approved=True)["reason"]
-    (repo / "dirty.txt").write_text("d")
-    with pytest.raises(go.GitOpError, match="несохранённое"):
-        go.squash(ctx, "x", user_approved=True)
+    (repo / "a.txt").write_text("index\n")
+    sh(repo, "add", "a.txt")
+    (repo / "a.txt").write_text("working\n")
+    ref = go.discard(ctx, user_approved=True)["backup"]
+    ctx.policy.ops["history"] = "deny"
+    with pytest.raises(go.Blocked):
+        go.undo(ctx, ref, user_approved=True)
+    ctx.policy.ops["history"] = "ask"
+    go.undo(ctx, ref, user_approved=True)
+    assert sh(repo, "show", ":a.txt") == "index"
+    assert (repo / "a.txt").read_text() == "working\n"
+    original = ctx.runner
+    for action in ("create", "apply"):
+        def fail(cmd):
+            if cmd[3:5] == ["stash", action]:
+                return 1, "fault"
+            return original(cmd)
+        monkeypatch.setattr(ctx, "runner", fail)
+        with pytest.raises(go.GitOpError, match="fault" if action == "create" else "не полностью"):
+            go.undo(ctx, ref, user_approved=True)
+        if action == "create":
+            assert (repo / "a.txt").read_text() == "working\n"
+        else:
+            assert any("-undo" in item["ref"] for item in go.backups(ctx))
 
 
 @pytest.mark.parametrize("omit_deletion", [False, True])

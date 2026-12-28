@@ -103,7 +103,9 @@ def test_mcp_review_queue(tmp_path, monkeypatch):
         out = asyncio.run(srv.jwu_review_queue(workspace="work"))
         assert [q["pr"] for q in out["queue"]] == [1] and out["skipped"][0]["pr"] == 2
         from pathlib import Path
-        assert Path(out["dir"]).is_dir() and out["workspace"] == "work"
+        assert not Path(out["dir"]).exists() and out["workspace"] == "work"
+        asyncio.run(srv.jwu_review_queue(workspace="work", prepare_directory=True))
+        assert Path(out["dir"]).is_dir()
     finally:
         for s in list(srv._stores.values()):
             s.close()

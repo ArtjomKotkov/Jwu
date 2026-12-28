@@ -107,12 +107,14 @@ class _Git:
             _check_hook(self, hook)
 
 
-def _policies(ctx, branch):
+def _policies(ctx, live):
+    branch = live['branch']
     checks = [('commit', ctx.branch), ('push', ctx.branch)]
     if branch != ctx.branch:
         checks.append(('push', branch))
     policy = gp.load_existing(ctx.store)
-    decisions = [gp.decide(policy, op, remote=ctx.remote, branch=b, where='job') for op, b in checks]
+    decisions = [gp.decide(policy, op, remote=ctx.remote, branch=b, where='job',
+                           server=live['push_server'] if op == 'push' else '') for op, b in checks]
     for d in sorted(decisions, key=lambda d: d.level != 'deny'):
         if d.level not in ('allow', 'ask'):
             raise go.Blocked(d.op, d.level, d.rule, f'{d.op} {d.branch}: {d.level}',
@@ -198,11 +200,14 @@ def _live(ctx, git, req, bb):
     _require(server.username is None and not server.query and not server.fragment,
              'Нужен адрес Bitbucket без учётных данных')
     return dict(server=bb.base_url, author=author, version=raw['version'], target=dst['id'], snapshot=snapshot,
-                target_sha=dst['latestCommit'], source_repo=ctx.remote, branch=branch, ref=ref,
-                remote_sha=before, destination=f'{ctx.remote}:{ref}', origin_id=_digest([fetch, push])), push[0]
+                 target_sha=dst['latestCommit'], same_repo=key(src) == key(dst) and
+                 src['repository'].get('id') == dst['repository'].get('id'),
+                 source_repo=ctx.remote, branch=branch, ref=ref,
+                remote_sha=before, destination=f'{ctx.remote}:{ref}', origin_id=_digest([fetch, push]),
+                push_server=gp.remote_server(push[0])), push[0]
 
 
-def _candidate(git, parent, files, tmp, *, preview):
+def _candidate(git, parent, files, tmp, *, preview, ctx):
     env = {'GIT_INDEX_FILE': str(tmp / 'index')}
     if preview:
         objects = git.read('rev-parse', '--path-format=absolute', '--git-path', 'objects')
@@ -210,7 +215,11 @@ def _candidate(git, parent, files, tmp, *, preview):
         (tmp / 'info/alternates').write_bytes(os.fsencode(objects) + b'\n')
         env['GIT_OBJECT_DIRECTORY'] = str(tmp)
     git.read('read-tree', parent, **env)
+    if not preview:
+        ctx.require_write()
     git.read('add', '-A', '--', *files, **env)
+    if not preview:
+        ctx.require_write()
     tree = git.read('write-tree', **env)
     diff = git.read('diff-tree', '-r', '--no-commit-id', '--raw', '--no-abbrev', '--no-renames',
                     '-z', parent, tree, **env).split('\0')
@@ -223,26 +232,55 @@ def _candidate(git, parent, files, tmp, *, preview):
     return tree, entries
 
 
+def _history(git, live, url, head):
+    # Walk only the source chain, but prove every edge back to the published
+    # tip. FF alone also accepts a source tip reachable via a second parent.
+    remote = live['remote_sha']
+    span = f'{remote}..{head}'
+    rows = git.read('rev-list', '--first-parent', '--parents', '--reverse',
+                    '--max-count=101', span).splitlines()
+    _require(len(rows) <= 100, 'В исходящей истории более 100 собственных коммитов')
+    previous = remote
+    base = None
+    for row in rows:
+        sha, *parents = row.split()
+        _require(parents[:1] == [previous], 'Ветка PR не подтверждена по первым родителям')
+        if len(parents) > 1:
+            target = live['target_sha']
+            _require(base is None and live['same_repo'] and parents[1:] == [target],
+                     'Допустим только один merge актуальной целевой ветки этого PR')
+            _match(_remote(git, url, live['target']), target)
+            count = int(git.read('rev-list', '--count', f'{previous}..{target}'))
+            _require(count > 0, 'Merge не добавляет историю целевой ветки')
+            base = dict(ref=live['target'], sha=target, count=count, merge_sha=sha)
+        previous = sha
+    _match(previous, head)
+    commits = git.read('log', '--first-parent', '--reverse', '--format=%H %s',
+                       '--max-count=101', span).splitlines()
+    _match([line.split(' ', 1)[0] for line in commits], [row.split()[0] for row in rows])
+    return commits, base
+
+
 def _plan(ctx, git, req, bb):
     git.check_options()
     binding = _binding(ctx, req)
     live, url = _live(ctx, git, req, bb)
-    policies = _policies(ctx, live['branch'])
+    policies = _policies(ctx, live)
     remote = live['remote_sha']
     _require(ctx.ok('merge-base', '--is-ancestor', remote, ctx.head), 'Не доказан fast-forward: синхронизируй отдельно')
-    commits = git.read('log', '--reverse', '--format=%H %s', '--max-count=101', f'{remote}..{ctx.head}').splitlines()
-    _require(len(commits) <= 100 and not git.read('rev-list', '--merges', f'{remote}..{ctx.head}'),
-             'В исходящей истории есть merge или более 100 коммитов')
+    commits, base = _history(git, live, url, ctx.head)
+    if base:
+        _match(_pr_snapshot(bb.pr_raw(*req.link)), live['snapshot'])
     _, snap = go._rebind_snapshot(ctx, req.job_id, ctx.branch, binding[4])
     _require(sorted(e[0] for e in snap['files']) == sorted(req.files),
              'Укажи все и только изменённые файлы, включая новые и удалённые')
     _require(not any(s[:1] not in (' ', '?') and s[1:2] != ' ' for s in snap['status'].split('\0') if s),
              'Частично подготовленные файлы не поддерживаются')
     with tempfile.TemporaryDirectory(prefix='jwu-preview-') as tmp:
-        tree, changes = _candidate(git, ctx.head, req.files, Path(tmp), preview=True)
+        tree, changes = _candidate(git, ctx.head, req.files, Path(tmp), preview=True, ctx=ctx)
     plan = dict(**asdict(req), repo=ctx.remote, resource_id=binding[4]['id'], work_branch=ctx.branch,
                 parent=ctx.head, tree=tree, changes=changes, commits=commits, pr=live, policies=policies,
-                force=False, new_branch=False, fast_forward=True)
+                merged_target=base, force=False, new_branch=False, fast_forward=True)
     plan['files'] = list(req.files)
     plan['plan_id'] = _digest(['jwu-commit-push-v1', binding, snap, plan])
     return plan, binding, snap, url
@@ -255,7 +293,7 @@ def _match(actual, expected):
 def _validate_local(ctx, git, req, binding, plan):
     git.check_options()
     _match(_binding(ctx, req), binding)
-    _match(_policies(ctx, plan['pr']['branch']), plan['policies'])
+    _match(_policies(ctx, plan['pr']), plan['policies'])
     _, snap = go._rebind_snapshot(ctx, req.job_id, ctx.branch, binding[4])
     return snap
 
@@ -287,6 +325,7 @@ def _update_branch(ctx, git, ref, sha):
                     p.kill()
 
 
+@gp.audited_operation
 def _commit(ctx, git, req, plan, binding, snap, bb, result):
     """A private index pins the reviewed bytes. Publish the ref only by compare-and-swap."""
     detail = f"commit+push #{req.job_id} PR {req.pr_id} plan {plan['plan_id']}"
@@ -294,17 +333,21 @@ def _commit(ctx, git, req, plan, binding, snap, bb, result):
     _match(_validate_local(ctx, git, req, binding, plan), snap)
     gd = Path(snap['checkout']['git_dir'])
     with tempfile.TemporaryDirectory(prefix='jwu-commit-') as tmp:
-        tree, entries = _candidate(git, ctx.head, req.files, Path(tmp), preview=False)
+        tree, entries = _candidate(git, ctx.head, req.files, Path(tmp), preview=False, ctx=ctx)
         _match((tree, entries), (plan['tree'], plan['changes']))
         # No implicit cleanup, trailers or merge parents. Refuse hooks/signing, never disable them.
         message = req.message if req.message.endswith('\n') else req.message + '\n'
+        ctx.require_write()
         sha = git.read('commit-tree', tree, '-p', ctx.head, '-F', '-', data=message.encode())
         _require(re.fullmatch('[0-9a-f]{%d}' % len(ctx.head), sha), 'Не подтверждён объект коммита')
         index = (Path(tmp) / 'index').read_bytes()
-    _match(_live(ctx, git, req, bb)[0], plan['pr'])
+    live, url = _live(ctx, git, req, bb)
+    _match(live, plan['pr'])
+    _match(_history(git, live, url, ctx.head), (plan['commits'], plan['merged_target']))
     _match(_validate_local(ctx, git, req, binding, plan), snap)
     _match(_pr_snapshot(bb.pr_raw(*req.link)), plan['pr']['snapshot'])
     lock = gd / 'index.lock'
+    ctx.require_write()
     with lock.open('xb') as stream:
         owned = os.fstat(stream.fileno())
         try:
@@ -313,7 +356,7 @@ def _commit(ctx, git, req, plan, binding, snap, bb, result):
             os.fsync(stream.fileno())
             with ctx.store.job_write():
                 _match(_binding(ctx, req), binding)
-                _match(_policies(ctx, plan['pr']['branch']), plan['policies'])
+                _match(_policies(ctx, plan['pr']), plan['policies'])
                 _match(go._rebind_checkout(ctx, ctx.branch, {lock: (owned.st_mode, owned.st_dev, owned.st_ino)}),
                        snap['checkout'])
                 _match(go._rebind_origins(ctx), snap['origins'])
@@ -323,6 +366,7 @@ def _commit(ctx, git, req, plan, binding, snap, bb, result):
                 for path, deleted, stamp in snap['files']:
                     _match(go._rebind_file(ctx.root, path, scan, deleted=deleted), stamp)
                 ref = f'refs/heads/{ctx.branch}'
+                ctx.require_write()
                 result.update(candidate_sha=sha, state='commit_unknown')
                 try:
                     _update_branch(ctx, git, ref, sha)
@@ -350,6 +394,7 @@ def _publish(ctx, git, req, plan, binding, url, bb, result):
 
     def recheck():
         _match(_live(ctx, git, req, bb), (live, url))
+        _match(_history(git, live, url, plan['parent']), (plan['commits'], plan['merged_target']))
         clean = _validate_local(ctx, git, req, binding, plan)
         _require(not clean['files'], 'После коммита появились изменения')
         _match(git.read('show', '-s', '--format=%P %T', sha), f"{plan['parent']} {plan['tree']}")
@@ -364,17 +409,19 @@ def _publish(ctx, git, req, plan, binding, url, bb, result):
         _match(_binding(ctx, req), binding)
         _match(go._rebind_checkout(ctx, ctx.branch), clean['checkout'])
         _match(go._rebind_origins(ctx), clean['origins'])
-        _match(_policies(ctx, live['branch']), plan['policies'])
+        _match(_policies(ctx, live), plan['policies'])
         _match(git.read('remote', 'get-url', '--push', '--all', 'origin'), url)
         _require(not git.read('status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none'),
                  'Рабочая копия изменилась перед отправкой')
+
+    def on_send():
         result.update(state='push_unknown', push_attempted=True)
 
     try:
         go.push_pr_source(ctx, job_id=req.job_id, source_repo=ctx.remote, branch=live['branch'],
                           clone_urls=[url], dry_run=False, user_approved=True, expected_head=sha,
                           expected_remote_sha=live['remote_sha'], expected_destination=live['destination'],
-                          live_sha=live['remote_sha'], before_send=before_send)
+                          live_sha=live['remote_sha'], before_send=before_send, on_send=on_send)
     except Exception:
         if not result['push_attempted']:
             raise

@@ -66,12 +66,17 @@ def test_job_record_keeps_git_state_and_migrates(tmp_path):
 
 
 def test_cli_job_add_records_head_state(monkeypatch, tmp_path):
+    from jwu.core import workspaces
+
     root = _fake_repo(tmp_path / "repo")
     monkeypatch.chdir(root)
     db = tmp_path / "state.db"
+    monkeypatch.setenv("JWU_DB_PATH", str(db))
     monkeypatch.setattr(cli, "_store", lambda: Store(db))
     res = runner.invoke(cli.app, ["job", "start", "PROJ-1", "--title", "t", "--json"])
     job_id = json.loads(res.stdout)["id"]
+    with Store(db) as store:
+        workspaces.add_path(store, store.get_workspace(store.workspace_id), root)
     res = runner.invoke(cli.app, ["job", "add", str(job_id), "фаза", "--kind", "phase", "--json"])
     assert res.exit_code == 0, res.output
     rec = json.loads(res.stdout)
@@ -83,6 +88,92 @@ def test_cli_job_add_records_head_state(monkeypatch, tmp_path):
 
 
 # --- handoff ------------------------------------------------------------------ #
+
+def test_handoff_separates_constraints_from_decision_history_and_keeps_todos():
+    data = handoff.from_job(Job(id=7, records=[
+        JobRecord(kind="constraint", text="Без публикации"),
+        JobRecord(kind="decision", text="Выбрали CSV"),
+        JobRecord(kind="decision", text="Перешли на JSON"),
+        JobRecord(kind="todo", text="Проверить CSV"),
+        JobRecord(kind="phase", text="Разбор", status="done"),
+        JobRecord(kind="summary", text="Добавили экспорт"),
+    ]))
+    markdown = handoff.render(data)
+    guards, history = markdown.split("## История решений")
+    assert "## Запреты (действуют)" in guards and "Без публикации" in guards
+    assert "Выбрали CSV" in history and "Перешли на JSON" in history
+    assert "Запреты и решения (действуют)" not in markdown
+    for text in (markdown, handoff.summary_note(data)):
+        assert "Разбор" in text and "Добавили экспорт" in text and "Проверить CSV" in text
+
+
+def test_handoff_separates_verified_checks_and_resolved_actions(tmp_path, monkeypatch):
+    from jwu.core import jobgit
+
+    with Store(tmp_path / "s.db") as store:
+        job = store.create_job("APP-1")
+        todo = store.add_job_record(job.id, "obsolete", "todo")
+        store.add_job_record(job.id, "complete", "todo", resolves_id=todo.id)
+        store.add_job_record(job.id, "failure", "test-fail", commit="b" * 12, suite_id="api")
+        store.add_job_record(job.id, "success", "test-pass", commit="a" * 12, suite_id="api")
+        monkeypatch.setattr(store, "job_worktree", lambda _: {"ref": str(tmp_path)})
+        monkeypatch.setattr(jobgit, "checkout_state", lambda *_: ("demo", "b" * 12))
+        data = handoff.collect(store, store.get_job(job.id), offline=True)
+        for text in (handoff.render(data), handoff.summary_note(data)):
+            assert "obsolete" not in text
+            assert text.index("HEAD") < text.index("failure") < text.index("другая ревизия") < text.index("success")
+
+
+def test_handoff_progress_uses_plan_key_and_preserves_blockers():
+    data = handoff.from_job(_job_with_log())
+    data.workspace = "demo"
+    data.plan_steps = [{"step": "PLAN-3/4а", "title": "Проверка", "plan": "Релиз",
+                        "status": "blocked", "waiting_for": ["Стенд"], "needs": ["tests"]}]
+    text = handoff.render(data)
+    assert 'jwu_plan(key="PLAN-3", workspace=workspace)' in text
+    assert 'step="PLAN-3/4а"' in text and "scope_digest" in text
+    assert "jwu_plan_progress(workspace, step, expected_scope, status, evidence)" in text
+    assert "jwu_plan_step" not in text
+    assert "назначенный исполнитель в чате Build" in text and "без повторного согласования" in text
+    assert "Ждёт: Стенд" in text and "не закрывай шаг" in text
+    assert "нужны доказательства: tests" in text and "согласуй отдельно" in text
+
+
+def test_bug_link_survives_renumbering_and_ambiguous_legacy_fix(tmp_path):
+    from jwu.core.jobgit import add_record
+
+    with Store(str(tmp_path / "state.db")) as store:
+        job = store.create_job("APP-1")
+        a, b = [store.add_job_record(job.id, name, kind="bug") for name in ("A", "B")]
+        store.add_job_record(job.id, "old fix", kind="bug-resolved")
+        assert len(handoff._open_bugs(store.get_job(job.id).records)) == 2
+        add_record(store, job.id, "fixed second", kind="bug-resolved", status=f"bug:{b.id}")
+        records = store.get_job(job.id).records
+        for record in records:
+            record.id += 100
+        assert [r.text for r in handoff._open_bugs(records)] == [a.text]
+
+
+def test_checkout_beats_old_log_and_unverified_branch_is_labelled(tmp_path, monkeypatch):
+    from jwu.core import jobgit
+
+    with Store(str(tmp_path / "state.db")) as store:
+        job = store.create_job("APP-1")
+        store.add_job_record(job.id, "old", branch="old", commit="abc123")
+        store.add_job_record(job.id, "later without git")
+        job = store.get_job(job.id)
+        monkeypatch.setattr(store, "job_worktree", lambda _: {"ref": str(tmp_path)})
+        monkeypatch.setattr(jobgit, "checkout_state", lambda *_: ("live", "def456"))
+        current = handoff.collect(store, job, offline=True)
+        assert (current.branch, current.commit) == ("live", "def456")
+
+        def changed(*_):
+            raise ValueError("branch changed")
+
+        monkeypatch.setattr(jobgit, "checkout_state", changed)
+        history = handoff.collect(store, job, offline=True)
+        assert history.branch == "old" and "копия не подтверждена" in handoff.render(history)
+
 
 def _job_with_log():
     return Job(
@@ -153,7 +244,8 @@ def test_handoff_render_with_network(tmp_path):
     assert "ветка `PROJ-1-fix`, коммит `bbb222`" in text      # последняя запись с git
     assert "- ✅ Анализ" in text
     assert "- ⏳ фаза: Тесты" in text and "- 📌 Обновить README" in text
-    assert "- 🐛 не исправлен: NPE в экспорте" in text and "Падает на пустом фильтре" not in text.split("## Что осталось")[1].split("## Запреты")[0]
+    assert "проверить исправление" in text and "NPE в экспорте" in text
+    assert "Падает на пустом фильтре" not in text.split("## Что осталось")[1].split("## Запреты")[0]
     assert "КРАСНЫЕ — 3 упало" in text
     assert "⛔ Не пушить в develop" in text and "🧭 Порт делаем в 10.7" in text
     assert "[B1] нет теста на экспорт" in text
@@ -163,7 +255,9 @@ def test_handoff_render_with_network(tmp_path):
     assert "b.py:9 Bob: Опечатка" not in text          # на неё ответили
     assert "a.py:3 Bob: Лишний запрос" in text          # без ответа
     assert "Стенд поднимается docker compose up" in text
-    assert "`git checkout PROJ-1-fix`" in text
+    assert "`jwu_git_status`" in text and "`PROJ-1-fix`" in text
+    assert "jwu_job_inspect" in text and "иначе — в папках воркспейса" not in text
+    assert "git checkout" not in text
     assert "в git ничего от jwu не оставляй" in text
 
 
@@ -195,6 +289,7 @@ def test_handoff_offline_falls_back_to_snapshots(tmp_path):
 
 def test_cli_job_handoff_offline(monkeypatch, tmp_path):
     db = tmp_path / "state.db"
+    monkeypatch.setenv("JWU_DB_PATH", str(db))
     monkeypatch.setattr(cli, "_store", lambda: Store(db))
     res = runner.invoke(cli.app, ["job", "start", "PROJ-9", "--title", "hand", "--json"])
     job_id = json.loads(res.stdout)["id"]

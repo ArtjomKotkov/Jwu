@@ -241,9 +241,13 @@ def config_path() -> Path:
     return Path(base) / "jwu" / "config.toml"
 
 
-def data_dir() -> Path:
+def data_root() -> Path:
     base = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
-    d = Path(base) / "jwu"
+    return Path(base) / "jwu"
+
+
+def data_dir() -> Path:
+    d = data_root()
     d.mkdir(parents=True, exist_ok=True)
     return d
 

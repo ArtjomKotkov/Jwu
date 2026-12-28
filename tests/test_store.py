@@ -520,7 +520,8 @@ def test_rules_are_isolated_and_removed_with_workspace(store):
     store.use_workspace(home.id)
     assert [r.title for r in store.list_rules()] == ["домашнее правило"]
 
-    store.delete_workspace(home.id)
+    from jwu.core.workspace_removal import preview
+    store.delete_workspace(home.id, user_approved=True, preview_token=preview(store, home.id)["preview_token"])
     assert store.conn.execute(
         "SELECT COUNT(*) FROM workspace_rules WHERE workspace_id = ?",
         (home.id,),
@@ -555,6 +556,27 @@ def test_build_failed_and_fixed_deltas(store):
     run4 = store.start_sync_run(["prs:mine"])
     store.save_pr_snapshot(run4, _pr_with_build("SUCCESSFUL"), ["mine"])
     assert "build_fixed" in [d.kind for d in store.compute_changes(run4)]
+
+
+def test_unavailable_ci_preserves_transition_history(store):
+    from jwu.core.models import Reviewer
+
+    def sync(state):
+        run = store.start_sync_run(["prs:mine"])
+        pr = _pr_with_build(state or "")
+        pr.ci_unavailable = state is None
+        pr.reviewers = [Reviewer(name="demo", approved=True, status="APPROVED")]
+        store.save_pr_snapshot(run, pr, ["mine"])
+        store.finish_sync_run(run, {"prs:mine": 1})
+        return {d.kind for d in store.compute_changes(run)}
+
+    sync("FAILED")
+    assert not sync(None)
+    assert not sync("FAILED")
+    assert not sync(None)
+    assert sync("SUCCESSFUL") == {"build_fixed", "pr_ready_to_merge"}
+    assert not sync(None)
+    assert not sync("SUCCESSFUL")
 
 
 def test_old_snapshot_without_build_state_counts_as_no_builds(store):
@@ -633,21 +655,23 @@ def test_store_uses_wal(tmp_path):
 
 
 def test_settle_releases_stuck_transaction(tmp_path):
-    """Запись, упавшая посреди транзакции, не держит БД: settle_all откатывает её."""
+    """Запись, упавшая посреди транзакции, не держит БД."""
+    from jwu.core.store import operation
     import sqlite3 as _sq
 
     db = tmp_path / "s.db"
     stuck = Store(db)
-    stuck.conn.execute("INSERT INTO meta (key, value) VALUES ('x', '1')")    # без commit
     other = _sq.connect(db, timeout=0.1)
     with pytest.raises(_sq.OperationalError, match="locked"):
-        other.execute("INSERT INTO meta (key, value) VALUES ('y', '2')")
-    assert Store.settle_all(ok=False) >= 1 and not stuck.conn.in_transaction
+        with operation():
+            stuck.conn.execute("INSERT INTO meta (key, value) VALUES ('x', '1')")
+            other.execute("INSERT INTO meta (key, value) VALUES ('y', '2')")
+    assert not stuck.conn.in_transaction
     other.execute("INSERT INTO meta (key, value) VALUES ('y', '2')")
     other.commit()
     assert stuck.get_meta("x") is None and stuck.get_meta("y") == "2"
-    stuck.conn.execute("INSERT INTO meta (key, value) VALUES ('z', '3')")
-    Store.settle_all(ok=True)                                # вызов прошёл — дописываем
+    with operation():
+        stuck.conn.execute("INSERT INTO meta (key, value) VALUES ('z', '3')")
     assert other.execute("SELECT value FROM meta WHERE key='z'").fetchone() == ("3",)
     other.close()
     stuck.close()

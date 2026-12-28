@@ -82,7 +82,7 @@ def digest(value):
 def snapshot(ctx, dest=None):
     """Use the Jwu Git context and the actual working files, including untracked changes."""
     root = Path(ctx.root).resolve()
-    names = ctx.git("ls-files", "-z", "--cached", "--others", "--exclude-standard")
+    names = ctx.files()
     manifest = {}
     skipped = size = 0
     for rel in sorted(set(names.split("\0")) - {""}):
@@ -236,6 +236,7 @@ def get_graph(context, status=False, expected_head=""):
     t = time.monotonic()
     ctx = context()
     root = Path(ctx.root).resolve()
+    head, branch = ctx.head, ctx.branch
     cache = home() / "indexes"
     if (
         cache.resolve().is_relative_to(root)
@@ -244,19 +245,45 @@ def get_graph(context, status=False, expected_head=""):
         or not cache.is_absolute()
     ):
         raise ValueError("unsafe cache")
-    cache.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if cache.stat().st_uid != os.getuid() or cache.stat().st_mode & 0o077:
-        raise ValueError("private cache required")
+    if not status:
+        cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if cache.exists():
+        info = cache.stat()
+        if info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise ValueError("private cache required")
     key = digest(os.fsencode(root))
     index = cache / (key + ".json")
-    with (cache / (key + ".lock")).open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        ctx = context()
-        if (
-            Path(ctx.root).resolve() != root
-            or expected_head
-            and expected_head != ctx.head
+    if expected_head and expected_head != head:
+        raise ValueError("different checkout")
+    if status and (index.is_symlink() or not index.is_file()):
+        latest = context()
+        if (Path(latest.root).resolve(), latest.head, latest.branch) != (
+            root, head, branch
         ):
+            raise ValueError("checkout changed")
+        return {
+            "head": head,
+            "branch": branch,
+            "files": None,
+            "excluded": None,
+            "fingerprint": None,
+            "current": False,
+            "built": False,
+            "bytes": 0,
+            "seconds": round(time.monotonic() - t, 3),
+        }, None
+    guard = cache / (key + ".lock")
+    # A copied index may lack its lock. Pin that inode and detect replacement.
+    if status and not guard.exists():
+        guard = index
+    with open(
+        guard, "rb" if status else "ab",
+        opener=lambda p, flags: os.open(p, flags | os.O_NOFOLLOW | os.O_NONBLOCK),
+    ) as lock:
+        operation = fcntl.LOCK_SH if status else fcntl.LOCK_EX
+        fcntl.flock(lock, operation | fcntl.LOCK_NB)
+        ctx = context()
+        if (Path(ctx.root).resolve(), ctx.head, ctx.branch) != (root, head, branch):
             raise ValueError("different checkout")
         signature, files, skipped = snapshot(ctx)
         meta = {
@@ -314,6 +341,8 @@ def get_graph(context, status=False, expected_head=""):
                 meta.update(current=True, built=True)
         if snapshot(context())[0] != signature:
             raise ValueError("checkout changed")
+        if guard == index and not os.path.samestat(os.fstat(lock.fileno()), index.stat()):
+            raise ValueError("index changed")
         meta.update(
             seconds=round(time.monotonic() - t, 3),
             bytes=index.stat().st_size if graph else 0,

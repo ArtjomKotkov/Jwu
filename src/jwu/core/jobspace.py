@@ -16,6 +16,7 @@ docker и агент виснут на полном диске. Два поро�
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -27,6 +28,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Optional
 
 from . import linked_worktree, resource_paths
+from .gitpolicy import audited_operation
 from .store import JobWorktreeConflict
 
 if TYPE_CHECKING:
@@ -89,9 +91,15 @@ def jobs_dir(store: "Store", workspace_id: int) -> Optional[Path]:
 
 
 def set_jobs_dir(store: "Store", workspace_id: int, path: str) -> Path:
+    from .job_history import depends_on_anchor
+
     target = Path(path).expanduser().resolve()
-    target.mkdir(parents=True, exist_ok=True)
-    store.set_workspace_settings(workspace_id, {JOBS_DIR_SETTING: str(target)})
+    with store.worktree_write():
+        previous = jobs_dir(store, workspace_id)
+        if previous != target and depends_on_anchor(store, workspace_id):
+            raise JobSpaceError("Сначала сверьте зарегистрированные рабочие копии и брони. Папка не изменена.")
+        target.mkdir(parents=True, exist_ok=True)
+        store.set_workspace_settings(workspace_id, {JOBS_DIR_SETTING: str(target)})
     return target
 
 
@@ -166,8 +174,13 @@ def _existing(path: Path) -> Path:
 
 def docker_usage(runner: Runner = _run) -> dict:
     """``docker system df``: сколько занимают образы, контейнеры, вольюмы, кеш сборки."""
-    code, out = runner(["docker", "system", "df", "--format", "{{json .}}"])
-    if code != 0:
+    from . import jobcleanup
+    try:
+        docker = jobcleanup._Docker(jobcleanup._run if runner is _run else runner)
+        out = jobcleanup._read(docker.runner, docker.cmd("system", "df", "--format", "{{json .}}"),
+                               "Нет данных об использовании Docker")
+        docker.check_daemon()
+    except (jobcleanup._Keep, OSError, ValueError):
         return {}
     usage: dict[str, str] = {}
     for line in out.splitlines():
@@ -175,7 +188,8 @@ def docker_usage(runner: Runner = _run) -> dict:
             row = json.loads(line)
         except ValueError:
             continue
-        usage[str(row.get("Type", "?"))] = f"{row.get('Size', '?')} (можно освободить {row.get('Reclaimable', '?')})"
+        if isinstance(row, dict):
+            usage[str(row.get("Type", "?"))] = f"{row.get('Size', '?')} (можно освободить {row.get('Reclaimable', '?')})"
     return usage
 
 
@@ -219,9 +233,17 @@ def _slug(text: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]+", "-", text).strip("-")
 
 
-def worktree_name(repo: Path, job: "Job") -> str:
+def tree_uid(uid: int, meta: dict) -> int:
+    origin = meta.get("origin_uid", uid)
+    if type(origin) is not int or origin <= 0:
+        raise ValueError("Не подтверждён исходный номер рабочей копии")
+    return origin
+
+
+def worktree_name(repo: Path, job: "Job", meta: dict | None = None) -> str:
     anchor = job.task_key or job.feature_key
-    return _slug(f"{repo.name}-job{job.uid}" + (f"-{anchor}" if anchor else ""))
+    uid = tree_uid(job.uid, meta or {})
+    return _slug(f"{repo.name}-job{uid}" + (f"-{anchor}" if anchor else ""))
 
 
 def _repo_root(path: str, runner: Runner) -> Path:
@@ -248,7 +270,8 @@ def _registered_copy(store: "Store", job_id: int) -> dict | None:
         raise JobSpaceError(str(exc)) from exc
 
 
-def _reuse_worktree(store: "Store", res: dict, path: Path, repo_root: Path, branch: str, runner: Runner) -> dict:
+def _reuse_worktree(store: "Store", job: "Job", res: dict, path: Path, repo_root: Path,
+                    branch: str, runner: Runner) -> dict:
     source, bound_branch = res["meta"]["repo"], res["meta"]["branch"]
     if Path(res["ref"]).resolve() != path.resolve() or Path(source).resolve() != repo_root or bound_branch != branch:
         raise JobSpaceError(f"У работы #{res['job_id']} уже есть другая рабочая копия: {res['ref']} ({source}, {bound_branch})")
@@ -256,11 +279,14 @@ def _reuse_worktree(store: "Store", res: dict, path: Path, repo_root: Path, bran
     def validate(current: dict | None) -> dict:
         if current != res:
             raise JobSpaceError("Регистрация рабочей копии изменилась; повтори проверку")
-        _checked_worktree(Path(res["ref"]), repo_root, branch, runner)
+        identity = _checked_worktree(Path(res["ref"]), repo_root, branch, runner)
+        if (identity.root != path or identity.main != repo_root
+                or any(res["meta"].get(k) != v for k, v in identity.registration_meta().items())):
+            raise JobSpaceError("Git-идентификаторы рабочей копии изменились. Нужна сверка.")
         return res["meta"]
 
     try:
-        store.register_job_worktree(res["job_id"], res["ref"], validate=validate)
+        store.register_job_worktree(job.id, res["ref"], validate=validate, expected=(job.uid, job.lifecycle_token))
     except (JobWorktreeConflict, sqlite3.Error) as exc:
         raise JobSpaceError(f"Не удалось подтвердить регистрацию рабочей копии: {exc}") from exc
     return {**res, "created": False}
@@ -277,15 +303,22 @@ def _require_workspace_repo(store: "Store", repo: Path) -> None:
 
 
 def register_resource(store: "Store", job_id: int, kind: str, ref: str, *, shared_mcp: bool = False,
-                      runner: Runner = _run, relation: str | None = None) -> int:
-    from . import resource_inventory
+                      runner: Runner = _run, relation: str | None = None, session: str = "") -> int:
+    from . import job_access, resource_inventory
 
     try:
+        job_access.require_write(store, job_id)
         if kind == 'port' and not _valid_port(ref):
             raise JobSpaceError('Укажите номер порта от 1 до 65535')
-        extra = resource_inventory.registration_meta(kind, relation, runner=runner) if relation is not None else {}
+        expected = store.resource_generation(job_id)
+        if not any(r["kind"] == kind and (kind == "worktree" or r["ref"] == ref)
+                   for r in store.job_resources(job_id)):
+            store.require_resource_executor(expected[0], session)
+        extra = resource_inventory.registration_meta(
+            kind, relation, runner=None if runner is _run else runner, ref=ref,
+        ) if relation is not None else {}
         if kind != "worktree":
-            rid = store.add_job_resource(job_id, kind, ref, extra or None)
+            rid = store.add_job_resource(job_id, kind, ref, extra or None, expected=expected, session=session)
             if extra:
                 row = next(r for r in store.job_resources(job_id) if r['id'] == rid)
                 if any(row['meta'].get(k) != value for k, value in extra.items()):
@@ -294,7 +327,7 @@ def register_resource(store: "Store", job_id: int, kind: str, ref: str, *, share
         # A shared MCP process cannot interpret a client's cwd or home directory.
         path = resource_paths.canonical(ref) if shared_mcp else Path(ref).expanduser().absolute()
         canonical_ref = str(path.resolve())
-    except (resource_paths.PathConflict, JobWorktreeConflict, sqlite3.Error, OSError, RuntimeError) as exc:
+    except (resource_paths.PathConflict, ValueError, sqlite3.Error, OSError, RuntimeError) as exc:
         raise JobSpaceError(str(exc)) from exc
 
     def validate(current: dict | None) -> dict:
@@ -321,12 +354,100 @@ def register_resource(store: "Store", job_id: int, kind: str, ref: str, *, share
         return meta
 
     try:
-        return store.register_job_worktree(job_id, canonical_ref, validate=validate)
+        return store.register_job_worktree(job_id, canonical_ref, validate=validate, expected=expected, session=session)
     except (JobWorktreeConflict, linked_worktree.WorktreeIdentityError, sqlite3.Error) as exc:
         raise JobSpaceError(str(exc)) from exc
 
 
+def _check_stand(resources, root, runner, admin=None):
+    from . import jobcleanup, jobremoval
+
+    if any(r["kind"] not in {"worktree", "container", "network", "port", "report"} for r in resources):
+        raise JobSpaceError("Не подтверждена независимость ресурсов прежней работы.")
+    try:
+        jobremoval.check_mounts(root, admin, runner=None if runner is _run else runner,
+                                containers_meta=[r["meta"] for r in resources if r["kind"] == "container"])
+    except (jobremoval.Keep, jobcleanup._Keep) as exc:
+        raise JobSpaceError(str(exc)) from exc
+
+
+def _origin(runner, root):
+    urls = []
+    for extra in ([], ["--push"]):
+        code, url = runner(["git", "-C", str(root), "remote", "get-url", "--all", *extra, "origin"])
+        if code or len(url.splitlines()) != 1:
+            raise JobSpaceError("Не подтверждён единственный адрес origin.")
+        urls.append(url.strip())
+    if urls[0] != urls[1]:
+        raise JobSpaceError("Адреса чтения и записи origin различаются.")
+    return urls[0]
+
+
+def _inherit_tree(store, job, repo, branch, path, pending, runner, session, *, inspect_only=False):
+    from . import jobcleanup, jobremoval, recovery_inspect
+    try:
+        entries = linked_worktree.entries(runner, repo)
+        occupied = [e for e in entries if f"branch refs/heads/{branch}" in e.fields]
+        if pending and (pending != (str(path), str(repo), branch) or not occupied
+                        or any(e.path.resolve() == path for e in entries)):
+            raise JobSpaceError("Незавершённая резервация рабочей копии; нужна сверка.")
+        if not occupied:
+            return None
+        if len(occupied) != 1 or occupied[0].path.parent != path.parent:
+            raise JobSpaceError(f"Ветка {branch} уже открыта вне доступных копий работы.")
+        root = occupied[0].path
+        old, tree = store.previous_pr_tree(job, str(root))
+        meta = tree["meta"]
+        identity = _checked_worktree(root, repo, branch, runner)
+        if (root != identity.root or meta["repo"] != str(repo) or meta["branch"] != branch
+                or root.name != worktree_name(repo, old, meta) or identity.entry.lock is not None
+                or identity.entry.prunable or any(meta.get(k) != v for k, v in identity.registration_meta().items())):
+            raise JobSpaceError("Не подтверждена исходная копия завершённой работы.")
+        remote = _origin(runner, root)
+        store.require_pr_head(job, old, remote, branch, identity.head)
+        if inspect_only:
+            return True
+        resources = store.job_resources(old.id)
+        content = recovery_inspect.require_clean_tree(tree)
+        _check_stand(resources, root, runner, identity.admin)
+        if content != recovery_inspect.require_clean_tree(tree):
+            raise JobSpaceError("Содержимое копии изменилось во время проверки.")
+        locks = jobremoval._ref_locks(runner, root, identity.common, branch, identity.head)
+        with jobremoval._hold_locks((*locks, identity.admin / "index.lock", identity.admin / "HEAD.lock")):
+            if (remote != _origin(runner, root) or any(os.path.lexists(identity.admin / f) for f in
+                    ("MERGE_HEAD", "REVERT_HEAD", "CHERRY_PICK_HEAD", "rebase-merge", "rebase-apply",
+                     "sequencer", "BISECT_START")) or identity != _checked_worktree(root, repo, branch, runner)):
+                raise JobSpaceError(f"В копии работы №{old.id} есть изменения или операция Git. Копия сохранена.")
+            return store.inherit_pr_tree(job, old, tree, pending, session, identity.head, remote, resources)
+    except (JobWorktreeConflict, linked_worktree.WorktreeIdentityError, OSError, sqlite3.Error,
+            jobremoval.Keep, jobcleanup._Keep, KeyError, TypeError, ValueError) as exc:
+        raise JobSpaceError(str(exc)) from exc
+
+
+def _checkout_nodes(repo, path):
+    try:
+        return [[node.st_dev, node.st_ino] for node in
+                (repo.lstat(), (repo / ".git").lstat(), path.parent.lstat())]
+    except OSError as exc:
+        raise JobSpaceError("Не подтверждены исходный репозиторий и каталог копий.") from exc
+
+
+def _receipt(job, identity):
+    raw = json.dumps([job.lifecycle_token, str(identity.root), str(identity.main), identity.branch,
+                      identity.head, str(identity.admin), identity.nodes])
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def _finish_verified_tree(store, job, pending, session, identity, receipt, result):
+    result["id"] = store.finish_job_worktree(
+        job.id, job.uid, *pending, identity_meta=identity.registration_meta(), note=worktree_note(result),
+        lifecycle_token=job.lifecycle_token, session=session, receipt=receipt)
+    return result
+
+
+@audited_operation
 def add_worktree(store: "Store", job: "Job", repo: str, *, branch: str = "", base: str = "",
+                 session: str = "",
                  low_disk_ok: bool = False, user_approved: bool = False, shared_mcp: bool = False,
                  runner: Runner = _run, notify: Callable[["Store", dict], bool] | None = None) -> dict:
     """Единственная рабочая копия работы. Точное совпадение — вернуть её.
@@ -336,9 +457,23 @@ def add_worktree(store: "Store", job: "Job", repo: str, *, branch: str = "", bas
     ``low_disk_ok`` — пользователь разрешил создать копию ниже мягкого порога места;
     тогда в ответе ``low_disk`` — сколько было свободно.
     """
-    from . import gitops
+    from . import gitops, gitpolicy, job_access
 
-    current = _registered_copy(store, job.id)
+    try:
+        job_access.require_write(store, job.id)
+    except ValueError as exc:
+        raise JobSpaceError(str(exc)) from exc
+
+    pending = store.worktree_reservation(job.uid)
+    receipt = store.get_meta(store.checkout_receipt_key(job.uid)) if pending else None
+    if pending and not receipt and store.checkout_attempt(job.uid):
+        raise JobSpaceError("Копия зарезервирована. Владельцу нужно проверить job recover-registration.")
+    current = None if pending and (receipt or (branch and job.prs)) else _registered_copy(store, job.id)
+    if current is None:
+        try:
+            store.require_resource_executor(job.uid, session)
+        except JobWorktreeConflict as exc:
+            raise JobSpaceError(str(exc)) from exc
     root_dir = jobs_dir(store, store.workspace_id)
     if root_dir is None:
         raise JobSpaceError("Папка для рабочих копий не задана: jwu workspace jobs-dir <путь>")
@@ -350,14 +485,28 @@ def add_worktree(store: "Store", job: "Job", repo: str, *, branch: str = "", bas
     repo_root = _repo_root(repo, runner)
     if shared_mcp and repo_root != Path(repo):
         raise JobSpaceError("Укажите канонический абсолютный корень исходного репозитория")
-    path = root_dir.resolve() / worktree_name(repo_root, job)
+    path = root_dir.resolve() / worktree_name(repo_root, job, current and current["meta"])
     branch = branch or _slug(f"job{job.id}" + (f"-{job.task_key or job.feature_key}" if (job.task_key or job.feature_key) else ""))
     if current is not None:
-        return _reuse_worktree(store, current, path, repo_root, branch, runner)
+        return _reuse_worktree(store, job, current, path, repo_root, branch, runner)
+    target = (str(path), str(repo_root), branch)
+    if receipt:
+        if target != pending:
+            raise JobSpaceError("За работой зарезервирована другая копия.")
+        identity = _checked_worktree(path, repo_root, branch, runner)
+        if (identity.entry.lock is not None or identity.root != path or identity.main != repo_root
+                or _receipt(job, identity) != receipt):
+            raise JobSpaceError("Копия изменилась после создания. Регистрация приостановлена.")
+        result = {"kind": "worktree", "ref": str(path), "created": False,
+                  "meta": {"repo": str(repo_root), "branch": branch}}
+        try:
+            return _finish_verified_tree(store, job, pending, session, identity, receipt, result)
+        except (JobWorktreeConflict, sqlite3.Error) as exc:
+            raise JobSpaceError(f"Не удалось завершить регистрацию: {exc}") from exc
     if path.exists() or path.is_symlink():
         current = _registered_copy(store, job.id)
         if current is not None:
-            return _reuse_worktree(store, current, path, repo_root, branch, runner)
+            return _reuse_worktree(store, job, current, path, repo_root, branch, runner)
         try:
             store.check_worktree_path(path)
         except JobWorktreeConflict as exc:
@@ -366,10 +515,14 @@ def add_worktree(store: "Store", job: "Job", repo: str, *, branch: str = "", bas
     code, out = runner(["git", "-C", str(repo_root), "check-ref-format", "--branch", branch])
     if code or out != branch:
         raise JobSpaceError(f"Некорректная ветка рабочей копии: {branch}")
-    space = require_space(store, store.workspace_id, str(root_dir), low_disk_ok=low_disk_ok, runner=runner)
     git = ["git", "-C", str(repo_root)]
     local_ref, remote_ref = f"refs/heads/{branch}", f"refs/remotes/origin/{branch}"
     code, start_head = runner([*git, "rev-parse", "--verify", "--quiet", local_ref])
+    if code == 0 or pending:
+        reused = _inherit_tree(store, job, repo_root, branch, path, pending, runner, session)
+        if reused:
+            return reused
+    space = require_space(store, store.workspace_id, str(root_dir), low_disk_ok=low_disk_ok, runner=runner)
     if code == 0:
         source_ref = local_ref
         cmd = [*git, "worktree", "add", "--", str(path), branch]
@@ -392,22 +545,41 @@ def add_worktree(store: "Store", job: "Job", repo: str, *, branch: str = "", bas
         ctx.job_id = job.id
         detail = (f"работа #{job.id}: создать {str(path)!r} из {str(repo_root)!r}, "
                   f"ветка {branch!r}, исходный ref {source_ref!r} ({start_head})")
-        gitops.gate(ctx, "worktree_create", branch=branch, user_approved=user_approved, detail=detail)
-    except (gitops.GitOpError, sqlite3.Error) as exc:
-        raise JobSpaceError(str(exc)) from exc
-    try:
-        current = store.reserve_job_worktree(job.id, job.uid, str(path), str(repo_root), branch)
-    except (JobWorktreeConflict, sqlite3.Error) as exc:
+        reserved = False
+
+        def reserve(grant_id=None):
+            nonlocal reserved
+            existing = store.reserve_job_worktree(job.id, job.uid, *target, job.lifecycle_token,
+                                                  session=session, head=start_head, grant_id=grant_id,
+                                                  nodes=checkout_nodes)
+            reserved = True
+            return existing
+
+        checkout_nodes = _checkout_nodes(repo_root, path)
+        gitpolicy.checkout_gate(gitops.gate, ctx, reserve, branch=branch, user_approved=user_approved, detail=detail)
+        if not reserved:
+            current = reserve()
+    except (gitops.GitOpError, JobWorktreeConflict, sqlite3.Error) as exc:
         raise JobSpaceError(str(exc)) from exc
     if current is not None:
-        return _reuse_worktree(store, current, path, repo_root, branch, runner)
+        return _reuse_worktree(store, job, current, path, repo_root, branch, runner)
 
-    # Once Git may have run, only a successful finalization releases the reservation.
-    # A failing hook, timeout or process/DB failure can leave a real checkout behind.
+    # Only the creator can release an empty slot, after a definitive Git failure.
     if os.path.lexists(path):
         raise JobSpaceError(f"После резервации путь {path} оказался занят; резервация сохранена до ручной сверки.")
     code, out = runner(cmd)
     if code != 0:
+        if code in (1, 128, 129):
+            try:
+                rows = linked_worktree.entries(runner, repo_root)
+                if rows[0].path == repo_root and not any(row.path.resolve() == path for row in rows):
+                    store.record_checkout_result(job, target, session, None)
+                else:
+                    raise JobWorktreeConflict("Git уже зарегистрировал путь.")
+            except (OSError, RuntimeError, ValueError, sqlite3.Error):
+                pass
+            else:
+                raise JobSpaceError(f"git worktree add не вышел: {out[-400:]}. Копия не создана, бронь снята.")
         raise JobSpaceError(f"git worktree add не вышел: {out[-400:]}. Резервация {path} сохранена до ручной сверки.")
     res = {"kind": "worktree", "ref": str(path),
            "meta": {"repo": str(repo_root), "branch": branch}, "created": True}
@@ -417,8 +589,9 @@ def add_worktree(store: "Store", job: "Job", repo: str, *, branch: str = "", bas
         identity = _checked_worktree(path, repo_root, branch, runner)
         if identity.head != start_head:
             raise JobSpaceError("Исходная ветка сдвинулась во время создания; нужна ручная сверка.")
-        res["id"] = store.finish_job_worktree(job.id, job.uid, str(path), str(repo_root), branch,
-                                              identity_meta=identity.registration_meta(), note=worktree_note(res))
+        receipt = _receipt(job, identity)
+        store.record_checkout_result(job, target, session, receipt)
+        _finish_verified_tree(store, job, target, session, identity, receipt, res)
     except (JobSpaceError, JobWorktreeConflict, sqlite3.Error) as exc:
         raise JobSpaceError(f"Не удалось подтвердить или записать копию {path}; резервация сохранена: {exc}") from exc
     return res
@@ -436,10 +609,10 @@ def worktree_state(path: str, runner: Runner = _run) -> dict:
     """Что потеряется при удалении копии: незакоммиченное и незапушенные коммиты."""
     if not Path(path).exists():
         return {"exists": False, "dirty": [], "unpushed": 0}
-    code, out = runner(["git", "-C", path, "status", "--porcelain"])
-    dirty = [line for line in out.splitlines() if line.strip()] if code == 0 else []
+    code, out = runner(["git", "-C", path, "status", "--porcelain", "--untracked-files=all", "--ignored"])
+    dirty = [line for line in out.splitlines() if line.strip()] if code == 0 else None
     code, out = runner(["git", "-C", path, "rev-list", "--count", "HEAD", "--not", "--remotes"])
-    unpushed = int(out.strip() or 0) if code == 0 and out.strip().isdigit() else 0
+    unpushed = int(out.strip()) if code == 0 and out.strip().isdecimal() else None
     return {"exists": True, "dirty": dirty, "unpushed": unpushed}
 
 
@@ -458,7 +631,8 @@ def _job_worktree(store: "Store", job: "Job", repo: str = "") -> dict:
 
 
 def push_worktree(store: "Store", job: "Job", repo: str = "", *, dry_run: bool = False,
-                  user_approved: bool = False, force: bool = False, notify=None, runner: Runner = _run) -> dict:
+                  user_approved: bool = False, force: bool = False, notify=None, runner: Runner = _run,
+                  expected_head: str = "", expected_remote_sha: str = "", expected_destination: str = "") -> dict:
     """Запушить ветку рабочей копии работы — под политикой git воркспейса (:mod:`gitpolicy`).
 
     Пушит только текущую ветку копии этой работы в одноимённую ветку origin, без force.
@@ -476,6 +650,8 @@ def push_worktree(store: "Store", job: "Job", repo: str = "", *, dry_run: bool =
         if ctx.job_id is None:
             ctx.job_id, ctx.where = job.id, "job"
         out = gitops.push(ctx, dry_run=dry_run, user_approved=user_approved, force=force,
+                          expected_head=expected_head, expected_remote_sha=expected_remote_sha,
+                          expected_destination=expected_destination,
                           expected_branch=(res["meta"].get("branch") or "").strip())
     except gitops.GitOpError as exc:
         raise JobSpaceError(str(exc)) from exc
@@ -522,31 +698,45 @@ def push_linked_pr(store: "Store", job: "Job", repo: str, *, pr_id: int, pr_proj
 
 
 def _port_free(port: int) -> bool:
-    import socket
-
-    for family, host in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET, "0.0.0.0")):
-        with socket.socket(family, socket.SOCK_STREAM) as sock:
-            try:
-                sock.bind((host, port))
-            except OSError:
-                return False
-    return True
+    from . import jobcleanup
+    try:
+        with jobcleanup._hold_free_port(str(port)):
+            return True
+    except jobcleanup._Keep:
+        return False
 
 
 def _valid_port(ref: str) -> bool:
     return bool(re.fullmatch(r'[1-9][0-9]{0,4}', ref) and int(ref) <= 65535)
 
 
-def allocate_ports(store: "Store", job_id: int, names: list[str], *, runner=None) -> dict[str, int]:
+def allocate_ports(store: "Store", job_id: int, names: list[str], *, runner=None, session: str = "") -> dict[str, int]:
     """Свободные порты для стенда работы: по имени («db», «redis», «web») — порт.
 
     Уже выданные этой работе — те же. Новые берутся из диапазона ``ports.base`` (20000) …
     +10000: не выданы другим работам и не заняты на машине прямо сейчас. Записываются за
     работой (kind ``port``) и сохраняются при закрытии, чтобы стенды не столкнулись.
     """
+    from . import job_access
+    try:
+        job_access.require_write(store, job_id)
+        return _allocate_ports(store, job_id, names, runner=runner, session=session)
+    except ValueError as exc:
+        raise JobSpaceError(str(exc)) from exc
+
+
+def _job_ports(store: "Store", job_id: int) -> dict[str, int]:
+    return {r["meta"]["name"]: int(r["ref"]) for r in store.job_resources(job_id)
+            if r["kind"] == "port" and "stand_id" not in r["meta"] and "name" in r["meta"] and _valid_port(r["ref"])}
+
+
+def _allocate_ports(store: "Store", job_id: int, names: list[str], *, runner, session: str) -> dict[str, int]:
     from . import jobcleanup
 
     names = [n.strip() for n in names if n.strip()]
+    expected = store.resource_generation(job_id)
+    if set(names).difference(_job_ports(store, job_id)):
+        store.require_resource_executor(expected[0], session)
     # Only a confirmed unconfigured environment may skip Docker entirely.
     try:
         docker_ports = (set() if runner is None and jobcleanup._docker_unconfigured()
@@ -554,14 +744,15 @@ def allocate_ports(store: "Store", job_id: int, names: list[str], *, runner=None
     except jobcleanup._Keep as exc:
         raise JobSpaceError(str(exc)) from exc
     with store.job_write():
-        uid = store._require_own_job(job_id)
+        uid = store._resource_uid(job_id, expected)
         store._require_job_not_removing(job_id, uid)
-        mine = {r["meta"].get("name"): int(r["ref"]) for r in store.job_resources(job_id)
-                if r["kind"] == "port" and "stand_id" not in r["meta"] and _valid_port(r['ref'])}
+        mine = _job_ports(store, job_id)
+        if set(names).difference(mine):
+            store.require_resource_executor(uid, session)
         busy = docker_ports | {int(r[0]) for r in store.conn.execute(
             "SELECT ref FROM job_resources WHERE kind = 'port' AND removed_at = ''") if _valid_port(r[0])}
         raw = (store.workspace_settings(store.workspace_id).get(PORTS_BASE_SETTING) or "").strip()
-        base = int(raw) if raw.isdigit() else DEFAULT_PORTS_BASE
+        base = int(raw) if _valid_port(raw) else DEFAULT_PORTS_BASE
         end = min(base + PORTS_SPAN, 65536)
         out: dict[str, int] = {}
         port = base

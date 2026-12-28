@@ -2,11 +2,10 @@
 
 На ноутбуке сеть мигает: SSL handshake timeout к Bitbucket, 503 от Jira на редеплое,
 обрыв соединения в вагоне. Раньше первый же такой сбой превращался в ошибку синка
-вкладки (а из демона — в пропущенный проход). Здесь два уровня защиты:
+вкладки (а из демона — в пропущенный проход).
 
-- транспорт httpx повторяет ПОДКЛЮЧЕНИЕ (``retries`` — только connect-ошибки);
-- ``RetryingClient.send`` повторяет сам запрос при таймауте, обрыве сети и 502/503/504,
-  с растущей паузой — но только для GET/HEAD: повтор POST мог бы задвоить комментарий
+``RetryingClient.send`` повторяет запрос при таймауте, обрыве сети и 502/503/504,
+  с растущей паузой только для GET/HEAD/OPTIONS: повтор POST мог бы задвоить комментарий
   или задачу в PR, а сетевая ошибка не говорит, дошёл ли первый запрос.
 
 Тайм-ауты и число попыток настраиваются переменными окружения ``JWU_HTTP_TIMEOUT``
@@ -100,7 +99,8 @@ class RetryingClient(httpx.Client):
                  sleep: Callable[[float], None] = time.sleep, **kwargs) -> None:
         self._retries = default_retries() if retries is None else max(0, int(retries))
         self._sleep = sleep
-        kwargs.setdefault("transport", httpx.HTTPTransport(retries=self._retries))
+        if "transport" not in kwargs:
+            kwargs["transport"] = httpx.HTTPTransport(retries=0)
         super().__init__(*args, **kwargs)
 
     def send(self, request: httpx.Request, **kwargs) -> httpx.Response:  # type: ignore[override]

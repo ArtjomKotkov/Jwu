@@ -17,12 +17,12 @@ trust_level = "trusted"
 def test_register_mcp_codex_keeps_foreign_sections(tmp_path):
     cfg = tmp_path / "config.toml"
     cfg.write_text(FOREIGN)
-    assert si.register_mcp_codex(cfg, command="/x/jwu-mcp") == "добавлен"
+    assert si.register_mcp_codex(cfg, command="/x/jwu-mcp", confirmed=True) == "обновлён"
     text = cfg.read_text()
     assert text.startswith(FOREIGN.rstrip("\n"))                   # чужое — байт в байт
     assert si.codex_mcp_entry(cfg) == {"command": "/x/jwu-mcp", "args": []}
     assert si.register_mcp_codex(cfg, command="/x/jwu-mcp") == "без изменений"
-    assert si.register_mcp_codex(cfg, command="/y/jwu-mcp") == "обновлён"
+    assert si.register_mcp_codex(cfg, command="/y/jwu-mcp", confirmed=True) == "обновлён"
     text = cfg.read_text()
     assert text.count("[mcp_servers.jwu]") == 1 and "/x/jwu-mcp" not in text
     assert '[projects."/Users/me/code"]' in text and "[mcp_servers.node_repl]" in text
@@ -31,7 +31,7 @@ def test_register_mcp_codex_keeps_foreign_sections(tmp_path):
 def test_register_mcp_codex_middle_section_and_empty_file(tmp_path):
     cfg = tmp_path / "config.toml"
     cfg.write_text('[mcp_servers.jwu]\ncommand = "/old"\nargs = []\n\n[other]\nk = 1\n')
-    assert si.register_mcp_codex(cfg, command="/new") == "обновлён"
+    assert si.register_mcp_codex(cfg, command="/new", confirmed=True) == "обновлён"
     assert "[other]\nk = 1" in cfg.read_text() and si.codex_mcp_entry(cfg)["command"] == "/new"
     empty = tmp_path / "new" / "config.toml"
     assert si.register_mcp_codex(empty, command="/z") == "добавлен"

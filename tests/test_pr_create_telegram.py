@@ -91,6 +91,53 @@ def test_pr_draft_from_job_and_cli_preview(tmp_path, monkeypatch):
         svc.close()
 
 
+@pytest.mark.parametrize("adapter", ["cli", "mcp"])
+@pytest.mark.parametrize("failure", ["", "link", "changed"])
+@respx.mock
+def test_pr_from_job_linked_or_explicit_partial_result(tmp_path, monkeypatch, adapter, failure):
+    import asyncio
+    from jwu import mcp_server
+
+    svc = _service(tmp_path)
+    job = svc.store.create_job("PROJ-1", "test")
+    ws = svc.store.get_workspace(svc.store.workspace_id)
+    if failure == "link":
+        svc.store.conn.execute("CREATE TEMP TRIGGER fail_link BEFORE INSERT ON job_prs "
+                               "BEGIN SELECT RAISE(ABORT,'unavailable'); END")
+
+    def create(request):
+        assert not svc.store.conn.in_transaction
+        if failure == "changed":
+            with Store(svc.store.path) as peer:
+                peer.set_job_status(job.id, "paused", lifecycle_token=job.lifecycle_token)
+        return httpx.Response(201, json=_pr_raw())
+
+    post = respx.post(f"{BB}/rest/api/1.0/projects/PROJ/repos/repo/pull-requests").mock(side_effect=create)
+    try:
+        if adapter == "cli":
+            monkeypatch.setattr(cli, "_service_with_prs", lambda: svc)
+            reply = runner.invoke(cli.app, ["pr-create", "--from-job", str(job.id), "--from", "PROJ-1-fix",
+                                            "--to", "develop", "--yes", "--json"])
+            assert reply.exit_code == 0, reply.output
+            result = json.loads(reply.stdout)
+        else:
+            monkeypatch.setattr(mcp_server, "_full_svc", lambda ws: svc)
+            monkeypatch.setattr(mcp_server, "_resolve", lambda _: ws)
+            monkeypatch.setattr(mcp_server, "_pr_issue_preview_service", lambda _: svc)
+            preview = asyncio.run(mcp_server.jwu_pr_create_preview(ws.slug, "develop", "PROJ-1-fix",
+                                                                   from_job=job.id))
+            result = asyncio.run(mcp_server.jwu_pr_create("develop", "", source="PROJ-1-fix",
+                                                         from_job=job.id, workspace=ws.slug,
+                                                         expected_plan=preview["plan_id"]))
+        assert result["id"] == 77 and result["url"].endswith("/77") and post.call_count == 1
+        assert result["job_linked"] == (not failure)
+        assert bool(result.get("warning")) == bool(failure)
+        with Store(tmp_path / "s.db") as check:
+            assert [p.pr_id for p in check.get_job(job.id).prs] == ([] if failure else [77])
+    finally:
+        svc.close()
+
+
 def test_parse_incoming_reply_and_prefixed():
     reply = {"update_id": 5, "message": {"chat": {"id": 42}, "text": "поправил, жду ревью",
              "reply_to_message": {"text": "jwu · work\n⚠️ конфликт: PROJ/repo#893 — появился"}}}

@@ -4,7 +4,7 @@ Claude Code на каждое обновление запускает коман
 подаёт ей на stdin JSON о сессии (модель, папка, занятый контекст, стоимость) и печатает
 вывод под строкой ввода. ``jwu statusline`` читает этот JSON и дописывает своё: воркспейс,
 активную работу с последней фазой, очередь задач и живость демона; в сессии-оркестраторе
-(``jwu worker orchestrator``) — ещё блок воркеров с их состоянием.
+— ещё блок запущенных ею внешних процессов.
 
 Команда дёргается часто, поэтому здесь только локальная БД и файл лока демона — без сети.
 Любая ошибка глушится: сломанная строка статуса хуже пустой.
@@ -211,16 +211,13 @@ _SUMMARY_WORDS = (("waiting", "ждут тебя"), ("dead", "упали"), ("st
 
 
 def workers_lines(store: "Store", session_id: str) -> list[str]:
-    """Блок воркеров — только в сессии-оркестраторе (её id запомнил ``jwu worker orchestrator``)."""
-    from . import workers
+    """Показываем только процессы, запущенные этим клиентом."""
+    from ..builtin import claude_workers as workers
 
-    boss = workers.orchestrator(store)
-    if not session_id or boss.get("session_id") != session_id:
-        return []
-    items = workers.list_workers(store)
+    items = workers.status_entries(store, session_id)
     label = _dim("воркеры  ")
     if not items:
-        return [label + _dim("нет — «возьми … воркеру»")]
+        return []
     counts = workers.summary(items)
     bits = [_c(_WORKER_COLORS[k], f"{workers.ICONS[k]} {counts[k]} {word}") for k, word in _SUMMARY_WORDS if counts.get(k)]
     lines = [label + f"{len(items)}" + _dim("  ·  ") + _dim("  ·  ").join(bits)]

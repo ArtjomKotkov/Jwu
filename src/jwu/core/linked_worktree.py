@@ -1,4 +1,4 @@
-"""Read-only proof that a directory and Git's linked-worktree admin entry own each other."""
+"""Identity and verified removal of Git linked worktrees."""
 
 from __future__ import annotations
 
@@ -66,6 +66,35 @@ def root_path(path: Path) -> Path:
     if not path.is_absolute() or not stat.S_ISDIR(path.lstat().st_mode):
         raise WorktreeIdentityError(f"Путь {path} не является корнем рабочей копии")
     return _resolve(path, strict=True)
+
+
+def verify_removed(runner, repo: Path, source: Path, admin: Path, common: Path, common_node) -> None:
+    # lstat also catches a replacement dangling symlink. Only ENOENT proves absence.
+    for path in (source, admin):
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            continue
+        raise WorktreeIdentityError(f"После удаления остался путь {path}")
+    rows = entries(runner, repo)
+    if (common_dir(runner, repo) != common or _node(common, stat.S_ISDIR) != tuple(common_node[:2])
+            or rows[0].path != repo or any(_resolve(row.path) == source for row in rows[1:])):
+        raise WorktreeIdentityError("Git не подтвердил отсутствие рабочей копии в исходном репозитории")
+
+
+def remove_registered(runner, repo: Path, source: Path, admin: Path, common_node,
+                      branch: str, head: str, *, force: bool) -> int:
+    """Caller holds its reservation and decides if a nonzero exit can be retried."""
+    cmd = ["git", "-C", str(repo), "--no-optional-locks", "-c", "core.fsmonitor=false",
+           "-c", "core.untrackedCache=false", "-c", "protocol.allow=never", "worktree", "remove"]
+    if force:
+        cmd.append("--force")
+    code, _ = runner([*cmd, "--", str(source)])
+    if not code:
+        verify_removed(runner, repo, source, admin, repo / ".git", common_node)
+        if _read(runner, repo, "rev-parse", "--verify", f"refs/heads/{branch}^{{commit}}") != head:
+            raise WorktreeIdentityError("Git не подтвердил сохранение ветки")
+    return code
 
 
 def _node(path: Path, mode) -> tuple[int, int]:

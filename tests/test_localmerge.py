@@ -250,7 +250,7 @@ def test_ref_hook_refused_before_gate_or_write(setup, monkeypatch, location):
         hook = hooks / "reference-transaction"
         hook.touch()  # No script body. Do not run a hook to test its discovery.
         hook.chmod(0o755)
-    monkeypatch.setattr(lm, "_gate", lambda *_: pytest.fail("reached gate with configured hook"))
+    monkeypatch.setattr(go, "gate_all", lambda *a, **kw: pytest.fail("reached gate with configured hook"))
     before = git(repo, "show-ref"), objects(repo), checkout_state(repo)
     with pytest.raises(go.GitOpError, match="reference-transaction"):
         plan(setup)
@@ -265,13 +265,13 @@ def test_atomic_ref_race_even_after_gate(setup, monkeypatch, moved_ref):
     _, repo, base = setup
     source = edit(repo, "source.txt", "source\n")
     preview = plan(setup)
-    gate = lm._gate
+    gate = go.gate_all
 
-    def move(*args):
-        gate(*args)
+    def move(*args, **kwargs):
+        gate(*args, **kwargs)
         git(repo, "update-ref", moved_ref, base if moved_ref.endswith("source") else source)
 
-    monkeypatch.setattr(lm, "_gate", move)
+    monkeypatch.setattr(go, "gate_all", move)
     with pytest.raises(go.GitOpError, match="Ветки не обновлены"):
         apply(setup, preview, user_approved=True)
     assert git(repo, "rev-parse", "target") == (base if moved_ref.endswith("source") else source)
@@ -281,14 +281,14 @@ def test_detects_new_checkout_after_gate(setup, monkeypatch):
     _, repo, base = setup
     edit(repo, "source.txt", "source\n")
     preview = plan(setup)
-    gate = lm._gate
+    gate = go.gate_all
     linked = repo.parent / "race"
 
-    def occupy(*args):
-        gate(*args)
+    def occupy(*args, **kwargs):
+        gate(*args, **kwargs)
         git(repo, "worktree", "add", "-q", str(linked), "target")
 
-    monkeypatch.setattr(lm, "_gate", occupy)
+    monkeypatch.setattr(go, "gate_all", occupy)
     with pytest.raises(go.GitOpError, match="рабочих копий изменилось"):
         apply(setup, preview, user_approved=True)
     assert git(linked, "rev-parse", "HEAD") == base and not (linked / "source.txt").exists()
@@ -299,13 +299,13 @@ def test_does_not_convert_a_ref_that_becomes_symbolic_at_the_same_sha(setup, mon
     edit(repo, "source.txt", "source\n")
     git(repo, "branch", "alias-base", base)
     preview = plan(setup)
-    gate = lm._gate
+    gate = go.gate_all
 
-    def replace(*args):
-        gate(*args)
+    def replace(*args, **kwargs):
+        gate(*args, **kwargs)
         git(repo, "symbolic-ref", "refs/heads/target", "refs/heads/alias-base")
 
-    monkeypatch.setattr(lm, "_gate", replace)
+    monkeypatch.setattr(go, "gate_all", replace)
     with pytest.raises(go.GitOpError, match="прямая локальная ветка"):
         apply(setup, preview, user_approved=True)
     assert git(repo, "symbolic-ref", "refs/heads/target") == "refs/heads/alias-base"
@@ -604,9 +604,7 @@ def test_rejects_binary_conflict_resolution_before_gate(setup):
     assert (objects(repo), checkout_state(repo), git(repo, "show-ref")) == before and not gp.audit_log(store)
 
 
-def test_multiple_resolutions_do_not_import_unrelated_scratch_files(setup, monkeypatch):
-    from contextlib import contextmanager
-
+def test_multiple_resolutions_do_not_import_unrelated_files(setup, monkeypatch):
     _, repo, _ = setup
     edit(repo, "two words.txt", "second base\n")
     git(repo, "branch", "-f", "target", "HEAD")
@@ -619,19 +617,31 @@ def test_multiple_resolutions_do_not_import_unrelated_scratch_files(setup, monke
         plan(setup, resolutions={"two words.txt": ""})
     preview = plan(setup, resolutions=choices)
     assert preview["resolutions"] == choices and sorted(preview["conflicts"]) == sorted(choices)
-    temporary = lm._temporary_checkout
-
-    @contextmanager
-    def checkout(*args, **kwargs):
-        with temporary(*args, **kwargs) as scratch:
-            if kwargs.get("detached"):
-                (scratch.root / "scratch-only").write_text("not selected")
-            yield scratch
-
-    monkeypatch.setattr(lm, "_temporary_checkout", checkout)
+    (repo / "scratch-only").write_text("not selected")
+    original = lm._Git.run
+    def no_detached_checkout(self, *args, **kwargs):
+        assert "--detach" not in args and "--no-commit" not in args
+        return original(self, *args, **kwargs)
+    monkeypatch.setattr(lm._Git, "run", no_detached_checkout)
     assert apply(setup, preview, resolutions=choices, user_approved=True)["changed"]
     assert git(repo, "ls-tree", "--name-only", "target").splitlines() == ["common.txt", "two words.txt"]
     assert git(repo, "show", "target:two words.txt") == ""
+    assert (repo / "scratch-only").read_text() == "not selected"
+
+
+@pytest.mark.parametrize("setting", ["pre-merge-commit", "commit-msg", "sign"])
+def test_merge_tree_never_skips_required_commit_checks(setup, setting):
+    _, repo, _ = setup
+    diverge(repo)
+    before = git(repo, "show-ref")
+    if setting == "sign":
+        git(repo, "config", "commit.gpgsign", "true")
+    else:
+        git(repo, "config", "hook.test.event", setting)
+        git(repo, "config", "hook.test.command", "false")
+    with pytest.raises(go.GitOpError, match="хук|подписанного"):
+        plan(setup)
+    assert git(repo, "show-ref") == before
 
 
 def test_ignored_file_in_target_is_not_overwritten(setup):

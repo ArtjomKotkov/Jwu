@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
@@ -16,6 +17,7 @@ from rich.console import Console, Group
 from rich.markup import escape
 from rich.table import Table
 
+from .parameters import ClickException, UsageError, explicit_workspace
 from ..core.bitbucket import BitbucketError, validate_basic_login
 from ..core.github import GitHubError
 from ..core import secrets
@@ -23,16 +25,13 @@ from ..core.gitpolicy import OPS as GIT_POLICY_OPS
 from ..core.config import ConfigError, db_path, get_slot, load_config, save_config, set_slot, telegram_token
 from ..core import notify
 from ..core.dates import fmt_dt
-from ..core import daemon, gitinfo, handoff, memory
+from . import format_size as _size_human
+from .chat_targets import register as register_chat_targets
+from .recovery import register as register_recovery
+from ..core import daemon, gitinfo, handoff, local_ops, memory
 from ..core.maintenance import (
     AUTO_PRUNE_DAYS, ensure_db_available, run_daily_maintenance, run_daily_prune,
     warn_if_cloud_path,
-)
-from ..skills_install import (
-    default_agents_dest as _agents_dest,
-    default_dest as _skills_dest,
-    install_agents,
-    install_skills,
 )
 from ..core.jira import JiraError
 from ..core import models
@@ -42,8 +41,9 @@ from ..core.models import (
     Delta, Issue, Job, LocalFeature, PR, Workspace,
 )
 from ..core.service import DashboardData, Service, dashboard_from_memory
-from .dashboard import render_jira_text
-from ..core.store import Store
+from typing import TYPE_CHECKING
+if TYPE_CHECKING:
+    from ..core.store import Store
 from ..core import workspaces
 
 app = typer.Typer(
@@ -57,10 +57,12 @@ action_app = typer.Typer(help="Действия для Claude Code (контек
 app.add_typer(action_app, name="action")
 job_app = typer.Typer(help="Работы (jobs): цикл работы над задачей, прогресс и связи с PR.")
 app.add_typer(job_app, name="job")
+register_recovery(job_app)
 workspace_app = typer.Typer(
     help="Воркспейсы: контуры работы (папки + свои интеграции и данные)."
 )
 app.add_typer(workspace_app, name="workspace")
+register_chat_targets(workspace_app)
 db_app = typer.Typer(help="Файл БД: сколько занимает, чистка старых снапшотов, VACUUM.")
 app.add_typer(db_app, name="db")
 feature_app = typer.Typer(help="Локальные фичи: мини-трекер воркспейса, когда Jira нет.")
@@ -72,8 +74,6 @@ statusline_app = typer.Typer(
 app.add_typer(statusline_app, name="statusline")
 zephyr_app = typer.Typer(help="Zephyr Scale: тест-кейсы в Jira — чтение; запись только с подтверждением.")
 app.add_typer(zephyr_app, name="zephyr")
-worker_app = typer.Typer(help="Воркеры оркестратора: отдельные сессии Claude под задания — запуск, состояние, остановка.")
-app.add_typer(worker_app, name="worker")
 guide_app = typer.Typer(
     help="Инструкции: полные пошаговые тексты (запуск стенда и т.п.), на которые ссылаются правила.",
     invoke_without_command=True,
@@ -98,6 +98,7 @@ _WORKSPACE_ARG: Optional[str] = None
 
 @app.callback()
 def _root(
+    ctx: typer.Context,
     workspace: Optional[str] = typer.Option(
         None, "--workspace", "-W", envvar=workspaces.ENV_VAR,
         help="Воркспейс (slug или id). По умолчанию определяется по текущей папке.",
@@ -106,6 +107,9 @@ def _root(
     """jwu — Jira + Bitbucket с памятью, разложенной по воркспейсам."""
     global _WORKSPACE_ARG
     _WORKSPACE_ARG = workspace
+    from ..core.job_access import actor
+
+    ctx.with_resource(actor(_job_session(), os.environ.get("JWU_LIFECYCLE_TOKEN", "")))
 
 
 def _prepare_db() -> None:
@@ -124,7 +128,7 @@ def _open_store() -> Store:
     except ConfigError as exc:
         err.print(f"[red]Ошибка БД:[/red] {exc}")
         raise typer.Exit(code=1)
-    store = Store(str(db_path()))
+    store = local_ops.open_database(db_path())
     # Чистка снапшотов — строго ПОСЛЕ бэкапа из _prepare_db (она необратима) и только
     # раз в день на разросшейся базе; на обычной молча возвращает пустой список.
     for msg in run_daily_prune(store, db_path()):
@@ -161,7 +165,7 @@ def _service() -> Service:
     """Сервис активного воркспейса. Клиенты создаются только для его интеграций."""
     try:
         _prepare_db()
-        with Store(str(db_path())) as probe:
+        with local_ops.open_database(db_path()) as probe:
             ws = _resolve_workspace(probe)
         return Service.for_workspace(ws)
     except ConfigError as exc:
@@ -176,7 +180,7 @@ def _builds_service() -> Service:
     """Сервис для команд сборок: хостинг + CI, без зависимости от трекера задач."""
     try:
         _prepare_db()
-        with Store(str(db_path())) as probe:
+        with local_ops.open_database(db_path()) as probe:
             ws = _resolve_workspace(probe)
         _require_prs(ws)
         return Service.builds_for_workspace(ws)
@@ -239,10 +243,20 @@ def _service_with_prs() -> Service:
     return svc
 
 
+@contextmanager
+def _read_store():
+    try:
+        with local_ops.read_workspace(db_path(), _WORKSPACE_ARG) as (store, _):
+            yield store
+    except (ConfigError, workspaces.WorkspaceError, ValueError) as exc:
+        err.print(str(exc), markup=False)
+        raise typer.Exit(code=1)
+
+
 def _store() -> Store:
     """Только память — без токенов/сети (для note/notes/changes), в скоупе воркспейса."""
     store = _open_store()
-    store.use_workspace(_resolve_workspace(store).id)
+    local_ops.select_workspace(store, _resolve_workspace(store).id)
     return store
 
 
@@ -253,15 +267,6 @@ def _emit_json(payload: object) -> None:
 _ATTACH_ICON = {"image": "🖼", "log": "📄", "doc": "📕", "archive": "🗜", "video": "🎬", "other": "📎"}
 _ATTACH_RU = {"image": "изображения", "log": "логи/текст", "doc": "документы",
               "archive": "архивы", "video": "видео", "other": "прочие"}
-
-
-def _human_size(n: int) -> str:
-    size = float(n or 0)
-    for unit in ("Б", "КБ", "МБ", "ГБ"):
-        if size < 1024 or unit == "ГБ":
-            return f"{int(size)} {unit}" if unit == "Б" else f"{size:.1f} {unit}"
-        size /= 1024
-    return f"{int(n)} Б"
 
 
 def _attach_counts(attachments: list) -> dict[str, int]:
@@ -286,7 +291,7 @@ def _render_attachments(attachments: list) -> None:
         if refs:
             spots = ["описание" if r == "description" else f"коммент #{r}" for r in refs]
             where = f" [dim]· вставлено в: {', '.join(spots)}[/dim]"
-        console.print(f"  {icon} {a.filename} [dim]{_human_size(a.size)} · {a.kind}"
+        console.print(f"  {icon} {a.filename} [dim]{_size_human(a.size)} · {a.kind}"
                       f" · {a.author} · {fmt_dt(a.created)}[/dim]{where}")
 
 
@@ -377,7 +382,7 @@ def _enable_configured_integrations(store: Store, ws: Workspace, cfg) -> None:
     """
     from ..core.config import BitbucketConfig, JiraConfig
 
-    stored = store.workspace_secrets(ws.id)
+    stored = local_ops.configured_slots(store, ws.id)
     if ws.provider != "jira":
         return
     updates: dict[str, bool] = {}
@@ -389,7 +394,7 @@ def _enable_configured_integrations(store: Store, ws: Workspace, cfg) -> None:
     jira_ready = (cfg.jira.base_url and cfg.jira.base_url != JiraConfig().base_url
                   and (stored.get("jira.token") or stored.get("jira.password")))
     if updates:
-        store.update_workspace(ws.id, **updates)
+        local_ops.update_workspace(store, ws.id, **updates)
         console.print(f"[green]Подключено к воркспейсу «{ws.label}»:[/green] Bitbucket")
     elif jira_ready and not bb_ready:
         console.print("[dim]Bitbucket не настроен — вкладки PR останутся пустыми.[/dim]")
@@ -406,7 +411,7 @@ def _enable_provider_if_configured(store: Store, ws: Workspace, cfg) -> Workspac
 
     if ws.provider != "local":
         return ws
-    stored = store.workspace_secrets(ws.id)
+    stored = local_ops.configured_slots(store, ws.id)
     if cfg.github.owner and stored.get("github.token"):
         provider = "github"
     elif (cfg.jira.base_url and cfg.jira.base_url != JiraConfig().base_url
@@ -764,54 +769,66 @@ def configure_import(
     _auth_check_report()
 
 
+def _install_client(target, *, preview, remove_retired, **options):
+    from ..core import addons
+    from ..skills_install import prepare
+
+    try:
+        for addon in (() if options.get("core_only") else addons.load()):
+            if addon.state in (addons.BROKEN, addons.BLOCKED):
+                typer.echo(f"Пропущен аддон {addon.name}: {addons.STATE_RU[addon.state]}. Проверьте jwu doctor.", err=True)
+        plan, retired = prepare(target, **options)
+        for notice in plan.notices:
+            typer.echo(notice)
+        changes, obsolete = plan.changes(), retired.changes()
+        for item in changes:
+            typer.echo(f"{item.action} ({item.source}): {item.path}")
+        if not changes:
+            typer.echo("Комплект Jwu без изменений.")
+        if obsolete:
+            typer.echo("Устаревшие файлы (отдельное подтверждение с --remove-retired):")
+            for item in obsolete:
+                typer.echo(f"  {item.path}")
+        if preview:
+            return
+        if any(item.before[0] is not None for item in changes):
+            if not typer.confirm("Точно заменить перечисленные файлы Jwu? Старые версии будут в бэкапе. "
+                                 "Автоматической отмены нет.", default=False):
+                raise typer.Exit(1)
+        if changes:
+            backup = plan.apply(confirmed=True)
+            if backup:
+                typer.echo(f"Резервная копия: {backup}")
+            typer.echo(f"Готово. Установлено файлов: {len(changes)}.")
+        if obsolete and remove_retired and typer.confirm(
+                "Удалить только перечисленные устаревшие SKILL.md с бэкапом?", default=False):
+            typer.echo(f"Резервная копия: {retired.apply(confirmed=True)}")
+    except (OSError, ValueError, TypeError, AttributeError) as exc:
+        typer.echo(f"Установка остановлена: {exc}", err=True)
+        raise typer.Exit(1) from exc
+
+
 @app.command("install")
 def install(
-    target: str = typer.Option("claude", "--for",
-                               click_type=click.Choice(["claude", "cursor", "codex", "both", "all"]),
-                               help="Куда ставить: Claude Code, Cursor, Codex; both — Claude Code и Cursor; "
-                                    "all — все три."),
+    target: str = typer.Option(..., "--for",
+                               click_type=click.Choice(["claude", "cursor", "codex", "opencode", "both", "all"]),
+                               help="Выберите клиент, например jwu install --for opencode. "
+                                    "both — Claude Code и Cursor, all — все четыре клиента."),
+    preview: bool = typer.Option(False, "--preview", help="Показать список без записи."),
+    remove_retired: bool = typer.Option(False, "--remove-retired", help="Отдельно предложить удаление устаревших SKILL.md."),
     skip_mcp: bool = typer.Option(False, "--skip-mcp", help="Не регистрировать MCP-сервер jwu."),
+    dashboard: bool = typer.Option(False, "--dashboard", help="OpenCode: подготовить серверный плагин и клиент Dashboard."),
+    goal: bool = typer.Option(False, "--goal", help="OpenCode: установить плагин согласования цели Build."),
+    local_progress: bool = typer.Option(False, "--local-progress", help="OpenCode: разрешить первичное ведение согласованных шагов Build без формы MCP."),
+    replace_custom: bool = typer.Option(False, "--replace-custom", help="OpenCode: включить изменённые вручную файлы в список замен с бэкапом."),
+    core_only: bool = typer.Option(False, "--core-only", help="OpenCode: установить только общий комплект, не подключая файлы аддонов."),
     git_guard: bool = typer.Option(True, "--git-guard/--no-git-guard",
-                                   help="Хук Claude Code: пишущий git из Bash — только через jwu_git_* (политика)."),
+                                   help="Хук Claude Code: для команд Git используйте jwu_git."),
 ) -> None:
     """Поставить скиллы, субагентов и MCP-сервер jwu в выбранный клиент."""
-    from .. import skills_install as si
-
-    targets = {"both": ("claude", "cursor"), "all": ("claude", "cursor", "codex")}.get(target, (target,))
-    for tgt in targets:
-        skills_dir = {"claude": _skills_dest(), "cursor": si.cursor_skills_dest(),
-                      "codex": si.codex_skills_dest()}[tgt]
-        # В Codex субагенты — TOML-файлы (name, description, developer_instructions).
-        agents_dir = {"claude": _agents_dest(), "cursor": si.cursor_agents_dest(),
-                      "codex": si.codex_agents_dest()}[tgt]
-        title = {"claude": "Claude Code", "cursor": "Cursor", "codex": "Codex"}[tgt]
-        try:
-            skills = install_skills(skills_dir, target=tgt)
-            agents = install_agents(agents_dir, cursor=(tgt == "cursor"), codex=(tgt == "codex"))
-        except Exception as exc:  # noqa: BLE001
-            err.print(f"[red]{title}: не удалось поставить:[/red] {exc}")
-            raise typer.Exit(code=1)
-        console.print(f"[b]{title}[/b]: скиллов {len(skills)} → {skills_dir}, субагентов {len(agents)} → {agents_dir}")
-        if skip_mcp:
-            continue
-        try:
-            status = {"claude": si.register_mcp_claude, "cursor": si.register_mcp_cursor,
-                      "codex": si.register_mcp_codex}[tgt]()
-        except ValueError as exc:
-            err.print(f"[red]{title}: MCP не зарегистрирован:[/red] {exc}")
-            raise typer.Exit(code=1)
-        where = {"claude": "claude mcp (user)", "cursor": str(si.cursor_mcp_path()),
-                 "codex": str(si.codex_config_path())}[tgt]
-        console.print(f"  MCP jwu: {status} [dim]({where})[/dim]")
-        if tgt == "claude" and git_guard:
-            from ..core import gitguard
-
-            try:
-                console.print(f"  {gitguard.install()}")
-            except ValueError as exc:
-                err.print(f"[yellow]  хук git-guard не поставлен:[/yellow] {exc}")
-    console.print("[dim]Перезапусти сессию агента, чтобы он увидел новые инструменты. "
-                  "Дальше: jwu init в папке проекта.[/dim]")
+    _install_client(target, preview=preview, remove_retired=remove_retired,
+                    skip_mcp=skip_mcp, git_guard=git_guard, dashboard=dashboard, goal=goal,
+                    local_progress=local_progress, replace_custom=replace_custom, core_only=core_only)
 
 
 @app.command("install-claude-skills")
@@ -823,30 +840,11 @@ def install_claude_skills(
     skip_agents: bool = typer.Option(
         False, "--skip-agents", help="Не ставить забандленных субагентов."),
 ) -> None:
-    """Развернуть jwu-скиллы и субагенты Claude Code из пакета (свежие; существующие заменяются)."""
-    target = Path(dest).expanduser() if dest else _skills_dest()
-    try:
-        results = install_skills(target)
-    except Exception as exc:  # noqa: BLE001
-        err.print(f"[red]Не удалось установить скиллы:[/red] {exc}")
-        raise typer.Exit(code=1)
-    for name, action in results:
-        color = "yellow" if action == "обновлён" else "green"
-        console.print(f"[{color}]{action}[/{color}]: {name}")
-    console.print(f"Готово: {len(results)} скиллов → {target}")
-
-    if skip_agents:
-        return
-    agents_target = Path(agents_dest).expanduser() if agents_dest else _agents_dest()
-    try:
-        agent_results = install_agents(agents_target)
-    except Exception as exc:  # noqa: BLE001
-        err.print(f"[red]Не удалось установить субагентов:[/red] {exc}")
-        raise typer.Exit(code=1)
-    for name, action in agent_results:
-        color = "yellow" if action == "обновлён" else "green"
-        console.print(f"[{color}]{action}[/{color}]: агент {name}")
-    console.print(f"Готово: {len(agent_results)} субагентов → {agents_target}")
+    """Развернуть скиллы и агентов Claude Code, подтвердив замену после просмотра."""
+    _install_client("claude", preview=False, remove_retired=False, skip_mcp=True,
+                    dest=Path(dest).expanduser() if dest else None,
+                    agents_dest=Path(agents_dest).expanduser() if agents_dest else None,
+                    skip_agents=skip_agents)
 
 
 # --------------------------------------------------------------------------- #
@@ -861,23 +859,13 @@ def install_claude_skills(
 
 def _ws_json(store: Store, ws: Workspace) -> dict:
     """Воркспейс для --json. Счётчики считаются в его же скоупе (store переключается)."""
-    store.use_workspace(ws.id)
-    jobs = store.list_jobs()
+    local_ops.select_workspace(store, ws.id)
     return {
-        "id": ws.id,
-        "slug": ws.slug,
-        "name": ws.name,
-        "provider": ws.provider,
-        "jira_enabled": ws.jira_enabled,
-        "github_enabled": ws.github_enabled,
-        "bitbucket_enabled": ws.bitbucket_enabled,
-        "prs_enabled": ws.prs_enabled,
+        **local_ops.workspace_summary(store, ws),
         "archived": ws.archived,
-        "jobs": len(jobs),
-        "jobs_active": len([j for j in jobs if j.status == "active"]),
         # Тот же контекст и в той же форме, что отдаёт MCP: скиллы ходят сюда фолбэком,
         # когда MCP-сервера нет, и видеть они должны ровно то же самое.
-        **store.workspace_context(),
+        **local_ops.context(store),
         "created_at": ws.created_at,
         "updated_at": ws.updated_at,
     }
@@ -902,9 +890,13 @@ def workspace_list(
     json_out: bool = typer.Option(False, "--json", help="Вывести JSON."),
 ) -> None:
     """Список воркспейсов."""
-    store = _open_store()
-    items = store.list_workspaces(include_archived=all_ws)
-    active = store.get_meta(workspaces.ACTIVE_META_KEY) or ""
+    with local_ops.read_database(db_path()) as store:
+        _show_workspaces(store, all_ws, json_out)
+
+
+def _show_workspaces(store, all_ws, json_out):
+    items = local_ops.contexts(store, include_archived=all_ws)
+    active = local_ops.active_slug(store)
     if json_out:
         _emit_json({"active": active, "workspaces": [_ws_json(store, w) for w in items]})
         return
@@ -915,12 +907,12 @@ def workspace_list(
     for col in ("", "Slug", "Название", "Провайдер", "PR", "Папок", "Работ"):
         table.add_column(col)
     for ws in items:
-        store.use_workspace(ws.id)
+        local_ops.select_workspace(store, ws.id)
         table.add_row(
             "→" if ws.slug == active else " ",
             ws.slug, ws.name,
             _provider_cell(ws), _yes_no(ws.prs_enabled),
-            str(len(ws.paths)), str(len(store.list_jobs())),
+            str(len(ws.paths)), str(local_ops.workspace_summary(store, ws)["jobs"]),
         )
     console.print(table)
 
@@ -1032,7 +1024,7 @@ def init_workspace(
     # Повторный init обязан быть безопасным: он подтверждает, что проект уже подключён.
     if sg.already_bound and sg.workspace is not None:
         ws = sg.workspace
-        store.use_workspace(ws.id)
+        local_ops.select_workspace(store, ws.id)
         if json_out:
             payload = _ws_json(store, ws)
             payload.update({"ok": True, "already_initialized": True, "path": sg.path})
@@ -1049,7 +1041,7 @@ def init_workspace(
 
     # Папка не привязана, но воркспейсы уже есть — возможно, её надо привязать к одному
     # из них, а не плодить новый. Молча не решаем.
-    existing = [w for w in store.list_workspaces()]
+    existing = local_ops.contexts(store)
     if attach:
         target = workspaces.find_workspace(store, attach)
         if target is None:
@@ -1058,7 +1050,7 @@ def init_workspace(
         for folder in sg.suggested_paths:
             workspaces.add_path(store, target, folder, tags=sg.suggested_tags.get(folder, []))
         workspaces.set_active(store, target)
-        target = store.get_workspace(target.id) or target
+        target = local_ops.workspace(store, target.id) or target
         if json_out:
             _emit_json(_ws_json(store, target))
             return
@@ -1111,7 +1103,7 @@ def init_workspace(
         err.print(f"[red]{exc}[/red]")
         raise typer.Exit(code=1)
     workspaces.set_active(store, ws)
-    ws = store.get_workspace(ws.id) or ws
+    ws = local_ops.workspace(store, ws.id) or ws
 
     if json_out:
         _emit_json(_ws_json(store, ws))
@@ -1142,7 +1134,11 @@ def workspace_current(
     json_out: bool = typer.Option(False, "--json", help="Вывести JSON."),
 ) -> None:
     """Какой воркспейс сейчас активен и почему."""
-    store = _open_store()
+    with local_ops.read_database(db_path()) as store:
+        _show_current_workspace(store, json_out)
+
+
+def _show_current_workspace(store, json_out):
     try:
         res = workspaces.resolve(store, explicit=_WORKSPACE_ARG)
     except workspaces.WorkspaceError as exc:
@@ -1151,7 +1147,7 @@ def workspace_current(
             raise typer.Exit(code=1)
         err.print(f"[red]{exc}[/red]")
         raise typer.Exit(code=1)
-    store.use_workspace(res.workspace.id)
+    local_ops.select_workspace(store, res.workspace.id)
     if json_out:
         payload = _ws_json(store, res.workspace)
         payload.update({"source": res.source, "matched_path": res.matched_path,
@@ -1167,7 +1163,7 @@ def workspace_current(
 def workspace_migrate() -> None:
     """Перенести старый config.toml и секреты из keyring в БД (обычно происходит само)."""
     store = _open_store()
-    ws = store.get_workspace_by_slug("work") or _resolve_workspace(store)
+    ws = local_ops.by_slug(store, "work") or _resolve_workspace(store)
     fields, moved = workspaces.migrate_legacy_config(store, ws)
     if not fields and not moved:
         console.print("[dim]Переносить нечего — это уже сделано ранее.[/dim]")
@@ -1181,6 +1177,9 @@ def workspace_migrate() -> None:
 @workspace_app.command("show")
 def workspace_show(
     slug: Optional[str] = typer.Argument(None, help="Slug/id; без него — активный."),
+    component: Optional[Path] = typer.Option(None, "--component", help="Исходная папка для проверки назначения чата."),
+    client: str = typer.Option("", "--client", help="Клиент назначения."),
+    server: str = typer.Option("", "--server", help="Сервер назначения."),
     json_out: bool = typer.Option(False, "--json", help="Вывести JSON."),
     show_secrets: bool = typer.Option(
         False, "--show-secrets", help="Показать секреты в открытом виде."
@@ -1192,19 +1191,34 @@ def workspace_show(
     if ws is None:
         err.print(f"[red]Воркспейс «{slug}» не найден.[/red]")
         raise typer.Exit(code=1)
-    store.use_workspace(ws.id)
+    local_ops.select_workspace(store, ws.id)
+    target = None
+    if component or client or server:
+        from ..core.chat_targets import inspect_target
+
+        if not (_owner_terminal() and component and client and server):
+            raise typer.BadParameter("Для просмотра назначения нужны терминал владельца и --component, --client, --server")
+        try:
+            selected = inspect_target(store, component, client=client, server=server)
+        except (ValueError, OSError) as exc:
+            raise typer.BadParameter(str(exc)) from exc
+        if selected.workspace != ws.slug:
+            raise typer.BadParameter("Компонент относится к другому workspace")
+        if selected.session_id:
+            target = {"client": client, "server": server, "session_id": selected.session_id}
     if json_out:
         payload = _ws_json(store, ws)
-        payload["settings"] = store.workspace_settings(ws.id)
-        payload["secrets"] = {
-            slot: (value if show_secrets else "****")
-            for slot, value in store.workspace_secrets(ws.id).items()
-        }
+        if target:
+            payload["chat_target"] = target
+        payload["settings"] = local_ops.settings(store, ws.id)
+        payload["secrets"] = local_ops.configured_slots(store, ws.id, reveal=show_secrets)
         _emit_json(payload)
         return
     console.print(f"[b]{ws.label}[/b]")
+    if target:
+        typer.echo(f"Целевой чат: {client} · {server} · {selected.session_id}")
     console.print(f"Провайдер: {_provider_cell(ws)}   ·   PR: {_yes_no(ws.prs_enabled)}")
-    jobs_all = store.list_jobs()
+    jobs_all = local_ops.jobs(store)
     active_jobs = [j for j in jobs_all if j.status == "active"]
     console.print(f"Работ: {len(jobs_all)} (активных {len(active_jobs)})")
     if ws.paths:
@@ -1222,7 +1236,7 @@ def workspace_show(
     # ничего не значит (он мог достаться от глобального конфига) и лишь путает.
     own = {"jira": ("jira.", "support.", "bitbucket.", "jenkins."),
            "github": ("github.",)}.get(ws.provider, ())
-    settings = {k: v for k, v in store.workspace_settings(ws.id).items()
+    settings = {k: v for k, v in local_ops.settings(store, ws.id).items()
                 if not k.startswith("features.") and v and k.startswith(own)}
     if settings:
         console.print(f"\n[b]Настройки[/b] [dim](провайдер: {ws.provider})[/dim]")
@@ -1230,7 +1244,7 @@ def workspace_show(
             if ".views." in key:
                 continue  # JQL/поисковый запрос длинный и шумный — виден в --json
             console.print(f"  [dim]{key}[/dim] = {settings[key]}")
-    stored = store.workspace_secrets(ws.id)
+    stored = local_ops.configured_slots(store, ws.id, reveal=show_secrets)
     if stored:
         console.print("\n[b]Секреты[/b] [dim](в БД, открытым текстом)[/dim]")
         for slot in sorted(stored):
@@ -1291,18 +1305,12 @@ def workspace_tag(
     store = _open_store()
     ws = _resolve_workspace(store)
     norm = workspaces.normalize_path(path)
-    row = next((p for p in store.workspace_paths(ws.id) if p.path == norm), None)
+    row = next((p for p in local_ops.paths(store, ws.id) if p.path == norm), None)
     if row is None:
         err.print(f"[red]Папка {norm} не привязана к воркспейсу «{ws.label}».[/red]\n"
                   f"Привязать: [cyan]jwu workspace add-path {path}[/cyan]")
         raise typer.Exit(code=1)
-    if set_:
-        tags = store.set_path_tags(row.id, list(set_))
-    else:
-        if add:
-            store.add_path_tags(row.id, list(add))
-        tags = store.remove_path_tags(row.id, list(remove)) if remove \
-            else store._path_tags([row.id]).get(row.id, [])
+    tags = local_ops.tag_path(store, row, set_ or None, add, remove)
     if json_out:
         _emit_json({"path": norm, "tags": tags})
         return
@@ -1317,11 +1325,11 @@ def workspace_paths(
     """Папки воркспейса (с тегами). С --tag — поиск: где лежит legacy-бэкенд и т.п."""
     store = _open_store()
     ws = _resolve_workspace(store)
-    rows = store.workspace_paths(ws.id, tag=tag)
+    rows = local_ops.paths(store, ws.id, tag=tag)
     if json_out:
         _emit_json({"workspace": ws.slug, "tag": tag,
                     "paths": [p.model_dump() for p in rows],
-                    "known_tags": store.all_tags(ws.id)})
+                    "known_tags": local_ops.tags(store, ws.id)})
         return
     if not rows:
         what = f" с тегом «{tag}»" if tag else ""
@@ -1335,7 +1343,7 @@ def workspace_paths(
                       " ".join(f"#{t}" for t in row.tags) or "—",
                       row.label or "—")
     console.print(table)
-    known = store.all_tags(ws.id)
+    known = local_ops.tags(store, ws.id)
     if known and not tag:
         console.print("[dim]теги: " + "  ".join(f"#{t}({n})" for t, n in known.items()) + "[/dim]")
 
@@ -1347,7 +1355,7 @@ def workspace_remove_path(
     """Отвязать папку от воркспейса."""
     store = _open_store()
     norm = workspaces.normalize_path(path)
-    if not store.remove_workspace_path(norm):
+    if not local_ops.remove_path(store, norm):
         err.print(f"[yellow]Папка {norm} ни к одному воркспейсу не привязана.[/yellow]")
         raise typer.Exit(code=1)
     console.print(f"[green]Отвязано:[/green] {norm}")
@@ -1370,49 +1378,50 @@ def workspace_rename(
     except workspaces.WorkspaceError as exc:
         err.print(f"[red]{exc}[/red]")
         raise typer.Exit(code=1)
-    if target != ws.slug and store.get_workspace_by_slug(target) is not None:
+    if target != ws.slug and local_ops.by_slug(store, target) is not None:
         err.print(f"[red]Воркспейс «{target}» уже есть.[/red]")
         raise typer.Exit(code=1)
     fields = {"slug": target}
     if name is not None:
         fields["name"] = name
-    store.update_workspace(ws.id, **fields)
-    if (store.get_meta(workspaces.ACTIVE_META_KEY) or "") == ws.slug:
-        store.set_meta(workspaces.ACTIVE_META_KEY, target)
+    local_ops.rename_workspace(store, ws, target, fields)
     console.print(f"[green]«{ws.slug}» → «{target}»[/green]")
 
 
 @workspace_app.command("delete")
 def workspace_delete(
     slug: str = typer.Argument(..., help="Slug/id воркспейса."),
-    yes: bool = typer.Option(False, "--yes", "-y", help="Не спрашивать подтверждение."),
-    keep_data: bool = typer.Option(
-        False, "--keep-data", help="Оставить работы/заметки/анализы в БД (осиротевшими)."
-    ),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Подтвердить показанный снимок."),
+    preview_token: str = typer.Option("", "--preview-token"),
+    as_json: bool = typer.Option(False, "--json", help="Только показать состав удаления."),
+    keep_data: bool = typer.Option(False, "--keep-data", hidden=True),
 ) -> None:
-    """Удалить воркспейс вместе с его локальными данными."""
-    store = _open_store()
-    ws = workspaces.find_workspace(store, slug)
-    if ws is None:
-        err.print(f"[red]Воркспейс «{slug}» не найден.[/red]")
+    """Удалить данные workspace из БД. Отдельная очистка файлов и ресурсов обязательна."""
+    from ..core import workspace_removal
+
+    if keep_data:
+        raise typer.BadParameter("--keep-data больше не поддерживается: данные потеряют владельца")
+    try:
+        with local_ops.read_workspace(db_path(), slug) as (store, ws):
+            plan = workspace_removal.preview(store, ws.id)
+        if as_json:
+            _emit_json(plan)
+            return
+        if plan["blocked"]:
+            raise ValueError("; ".join(plan["blocked"]))
+        if not yes:
+            _emit_json(plan)
+            if not typer.confirm(f"Удалить записи «{ws.slug}» без архива?", default=False):
+                raise typer.Exit(code=1)
+            preview_token = plan["preview_token"]
+        if not preview_token:
+            raise ValueError("Для --yes нужен --preview-token из --json")
+        with local_ops.open_database(db_path()) as store:
+            local_ops.delete_workspace(store, ws.id, preview_token)
+    except (ValueError, ConfigError, workspaces.WorkspaceError) as exc:
+        err.print(str(exc), markup=False)
         raise typer.Exit(code=1)
-    if len(store.list_workspaces(include_archived=True)) == 1:
-        err.print("[red]Это единственный воркспейс — удалять нечего, останется пустая БД.[/red]")
-        raise typer.Exit(code=1)
-    store.use_workspace(ws.id)
-    jobs_count = len(store.list_jobs())
-    if not yes:
-        what = "вместе со всеми данными" if not keep_data else "оставив данные в БД"
-        confirm = typer.confirm(
-            f"Удалить воркспейс «{ws.label}» {what}? Работ: {jobs_count}", default=False
-        )
-        if not confirm:
-            console.print("[dim]Отменено.[/dim]")
-            raise typer.Exit(code=1)
-    store.delete_workspace(ws.id, keep_data=keep_data)
-    if (store.get_meta(workspaces.ACTIVE_META_KEY) or "") == ws.slug:
-        store.set_meta(workspaces.ACTIVE_META_KEY, "")
-    console.print(f"[green]Воркспейс «{ws.label}» удалён.[/green]")
+    console.print(f"Воркспейс «{ws.slug}» удалён.", markup=False)
 
 
 def _render_issues(issues: list[Issue]) -> None:
@@ -1432,18 +1441,34 @@ def tasks(
     view: str = typer.Option("mine", "--view", "-v", help="mine | review | mentions"),
     jql: Optional[str] = typer.Option(None, "--jql", help="Произвольный JQL (игнорирует --view)."),
     json_out: bool = typer.Option(False, "--json", help="Вывести JSON."),
+    offset: Optional[int] = typer.Option(None, "--offset", min=0, help="Страница Jira с позиции N (с 0)."),
+    limit: Optional[int] = typer.Option(None, "--limit", min=1, help="Размер страницы Jira (обычно 50)."),
 ) -> None:
     """Список задач по вью или произвольному JQL."""
     with _service_with_jira() as svc:
         try:
+            if offset is not None or limit is not None:
+                page = svc.tasks(view, jql=jql, offset=offset, limit=limit)
+                if json_out:
+                    _emit_json(page)
+                else:
+                    _render_issues([Issue(**item) for item in page["items"]])
+                    _render_task_page(page, "--offset")
+                return
             issues = svc.tasks(view, jql=jql)
         except (ValueError, JiraError, GitHubError) as exc:
-            err.print(f"[red]{exc}[/red]")
+            err.print(str(exc), style="red", markup=False)
             raise typer.Exit(code=1)
     if json_out:
-        _emit_json([i.model_dump() for i in issues])
+        _emit_json([i.task_payload() for i in issues])
     else:
         _render_issues(issues)
+
+
+def _render_task_page(page: dict, option: str) -> None:
+    noun = "кандидатов до фильтра" if page.get("pagination") == "candidates" else "записей"
+    more = f"далее: {option} {page['next']}" if page["next"] is not None else "конец"
+    console.print(f"С позиции {page['offset']}, всего {noun}: {page['total']}; {more}")
 
 
 # Сколько веток показывать в строке отчёта: в живом репозитории релизных веток
@@ -1506,8 +1531,34 @@ def task(
              "По умолчанию release/*, hotfix/*, master, main, develop."
     ),
     json_out: bool = typer.Option(False, "--json", help="Вывести JSON."),
+    brief: bool = typer.Option(False, "--brief", help="Только основные поля Jira/Support."),
+    comments_offset: Optional[int] = typer.Option(None, "--comments-offset", min=0,
+                                                 help="Только комментарии с позиции N (с 0)."),
+    comments_limit: Optional[int] = typer.Option(None, "--comments-limit", min=1,
+                                                help="Только страница комментариев (обычно 10)."),
 ) -> None:
     """Полная карточка задачи: описание, все комменты, статус, links, dev-панель."""
+    if brief or comments_offset is not None or comments_limit is not None:
+        if branches:
+            raise typer.BadParameter("--branches несовместим с краткой карточкой и страницей комментариев")
+        try:
+            with _service_with_jira() as svc:
+                data = svc.task_slice(key, brief=brief, comments_offset=comments_offset,
+                                      comments_limit=comments_limit)
+        except (ValueError, JiraError) as exc:
+            err.print(str(exc), style="red", markup=False)
+            raise typer.Exit(code=1)
+        if json_out:
+            _emit_json(data)
+        elif brief:
+            _render_issues([Issue(**data)])
+            console.print(f"Исполнитель: {data['assignee']} · Обновлено: {data['updated']}", markup=False)
+        else:
+            for item in data["items"]:
+                console.print(f"#{item['id']} · {item['created']} · {item['author']}", markup=False)
+                console.print(item["body"], markup=False)
+            _render_task_page(data, "--comments-offset")
+        return
     if branches:
         with _service_with_jira() as svc:
             data = svc.task_branch_reach(key, patterns=list(branch_pattern) or None)
@@ -1521,24 +1572,24 @@ def task(
         notes = svc.get_notes(key)
         jobs_list = svc.jobs_for_task(key)
         # Статусы CI-сборок по OPEN-PR из dev-панели (best-effort, не валим карточку).
-        pr_builds: dict[str, list] = {}
-        for pr in [p for p in issue.pull_requests if p.status == "OPEN"][:5]:
-            try:
-                pr_builds[pr.id] = svc.build_statuses_for_pr_url(pr.url)
-            except Exception:  # noqa: BLE001
-                pr_builds[pr.id] = []
+        pr_builds, pr_builds_status = svc.task_builds(issue) if issue.pull_requests else ({}, {})
     if json_out:
-        payload = issue.model_dump()
+        payload = issue.task_payload()
         payload["notes"] = [n.model_dump() for n in notes]
         payload["jobs"] = [j.model_dump() for j in jobs_list]
         payload["pr_builds"] = {pid: [b.model_dump() for b in bs] for pid, bs in pr_builds.items()}
+        payload["pr_builds_status"] = pr_builds_status
         _emit_json(payload)
         return
+    from .dashboard import render_jira_text
     console.print(f"[bold cyan]{issue.key}[/bold cyan]  [{issue.status}]  {issue.summary}")
     console.print(f"[dim]assignee:[/dim] {issue.assignee or '—'}   [dim]priority:[/dim] {issue.priority or '—'}")
     if issue.description:
         console.print("\n[bold]Описание[/bold]")
         console.print(Group(*render_jira_text(issue.description)))
+    if issue.comments_incomplete:
+        console.print(f"Комментарии загружены не полностью: {len(issue.comments)}; "
+                      f"повторить с --comments-offset {issue.comments_incomplete['next']}", style="yellow")
     if issue.comments:
         console.print(f"\n[bold]Комментарии ({len(issue.comments)})[/bold]")
         for c in issue.comments:
@@ -1550,9 +1601,18 @@ def task(
         console.print("[bold]Development[/bold]")
         for b in issue.branches:
             console.print(f"  ветка: {b.name} [dim]{b.repository}[/dim]")
-        for pr in issue.pull_requests:
-            console.print(f"  PR {pr.id} [{pr.status}] {pr.name}")
-            for b in pr_builds.get(pr.id, []):
+        by_index = {s["index"]: pid for pid, s in pr_builds_status.items()}
+        for index, pr in enumerate(issue.pull_requests):
+            pid = by_index.get(index)
+            console.print(f"  PR {pid or pr.id} [{pr.status}] {pr.name}")
+            if pid is None:
+                continue
+            if pr_builds_status[pid]["ci_unavailable"]:
+                console.print(f"      [yellow]{pr_builds_status[pid]['ci_warning']}[/yellow]")
+                continue
+            if not pr_builds[pid]:
+                console.print("      [dim]Сборок на последнем коммите нет.[/dim]")
+            for b in pr_builds[pid]:
                 desc = f" [dim]{b.description}[/dim]" if b.description else ""
                 console.print(f"      {_build_icon(b.state)} {b.name or b.key}{desc}")
     if jobs_list:
@@ -1566,26 +1626,6 @@ def task(
         _render_notes(notes, indent="  ")
 
 
-def _extract_archive(path: Path) -> list[Path]:
-    """Распаковать zip/tar* в <path>.extracted/. Вернуть извлечённые файлы (rar/7z — мимо)."""
-    import tarfile
-    import zipfile
-
-    out = path.with_name(path.name + ".extracted")
-    try:
-        if zipfile.is_zipfile(path):
-            with zipfile.ZipFile(path) as z:
-                z.extractall(out)
-        elif tarfile.is_tarfile(path):
-            with tarfile.open(path) as t:
-                t.extractall(out, filter="data")  # filter='data' — защита от path traversal
-        else:
-            return []
-    except Exception:  # noqa: BLE001 — битый архив не должен ронять команду
-        return []
-    return sorted(p for p in out.rglob("*") if p.is_file())
-
-
 @app.command()
 def attachments(
     key: str = typer.Argument(..., help="Ключ задачи, напр. DEMO-1."),
@@ -1594,8 +1634,9 @@ def attachments(
         None, "--kind", "-k",
         help="Какие виды качать (повторяй -k): image|log|doc|archive|video. По умолчанию все, кроме видео (его — только явно: -k video)."),
     dest: Optional[str] = typer.Option(
-        None, "--dest", help="Каталог для скачивания (по умолчанию <tmp>/jwu/<KEY>)."),
-    extract: bool = typer.Option(True, "--extract/--no-extract", help="Распаковывать архивы."),
+        None, "--dest", help="Каталог для скачивания (по умолчанию отдельно для workspace и задачи)."),
+    extract: bool = typer.Option(False, "--extract/--no-extract", help="С --download распаковать ZIP/TAR: до 10 000 элементов и 1 ГиБ."),
+    low_disk_ok: bool = typer.Option(False, "--low-disk-ok", help="Согласовано использование мягкого резерва места."),
     json_out: bool = typer.Option(False, "--json", help="Вывести JSON."),
 ) -> None:
     """Вложения задачи: список с видами/счётчиками; с --download — скачать в tmp для анализа.
@@ -1603,20 +1644,34 @@ def attachments(
     Видео качается только явно (-k video); нарезать на кадры — jwu video-frames. Для Claude: --download качает файлы,
     печатает локальные пути — изображения/логи/pdf затем читаются через Read.
     """
+    from ..core import attachments as storage
+
+    if extract and not download:
+        raise typer.BadParameter("--extract требует --download")
     with _service_with_jira() as svc:
         issue = svc.issue(key)
         dest_dir = Path(dest) if dest else svc.attachments_dir(key)
         downloaded: list[tuple] = []
         if download:
-            downloaded = svc.download_attachments(
-                key, kinds=kind or None, dest=dest_dir, issue=issue)
+            try:
+                downloaded = svc.download_attachments(
+                    key, kinds=kind or None, dest=dest_dir, issue=issue, low_disk_ok=low_disk_ok)
+                reserve = svc.attachment_reserve(low_disk_ok)
+                saved = [svc.downloaded_file(att, p, key=key) for att, p in downloaded]
+            except (OSError, ValueError, JiraError, GitHubError) as exc:
+                err.print(str(exc), markup=False)
+                raise typer.Exit(1) from exc
     atts = issue.attachments
 
     extracted_map: dict[str, list[str]] = {}
     if download and extract:
         for att, path in downloaded:
             if att.kind == "archive":
-                ex = _extract_archive(path)
+                try:
+                    ex = storage.extract(path, reserve=reserve)
+                except (OSError, ValueError) as exc:
+                    err.print(f"Архив сохранён: {path}. Распаковка не выполнена: {exc}", markup=False)
+                    raise typer.Exit(1) from exc
                 if ex:
                     extracted_map[str(path)] = [str(p) for p in ex]
 
@@ -1628,11 +1683,8 @@ def attachments(
         }
         if download:
             payload["dest"] = str(dest_dir)
-            payload["downloaded"] = [
-                {"filename": att.filename, "kind": att.kind, "path": str(path),
-                 "extracted": extracted_map.get(str(path), [])}
-                for att, path in downloaded
-            ]
+            payload["downloaded"] = [{**item, "extracted": extracted_map.get(item["path"], [])}
+                                     for item in saved]
         _emit_json(payload)
         return
 
@@ -1668,7 +1720,7 @@ def _render_prs(prs: list[PR]) -> None:
         table.add_column("Сборка")
     table.add_column("Title")
     with _store() as store:
-        status = store.status_notes([models.pr_note_key(p.project, p.repository, p.id) for p in prs])
+        status = local_ops.status_notes(store, [models.pr_note_key(p.project, p.repository, p.id) for p in prs])
     for pr in prs:
         if mine:
             mark = "[green]галка[/green]" if pr.my_review_status == "APPROVED" else "[yellow]needs work[/yellow]"
@@ -1676,7 +1728,10 @@ def _render_prs(prs: list[PR]) -> None:
             table.add_row(str(pr.id), f"{pr.project}/{pr.repository}", f"{mark}{when}", pr.title)
         else:
             conflict = "—" if pr.conflicted is None else ("[red]да[/red]" if pr.conflicted else "нет")
-            build = _build_icon(pr.build_state) if pr.build_state else "—"
+            build = _build_icon(pr.build_state) if pr.build_state else ""
+            if pr.ci_warning:
+                build = f"{build} {escape(pr.ci_warning)}".strip()
+            build = build or "—"
             note = status.get(models.pr_note_key(pr.project, pr.repository, pr.id), "")
             title = f"{pr.title}\n[green]📍 {note}[/green]" if note else pr.title
             table.add_row(str(pr.id), f"{pr.project}/{pr.repository}", pr.state, conflict, build, title)
@@ -1705,6 +1760,35 @@ def prs(
         _render_prs(prs_list)
 
 
+@app.command("pr-diff")
+def pr_diff(
+    pr_id: int = typer.Argument(...),
+    project: Optional[str] = typer.Option(None, "--project"),
+    repo: Optional[str] = typer.Option(None, "--repo"),
+    diff_path: Optional[str] = typer.Option(None, "--path"),
+    numbered: bool = typer.Option(False, "--numbered", "-n"),
+    include: list[str] = typer.Option([], "--include", help="Glob по полному пути (* включает /), повторяемый."),
+    exclude: list[str] = typer.Option([], "--exclude", help="Исключить glob, важнее --include."),
+    context: Optional[int] = typer.Option(None, "--context", min=0, help="Строки контекста (Bitbucket)."),
+    ignore_whitespace: bool = typer.Option(False, "--ignore-whitespace", help="Bitbucket: ignore-all."),
+    max_chars: Optional[int] = typer.Option(None, "--max-chars", min=0),
+    json_out: bool = typer.Option(False, "--json"),
+) -> None:
+    """Дифф PR; фильтры применяются к обоим путям переименованного файла до обрезки."""
+    with _service_with_prs() as svc:
+        try:
+            result = svc.pr_diff_view(project, repo, pr_id, path=diff_path, numbered=numbered,
+                                      include=include, exclude=exclude, context=context,
+                                      ignore_whitespace=ignore_whitespace, max_chars=max_chars)
+        except (BitbucketError, GitHubError, ValueError) as exc:
+            err.print(f"[red]{exc}[/red]")
+            raise typer.Exit(code=1)
+    if json_out:
+        _emit_json(result)
+    else:
+        typer.echo(result["diff"], nl=False)
+
+
 @app.command()
 def pr(
     pr_id: int = typer.Argument(..., help="Числовой id PR."),
@@ -1713,30 +1797,40 @@ def pr(
     download: bool = typer.Option(False, "--download", "-d",
         help="Скачать вложения из описания PR и комментов (скриншоты) в tmp."),
     dest: Optional[str] = typer.Option(None, "--dest", help="Каталог для скачивания."),
+    low_disk_ok: bool = typer.Option(False, "--low-disk-ok", help="Согласовано использование мягкого резерва места."),
     diff: bool = typer.Option(False, "--diff", help="Напечатать unified diff PR (и ничего больше)."),
     diff_path: Optional[str] = typer.Option(None, "--path", help="Только этот файл в диффе."),
     numbered: bool = typer.Option(False, "--numbered", "-n",
         help="С --diff: номера строк слева (правый — строка для inline-коммента)."),
+    include: list[str] = typer.Option([], "--include", help="С --diff: включить glob (можно несколько)."),
+    exclude: list[str] = typer.Option([], "--exclude", help="С --diff: исключить glob (можно несколько)."),
+    context: Optional[int] = typer.Option(None, "--context", min=0, help="С --diff: контекст Bitbucket."),
+    ignore_whitespace: bool = typer.Option(False, "--ignore-whitespace", help="С --diff: Bitbucket ignore-all."),
+    max_chars: Optional[int] = typer.Option(None, "--max-chars", min=0, help="С --diff: лимит вывода."),
     json_out: bool = typer.Option(False, "--json", help="Вывести JSON."),
+    brief: bool = typer.Option(False, "--brief", help="Bitbucket: краткая карточка PR (JSON)."),
+    page: Optional[str] = typer.Option(None, "--page", help="Bitbucket: threads или commits (JSON)."),
+    start: int = typer.Option(0, "--start", help="Курсор next_start из предыдущей страницы."),
+    limit: Optional[int] = typer.Option(None, "--limit", help="1–100 записей: по умолчанию 5 событий или 25 коммитов."),
 ) -> None:
     """Детали одного PR + статус merge-конфликта + комментарии ревью."""
     downloaded: list[tuple] = []
-    if diff:
+    if not diff and (include or exclude or context is not None or ignore_whitespace or max_chars is not None):
+        raise typer.BadParameter("Фильтры диффа требуют --diff")
+    if brief or page is not None or start or limit is not None:
+        if diff or diff_path or numbered or download or dest or low_disk_ok:
+            raise typer.BadParameter("Выборка PR несовместима с диффом и скачиванием")
         with _service_with_prs() as svc:
             try:
-                text = svc.pr_diff(project, repo, pr_id, path=diff_path)
-            except (BitbucketError, GitHubError) as exc:
-                err.print(f"[red]{exc}[/red]")
-                raise typer.Exit(code=1)
-        if numbered:
-            from ..core import diffmap
-
-            text = diffmap.numbered(text)
-        if json_out:
-            _emit_json({"pr": pr_id, "path": diff_path, "diff": text})
-        else:
-            typer.echo(text, nl=False)
+                selected = svc.pr_selection(project, repo, pr_id, brief=brief, page=page,
+                                            start=start, limit=limit)
+            except ValueError as exc:
+                raise typer.BadParameter(str(exc)) from exc
+        _emit_json(selected)
         return
+    if diff:
+        return pr_diff(pr_id, project, repo, diff_path, numbered, include, exclude, context,
+                       ignore_whitespace, max_chars, json_out)
     with _service_with_prs() as svc:
         detail = svc.pr_detail(project, repo, pr_id)
         pull = detail.pr
@@ -1744,13 +1838,16 @@ def pr(
         if download:
             try:
                 downloaded = svc.download_pr_attachments(
-                    project, repo, pr_id, dest=Path(dest) if dest else None, detail=detail)
-            except (ValueError, BitbucketError) as exc:
+                    project, repo, pr_id, dest=Path(dest) if dest else None, detail=detail, low_disk_ok=low_disk_ok)
+                saved = [svc.downloaded_file(a, p, pr=pull) for a, p in downloaded]
+            except (OSError, ValueError, BitbucketError) as exc:
                 err.print(f"[red]{exc}[/red]")
                 raise typer.Exit(code=1)
     attachments = list(pull.attachments) + [a for c in detail.comments for a in c.attachments]
     if json_out:
         payload = pull.model_dump()
+        if detail.pages:
+            payload["pages"] = detail.pages
         payload["comments"] = [c.model_dump() for c in detail.comments]
         payload["commits"] = detail.commits
         payload["jobs"] = [j.model_dump() for j in jobs_list]
@@ -1758,16 +1855,21 @@ def pr(
         payload["notes"] = [n.model_dump() for n in detail.notes]
         payload["task_key"] = detail.task_key
         if download:
-            payload["downloaded"] = [
-                {"name": a.name, "kind": a.kind, "comment_id": a.comment_id, "path": str(p)}
-                for a, p in downloaded
-            ]
+            payload["downloaded"] = saved
         _emit_json(payload)
         return
     console.print(f"[bold cyan]PR {pull.id}[/bold cyan] [{pull.state}] {pull.title}")
+    for section, meta in detail.pages.items():
+        if not meta["complete"]:
+            cursor = meta.get("retry_start", meta["next_start"])
+            console.print(f"Неполные данные {section}: {meta['error']}. "
+                          f"Повторите с --page {section} --start {cursor} --limit {meta['limit']}",
+                          style="yellow", markup=False)
     console.print(f"{pull.source_branch} → {pull.target_branch}  [dim]{pull.project}/{pull.repository}[/dim]")
     if pull.conflicted is not None:
         console.print(f"конфликт: {'[red]да[/red]' if pull.conflicted else 'нет'}  can_merge: {pull.can_merge}")
+    if pull.ci_warning:
+        console.print(pull.ci_warning, markup=False, style="yellow")
     _render_builds(pull.builds, pull.autotests)
     if pull.reviewers:
         console.print("[bold]Ревьюеры[/bold]")
@@ -1827,8 +1929,14 @@ def builds(
         return
     tests = Autotests.model_validate(ci["autotests"]) if ci["autotests"] else None
     statuses = [BuildStatus.model_validate(b) for b in ci["builds"]]
-    if not statuses and not tests:
+    if ci.get("ci_warning"):
+        err.print(ci["ci_warning"], markup=False, style="yellow")
+    elif ci.get("ci_unavailable"):
+        err.print("[yellow]Статусы сборок недоступны.[/yellow]")
+    elif not statuses and not tests:
         console.print("[dim]Сборок по head-коммиту PR нет.[/dim]")
+    if ci.get("queue_unavailable") and not ci["queue_error"] and not ci.get("ci_warning"):
+        err.print("[yellow]Состояние очереди Jenkins неизвестно.[/yellow]")
     if ci["build_queued"]:
         console.print("⏳ сборка ветки в очереди Jenkins")
     _render_builds(statuses, tests)
@@ -1839,6 +1947,7 @@ def builds(
 @app.command("pr-autotests-run")
 def pr_autotests_run(
     pr_id: int = typer.Argument(..., help="Числовой id PR."),
+    expected_head: str = typer.Option(..., "--expected-head", help="Полный SHA показанной ревизии PR."),
     project: Optional[str] = typer.Option(None, "--project", help="Проект (по умолчанию из конфига)."),
     repo: Optional[str] = typer.Option(None, "--repo", help="Репозиторий (по умолчанию из конфига)."),
     option: list[str] = typer.Option([], "--option", "-o", help="Параметр источника key=value (напр. maxfail=10)."),
@@ -1852,11 +1961,13 @@ def pr_autotests_run(
             err.print(f"[red]--option ждёт key=value: {item}[/red]")
             raise typer.Exit(code=2)
         opts[key.strip()] = int(value) if value.strip().lstrip("-").isdigit() else value.strip()
-    if not yes and not typer.confirm(f"Запустить автотесты PR #{pr_id}?"):
-        raise typer.Exit(code=1)
     with _builds_service() as svc:
+        default_project, default_repo = svc.default_pr_ref()
+        project, repo = project or default_project, repo or default_repo
+        if not yes and not typer.confirm(f"Запустить автотесты {project}/{repo}#{pr_id} на {expected_head} с {opts}?"):
+            raise typer.Exit(code=1)
         try:
-            result = svc.run_autotests(project, repo, pr_id, opts)
+            result = svc.run_autotests(project, repo, pr_id, opts, expected_head=expected_head)
         except ValueError as exc:
             err.print(f"[red]{exc}[/red]")
             raise typer.Exit(code=1)
@@ -1947,13 +2058,20 @@ def sync(
         _emit_json({
             "run_id": result.run_id,
             "counts": result.counts,
+            "ok": not result.failed_sections,
+            "failed_sections": result.failed_sections,
             "deltas": [d.model_dump() for d in result.deltas],
         })
+        if result.failed_sections:
+            raise typer.Exit(code=1)
         return
     console.print(f"[green]Синк #{result.run_id}[/green]  " + "  ".join(
         f"{k}={v}" for k, v in result.counts.items()
     ))
     _render_deltas(result.deltas)
+    if result.failed_sections:
+        err.print("Не обновились: " + ", ".join(result.failed_sections))
+        raise typer.Exit(code=1)
 
 
 @app.command()
@@ -1962,12 +2080,12 @@ def changes(
     json_out: bool = typer.Option(False, "--json", help="Вывести JSON."),
 ) -> None:
     """Накопленные изменения (копятся между синками, пока не закрыты). --clear очищает."""
-    with _store() as store:
+    with _store() if clear else _read_store() as store:
         if clear:
-            store.clear_pending_changes()
+            local_ops.acknowledge(store)
             console.print("[green]Изменения закрыты.[/green]")
             return
-        deltas = store.pending_changes()
+        deltas = local_ops.changes(store)
     if json_out:
         _emit_json([d.model_dump() for d in deltas])
     else:
@@ -2024,7 +2142,7 @@ def branches(
         items = br.collect(roots, key=key, all_branches=all_branches)
         total = len(items)
         items = items[: max(1, limit)]
-        status = store.status_notes([b.branch for b in items])
+        status = local_ops.status_notes(store, [b.branch for b in items])
     if json_out:
         _emit_json([{**b.as_dict(), "note": status.get(b.branch, "")} for b in items])
         return
@@ -2161,24 +2279,21 @@ def pr_create(
     json_out: bool = typer.Option(False, "--json", help="Вывести JSON."),
 ) -> None:
     """Создать PR (ВНЕШНЯЯ запись, только с --yes). Ветка должна быть уже запушена."""
-    branch = source or gitinfo.head_state(Path.cwd())[0]
-    if not branch:
-        err.print("[red]Не понять ветку-источник:[/red] задай --from или запусти из репозитория.")
-        raise typer.Exit(code=1)
     body = _read_description(text, text_file) or ""
     with _service_with_prs() as svc:
-        if from_job is not None:
-            try:
-                job_title, job_body = svc.pr_draft_from_job(from_job)
-            except ValueError as exc:
-                err.print(f"[red]{exc}[/red]")
-                raise typer.Exit(code=1)
-            title = title or job_title
-            body = body or job_body
-        title = title or branch
-        preview = {"from": branch, "to": target, "title": title, "description": body,
-                   "reviewers": list(reviewers or [])}
+        try:
+            result = svc.create_pr_for_job(project, repo, source=source, target=target, title=title,
+                                           description=body, reviewers=list(reviewers or []),
+                                           from_job=from_job, dry_run=dry_run or not yes)
+        except (BitbucketError, GitHubError, ValueError) as exc:
+            if json_out:
+                _emit_json({"ok": False, "error": str(exc)})
+            else:
+                err.print(str(exc), markup=False)
+            raise typer.Exit(code=1) from exc
         if dry_run or not yes:
+            preview = result
+            branch, title, body = preview["from"], preview["title"], preview["description"]
             if json_out:
                 _emit_json({"ok": False, "reason": "dry_run" if dry_run else "confirm_required", **preview,
                             "hint": "Показать пользователю и повторить с --yes"})
@@ -2189,19 +2304,12 @@ def pr_create(
             console.print("[dim]--dry-run: ничего не создано.[/dim]" if dry_run else
                           "[yellow]Превью[/yellow] — добавь --yes, чтобы создать.")
             raise typer.Exit(code=0 if dry_run else 1)
-        try:
-            pull = svc.pr_create(project, repo, source=branch, target=target, title=title,
-                                 description=body, reviewers=list(reviewers or []))
-        except (BitbucketError, GitHubError, ValueError) as exc:
-            if json_out:
-                _emit_json({"ok": False, "error": str(exc), **preview})
-            else:
-                err.print(f"[red]✗[/red] PR не создан — {exc}")
-            raise typer.Exit(code=1)
     if json_out:
-        _emit_json({"ok": True, **pull.model_dump()})
+        _emit_json({"ok": True, **result})
     else:
-        console.print(f"[green]✓[/green] PR #{pull.id} создан: {pull.url or pull.title}")
+        console.print(f"✓ PR #{result['id']} создан: {result.get('url') or result['title']}", markup=False)
+        if result.get("warning"):
+            err.print(result["warning"], markup=False)
 
 
 @app.command("pr-review")
@@ -2537,7 +2645,7 @@ def workspace_thresholds(
     from ..core import thresholds as th_mod
 
     with _store() as store:
-        wid = store.workspace_id
+        wid = local_ops.workspace_id(store)
         if reset:
             th = th_mod.reset(store, wid)
         else:
@@ -2581,8 +2689,8 @@ def mentions_list(
     json_out: bool = typer.Option(False, "--json", help="Вывести JSON."),
 ) -> None:
     """Упоминания меня, свежие сверху. Без сети — из памяти последнего синка."""
-    with _store() as store:
-        items = store.unseen_mentions() if unseen else store.list_mentions(limit=limit)
+    with _read_store() as store:
+        items = local_ops.mentions(store, unseen=unseen, limit=limit)
     items = items[:limit]
     if json_out:
         _emit_json([m.model_dump() for m in items])
@@ -2600,7 +2708,7 @@ def mentions_read(
         err.print("[red]Укажи id упоминаний или --all.[/red]")
         raise typer.Exit(code=1)
     with _store() as store:
-        store.mark_mentions_seen(None if all_ else list(ids or []))
+        local_ops.mark_seen(store, None if all_ else list(ids or []))
     console.print("[green]Готово.[/green]")
 
 
@@ -2611,7 +2719,7 @@ def mentions_archive(
 ) -> None:
     """Убрать старые упоминания из памяти (по умолчанию — только прочитанные)."""
     with _store() as store:
-        n = store.archive_mentions(older_than_days=older_than, seen_only=not include_unseen)
+        n = local_ops.archive_mentions(store, older_than_days=older_than, seen_only=not include_unseen)
     console.print(f"[green]Удалено упоминаний: {n}[/green]")
 
 
@@ -2633,7 +2741,7 @@ def doctor(
     except ConfigError as exc:
         err.print(f"[red]Ошибка БД:[/red] {exc}")
         raise typer.Exit(code=1)
-    with Store(str(db_path())) as store:
+    with local_ops.open_database(db_path()) as store:
         checks = doc.run(store, explicit_workspace=_WORKSPACE_ARG, network=not offline)
     bad = sum(1 for c in checks if c.status == "fail")
     if json_out:
@@ -2661,7 +2769,7 @@ def doctor(
 def backup(
     out: Optional[str] = typer.Option(None, "--out", "-o",
         help="Файл или каталог для архива (по умолчанию jwu-backup-<дата>.tar.gz в каталоге данных jwu: backups/)."),
-    no_secrets: bool = typer.Option(False, "--no-secrets", help="Вычистить секреты воркспейсов из копии БД."),
+    no_secrets: bool = typer.Option(False, "--no-secrets", help="Без таблицы секретов, конфига и дополнений. Содержит личные данные."),
     no_extras: bool = typer.Option(False, "--no-extras", help="Не класть проектные субагенты/скиллы из ~/.claude."),
     json_out: bool = typer.Option(False, "--json", help="Вывести JSON."),
 ) -> None:
@@ -2677,20 +2785,22 @@ def backup(
         raise typer.Exit(code=1)
     if json_out:
         _emit_json({"archive": str(report.archive), "files": report.files,
-                    "with_secrets": report.with_secrets, "size": report.size})
+                    "with_secrets": report.with_secrets, "size": report.size, "notes": report.notes})
         return
     console.print(f"[green]Бэкап собран:[/green] {report.archive} ({_size_human(report.size)})")
     console.print("  " + ", ".join(report.files))
     if report.with_secrets:
         console.print("[yellow]В архиве токены в открытом виде[/yellow] — передавать только по "
                       "защищённому каналу, после переноса удалить.")
+    for note in report.notes:
+        console.print(note, style="yellow", markup=False)
 
 
 @app.command()
 def restore(
     archive: str = typer.Argument(..., help="Архив jwu-backup-*.tar.gz."),
     db_only: bool = typer.Option(False, "--db-only", help="Только БД, без конфига и ~/.claude."),
-    force: bool = typer.Option(False, "--force", help="Перезаписать существующую БД (копия останется рядом)."),
+    force: bool = typer.Option(False, "--force", help="Заменить существующие файлы, сохранив копию каждого."),
     dry_run: bool = typer.Option(False, "--dry-run", help="Показать, что будет сделано."),
     json_out: bool = typer.Option(False, "--json", help="Вывести JSON."),
 ) -> None:
@@ -2710,6 +2820,9 @@ def restore(
     console.print(f"  БД → {report.db}" + (f"  [dim](старая: {report.db_backup})[/dim]" if report.db_backup else ""))
     if report.config:
         console.print(f"  конфиг → {report.config}")
+    for target, previous in report.backups.items():
+        if target != report.db:
+            console.print(f"  копия {target} → {previous}", markup=False)
     for e in report.extras:
         console.print(f"  ~/.claude/{e}")
     for n in report.notes:
@@ -2730,11 +2843,22 @@ app.add_typer(memory_app, name="memory")
 def memory_export(
     dest: Optional[str] = typer.Option(None, "--dir", "-d",
         help="Каталог (по умолчанию ~/.local/share/jwu/memory)."),
+    summary_only: bool = typer.Option(False, "--summary-only", help="Только общие счётчики в JSON, без записи файлов."),
     json_out: bool = typer.Option(False, "--json", help="Вывести JSON."),
 ) -> None:
-    """Выгрузить память всех воркспейсов в каталог JSON-файлов (без секретов и снапшотов)."""
+    """Приватная память всех контуров, включая архивные, с путями и текстами."""
+    if summary_only:
+        if dest:
+            raise typer.BadParameter("--summary-only нельзя сочетать с --dir")
+        with _read_store() as store:
+            _emit_json(memory.summary_counts(store))
+        return
     with _open_store() as store:
-        report = memory.export_memory(store, Path(dest) if dest else None)
+        try:
+            report = memory.export_memory(store, Path(dest) if dest else None)
+        except (memory.MemoryError, OSError) as exc:
+            typer.echo(f"Экспорт остановлен: {exc}", err=True)
+            raise typer.Exit(1) from exc
     if json_out:
         _emit_json(report.__dict__)
     else:
@@ -2764,14 +2888,17 @@ def memory_import(
 def memory_sync(
     repo: Optional[str] = typer.Option(None, "--repo", "-r",
         help="Git-каталог памяти (запоминается; по умолчанию — прошлый или ~/.local/share/jwu/memory)."),
-    no_push: bool = typer.Option(False, "--no-push", help="Закоммитить, но не пушить."),
+    push: bool = typer.Option(False, "--push", help="Отправить память всех workspace, включая архивные, в upstream."),
+    no_push: bool = typer.Option(False, "--no-push", help="Оставить коммиты локально (по умолчанию)."),
     message: Optional[str] = typer.Option(None, "--message", "-m", help="Текст коммита."),
     json_out: bool = typer.Option(False, "--json", help="Вывести JSON."),
 ) -> None:
-    """pull → импорт чужих изменений → экспорт → commit → push. Свой ПРИВАТНЫЙ репозиторий памяти."""
+    """Синхронизировать все workspace, включая архивные. Отправка только с --push."""
+    if push and no_push:
+        raise typer.BadParameter("--push и --no-push несовместимы")
     with _open_store() as store:
         try:
-            result = memory.sync_memory(store, Path(repo) if repo else None, push=not no_push,
+            result = memory.sync_memory(store, Path(repo) if repo else None, push=push,
                                         message=message)
         except memory.MemoryError as exc:
             err.print(f"[red]{exc}[/red]")
@@ -2798,8 +2925,7 @@ app.add_typer(daemon_app, name="daemon")
 
 
 def _daemon_open_store() -> Store:
-    _prepare_db()
-    return Store(str(db_path()))
+    return _open_store()
 
 
 @daemon_app.command("run")
@@ -2885,6 +3011,18 @@ def daemon_status(json_out: bool = typer.Option(False, "--json", help="Выве�
     pid = f" (pid {info['pid']})" if info["pid"] else ""
     console.print(f"процесс работает:   {yes(info['running'])}{pid}")
     console.print(f"последний проход:   {info['last_pass'] or '—'}  {info['last_summary'] or ''}")
+    queue = info["sync_queue"]
+    console.print(f"запросы /sync: {queue['requests']}, ожидают доставки: {queue['awaiting_delivery']}, "
+                  f"исход неизвестен: {queue['delivery_unknown']}")
+    if queue["notifications_unknown"]:
+        console.print(f"уведомления синка без подтверждения: {queue['notifications_unknown']}")
+    for slug, state in info["workspaces"].items():
+        failed = ", ".join(state.get("failed", []))
+        console.print(f"  {slug}: последний успех {state.get('success') or '—'}"
+                      + (f"; не обновились: {failed}" if failed else ""), markup=False)
+    for name, task in info["tasks"].items():
+        console.print(f"  {name}: {task['duration_ms']} мс, успех {task['success'] or '—'}, "
+                      f"ошибок подряд {task['consecutive_errors']} {task['error'] or ''}", markup=False)
     if info.get("pass_in_progress"):
         console.print(f"[yellow]идёт синк:[/yellow]          начат {info['pass_in_progress']}")
     console.print(f"лог: [dim]{info['log']}[/dim]")
@@ -2903,7 +3041,7 @@ def _full_sync_dashboard() -> DashboardData:
     а не печатает в stderr поверх TUI (иначе в уведомление прилетала пустая строка).
     """
     _prepare_db()
-    with Store(str(db_path())) as probe:
+    with local_ops.open_database(db_path()) as probe:
         ws = workspaces.resolve_workspace(probe, explicit=_WORKSPACE_ARG)
     with Service.for_workspace(ws) as svc:
         svc.sync()
@@ -2919,22 +3057,57 @@ def _memory_dashboard() -> DashboardData:
 def _ack_changes() -> DashboardData:
     """Очистить ВСЕ накопленные изменения и вернуть свежий снимок (клавиша C в TUI)."""
     with _store() as store:
-        store.clear_pending_changes()
+        local_ops.acknowledge(store)
         return dashboard_from_memory(store)
 
 
 def _clear_changes(pairs: list[tuple[str, str]]) -> DashboardData:
     """Очистить изменения активной секции (клавиша c / кнопка ✕ очистить)."""
     with _store() as store:
-        store.clear_pending_changes(pairs)
+        local_ops.acknowledge(store, pairs)
         return dashboard_from_memory(store)
 
 
 def _mentions_seen(mention_ids: Optional[list[int]]) -> DashboardData:
     """Пометить упоминания прочитанными: перечисленные либо все (None)."""
     with _store() as store:
-        store.mark_mentions_seen(mention_ids)
+        local_ops.mark_seen(store, mention_ids)
         return dashboard_from_memory(store)
+
+
+@app.command()
+def web(
+    allow: list[str] = typer.Option(..., "--allow", help="Разрешённый slug. Можно повторять."),
+    port: int = typer.Option(0, min=0, max=65535),
+    admin: bool = typer.Option(False, "--admin", help="Разрешить подтверждаемые действия владельца."),
+    component: str = typer.Option("", "--component", help="Исходный компонент назначенного чата OpenCode."),
+    server: str = typer.Option("", "--server", help="Профиль сервера назначенного чата."),
+    bind: str = typer.Option("127.0.0.1", help="Адрес интерфейса. Для частной сети обязателен mTLS."),
+    hostname: str = typer.Option("", help="DNS-имя Dashboard из сертификата шлюза."),
+    cert: Optional[Path] = typer.Option(None, help="Цепочка сертификатов шлюза в PEM."),
+    key: Optional[Path] = typer.Option(None, help="Закрытый ключ шлюза в PEM."),
+    client_ca: Optional[Path] = typer.Option(None, help="Выделенный CA сертификатов устройств владельца."),
+    opencode: bool = typer.Option(False, "--opencode", help="Предоставить выбранные контуры клиентам локального сервера OpenCode."),
+):
+    """Открыть локальный Dashboard из терминала владельца. По умолчанию только чтение."""
+    from ..web.server import serve
+
+    if not _owner_terminal():
+        raise typer.BadParameter("Запустите из отдельного терминала владельца.")
+    if _WORKSPACE_ARG and set(allow) != {_WORKSPACE_ARG}:
+        raise typer.BadParameter("--workspace ограничивает список --allow одним воркспейсом.")
+    try:
+        if opencode and admin and not typer.confirm(
+            "Все клиенты и плагины этого сервера OpenCode получат действия владельца в выбранных контурах, "
+            "а также выбор чата очистки, чтение и изменение общей памятки всей установки. "
+            "Запуск чата и запрос инвентаризации расходуют лимит модели. Разрешить?",
+            default=False,
+        ):
+            raise typer.Exit(1)
+        serve(db_path(), allow, admin, port, component, server, opencode=opencode, bind=bind, hostname=hostname,
+              cert=cert, key=key, client_ca=client_ca)
+    except (ValueError, OSError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
 
 
 @app.command()
@@ -2986,7 +3159,7 @@ def dashboard(
                 store, explicit=_WORKSPACE_ARG, prefer_active=True)
             workspaces.set_active(store, ws)
             _WORKSPACE_ARG = ws.slug
-            store.use_workspace(ws.id)
+            local_ops.select_workspace(store, ws.id)
             data = _initial_sync() if do_sync else dashboard_from_memory(store)
             cfg = workspaces.config_for_workspace(store, ws)
     except workspaces.WorkspaceNotSelected:
@@ -3017,6 +3190,7 @@ def dashboard(
         workspace_switch_fn=_tui_switch_workspace,
         workspace_create_fn=_tui_create_workspace,
         workspace_delete_fn=_tui_delete_workspace,
+        workspace_delete_preview_fn=_tui_delete_preview,
         path_add_fn=_tui_add_path,
         path_remove_fn=_tui_remove_path,
         feature_get_fn=_feature_get,
@@ -3056,26 +3230,33 @@ def _issue_detail(key: str) -> Issue:
 def _job_get(job_id: int):
     """Прочитать работу из памяти (для экрана работы в TUI)."""
     with _store() as store:
-        return store.get_job(job_id)
+        return local_ops.get_job(store, job_id)
 
 
-def _job_delete(workspace_id: int, job_id: int, expected_uid: int) -> bool:
+def _job_delete(workspace_id: int, snapshot: Job) -> bool:
     """Удалить только работу, показанную в подтверждении TUI."""
+    from ..core.job_history import delete_confirmed
+
     selected = _WORKSPACE_ARG
-    if not selected or expected_uid <= 0:
+    if not selected or snapshot.uid <= 0:
         return False
     with _open_store() as store:
-        ws = store.get_workspace_by_slug(selected)
+        ws = local_ops.by_slug(store, selected)
         if ws is None or ws.id != workspace_id or _WORKSPACE_ARG != selected:
             return False
-        store.use_workspace(workspace_id)
-        return store.delete_job_without_resources(job_id, expected_uid=expected_uid)
+        local_ops.select_workspace(store, workspace_id)
+        return delete_confirmed(store, snapshot)
 
 
-def _job_set_status(job_id: int, status: str, lifecycle_token: str | None) -> bool:
+def _job_session() -> str:
+    return os.environ.get("JWU_SESSION_NAME", "").strip()
+
+
+def _job_set_status(job_id: int, status: str, lifecycle_token: str) -> bool:
     """Сменить статус работы из TUI; вернуть False, если записи не было."""
     with _store() as store:
-        return store.set_job_status(job_id, status, lifecycle_token=lifecycle_token)
+        written, _ = local_ops.transition(store, job_id, status, lifecycle_token=lifecycle_token, session=_job_session())
+        return written
 
 
 # --- колбэки TUI по воркспейсам и фичам ------------------------------------- #
@@ -3086,22 +3267,21 @@ def _job_set_status(job_id: int, status: str, lifecycle_token: str | None) -> bo
 def _tui_workspaces() -> list[Workspace]:
     """Список воркспейсов со счётчиком работ (для экрана выбора)."""
     with _open_store() as store:
-        items = store.list_workspaces()
+        items = local_ops.contexts(store)
         for ws in items:
-            store.use_workspace(ws.id)
-            ws.jobs_count = len(store.list_jobs())
+            ws.jobs_count = local_ops.workspace_summary(store, ws)["jobs"]
         return items
 
 
 def _tui_switch_workspace(workspace_id: int) -> DashboardData:
     global _WORKSPACE_ARG
     with _open_store() as store:
-        ws = store.get_workspace(workspace_id)
+        ws = local_ops.workspace(store, workspace_id)
         if ws is None:
             raise ValueError(f"воркспейс #{workspace_id} не найден")
         _WORKSPACE_ARG = ws.slug
         workspaces.set_active(store, ws)
-        store.use_workspace(ws.id)
+        local_ops.select_workspace(store, ws.id)
         return dashboard_from_memory(store)
 
 
@@ -3110,98 +3290,103 @@ def _tui_create_workspace(slug: str) -> None:
         workspaces.create(store, slug)
 
 
-def _tui_delete_workspace(workspace_id: int) -> DashboardData:
+def _tui_delete_preview(workspace_id: int) -> dict:
+    from ..core import workspace_removal
+
+    with local_ops.open_database(db_path(), read_only=True) as store:
+        return workspace_removal.preview(store, workspace_id)
+
+
+def _tui_delete_workspace(workspace_id: int, preview_token: str) -> DashboardData:
     """Удалить воркспейс из TUI и вернуть снимок уже другого (активного) контура."""
     global _WORKSPACE_ARG
-    with _open_store() as store:
-        ws = store.get_workspace(workspace_id)
+    with local_ops.open_database(db_path()) as store:
+        ws = local_ops.workspace(store, workspace_id)
         if ws is None:
             raise ValueError(f"воркспейс #{workspace_id} не найден")
-        if len(store.list_workspaces(include_archived=True)) <= 1:
+        if len(local_ops.contexts(store, include_archived=True)) <= 1:
             raise ValueError("это единственный воркспейс — удалять нечего")
-        store.delete_workspace(workspace_id)
-        if (store.get_meta(workspaces.ACTIVE_META_KEY) or "") == ws.slug:
-            store.set_meta(workspaces.ACTIVE_META_KEY, "")
+        local_ops.delete_workspace(store, workspace_id, preview_token)
         if _WORKSPACE_ARG == ws.slug:
             _WORKSPACE_ARG = None
         # переезжаем в первый оставшийся, иначе дашборду нечего показывать
-        rest = store.list_workspaces()
+        rest = local_ops.contexts(store)
         target = rest[0] if rest else None
         if target is not None:
             _WORKSPACE_ARG = target.slug
             workspaces.set_active(store, target)
-            store.use_workspace(target.id)
+            local_ops.select_workspace(store, target.id)
         return dashboard_from_memory(store)
 
 
 def _tui_add_path(workspace_id: int, path: str) -> DashboardData:
     with _open_store() as store:
-        ws = store.get_workspace(workspace_id)
+        ws = local_ops.workspace(store, workspace_id)
         if ws is None:
             raise ValueError(f"воркспейс #{workspace_id} не найден")
         workspaces.add_path(store, ws, path)
-        store.use_workspace(ws.id)
+        local_ops.select_workspace(store, ws.id)
         return dashboard_from_memory(store)
 
 
 def _tui_remove_path(workspace_id: int, path: str) -> DashboardData:
     with _open_store() as store:
-        store.remove_workspace_path(path, workspace_id)
-        store.use_workspace(workspace_id)
+        local_ops.remove_path(store, path, workspace_id)
+        local_ops.select_workspace(store, workspace_id)
         return dashboard_from_memory(store)
 
 
 def _feature_get(feature_id: int):
     with _store() as store:
-        return store.get_feature(feature_id)
+        return local_ops.feature(store, feature_id)
 
 
 def _feature_jobs(feature_id: int) -> list[Job]:
     with _store() as store:
-        return store.list_jobs(feature_id=feature_id)
+        return local_ops.feature_jobs(store, feature_id)
 
 
 def _feature_create(title: str) -> None:
     with _store() as store:
-        store.create_feature(title)
+        local_ops.create_feature(store, title)
 
 
 def _feature_set_status(feature_id: int, status: str) -> None:
     with _store() as store:
-        store.update_feature(feature_id, status=status)
+        local_ops.update_feature(store, feature_id, status=status)
 
 
 def _feature_set_title(feature_id: int, title: str) -> None:
     with _store() as store:
-        store.update_feature(feature_id, title=title)
+        local_ops.update_feature(store, feature_id, title=title)
 
 
 def _rule_get(rule_id: int):
     with _store() as store:
-        return store.get_rule(rule_id)
+        return local_ops.rule(store, rule_id)
 
 
 def _rule_create(values: dict) -> None:
     with _store() as store:
-        store.add_rule(values.get("title", ""), text=values.get("text", ""),
+        local_ops.add_rule(store, values.get("title", ""), text=values.get("text", ""),
                        kind=values.get("kind", "info"), tag=values.get("tag", ""))
 
 
 def _rule_apply_edit(rule_id: int, values: dict) -> None:
     with _store() as store:
-        store.update_rule(rule_id, **values)
+        local_ops.update_rule(store, rule_id, **values)
 
 
 def _rule_delete(rule_id: int) -> None:
     with _store() as store:
-        store.delete_rule(rule_id)
+        local_ops.delete_rule(store, rule_id)
 
 
 def _workspace_tags() -> list[str]:
     """Теги папок контура — подсказка при выборе области действия правила."""
     with _open_store() as store:
         ws = _resolve_workspace(store)
-        return list(store.all_tags(ws.id))
+        return list(local_ops.tags(store, ws.id))
 
 
 # --------------------------------------------------------------------------- #
@@ -3235,15 +3420,6 @@ def day_analyze(
 # --------------------------------------------------------------------------- #
 
 
-def _size_human(n: int) -> str:
-    size = float(max(0, n))
-    for unit in ("Б", "КБ", "МБ", "ГБ"):
-        if size < 1024 or unit == "ГБ":
-            return f"{int(size)} {unit}" if unit == "Б" else f"{size:.1f} {unit}"
-        size /= 1024
-    return f"{n} Б"
-
-
 plan_app = typer.Typer(help="Планы: шаги с зависимостями, доказательствами и ожиданиями.", no_args_is_help=True)
 app.add_typer(plan_app, name="plan")
 
@@ -3263,11 +3439,8 @@ def plan_list(as_json: bool = typer.Option(False, "--json", help="Вывести
     """Планы воркспейса."""
     from ..core import plans
 
-    with _store() as store:
-        rows = []
-        for p in plans.list_plans(store):
-            done, total = plans._counts(store, p, plans.steps(store, p))
-            rows.append({**p.to_dict(), "done": done, "total": total})
+    with _read_store() as store:
+        rows = plans.summaries(store)
     if as_json:
         _emit_json(rows)
         return
@@ -3275,7 +3448,7 @@ def plan_list(as_json: bool = typer.Option(False, "--json", help="Вывести
         console.print("[dim]Планов нет: jwu plan create «заголовок».[/dim]")
     for r in rows:
         star = " ⭐" if r["focus"] else ""
-        console.print(f"{r['key']} [{r['status']}] {r['title']} — {r['done']}/{r['total']}{star}", highlight=False)
+        typer.echo(f"{r['plan_label']} · {r['status']}{star} · завершено основных шагов: {r['main_done']} из {r['main_steps']}")
 
 
 @plan_app.command("show")
@@ -3286,7 +3459,7 @@ def plan_show(key: str = typer.Argument(..., help="PLAN-3."),
 
     from ..core import plans
 
-    with _store() as store:
+    with _read_store() as store:
         data = _plan_run(plans.view, store, key)
     if as_json:
         _emit_json(data)
@@ -3302,7 +3475,7 @@ def plan_now(key: Optional[str] = typer.Argument(None, help="PLAN-3; без не
 
     from ..core import plans
 
-    with _store() as store:
+    with _read_store() as store:
         data = _plan_run(plans.now, store, key)
     if as_json:
         _emit_json(data)
@@ -3317,13 +3490,13 @@ def plan_next(key: Optional[str] = typer.Argument(None, help="PLAN-3."),
     """Какие шаги можно брать прямо сейчас."""
     from ..core import plans
 
-    with _store() as store:
+    with _read_store() as store:
         rows = _plan_run(plans.next_steps, store, key, slots)
     if as_json:
         _emit_json(rows)
         return
     for r in rows:
-        console.print(f"{r['step']} {r['title']} [dim]({r['executor']})[/dim]", highlight=False)
+        typer.echo(f"{r['plan_label']}\n{r['step_title']} ({r['executor']})")
     if not rows:
         console.print("[dim]Брать нечего: всё идёт, ждёт или сделано.[/dim]")
 
@@ -3339,7 +3512,21 @@ def plan_create(title: str = typer.Argument(..., help="Заголовок."),
 
     with _store() as store:
         p = _plan_run(plans.create_plan, store, title, goal, rules=rule, needs=need, focus=focus, by="cli")
-    console.print(f"Создан {p.key}: {p.title}")
+    typer.echo(f"Создан план «{p.title}»")
+
+
+def _confirm_cancellation(store, ref):
+    from ..core import plans
+
+    preview = _plan_run(plans.cancellation_preview, store, ref)
+    if not preview["affected"]:
+        return {}
+    for line in preview["affected_labels"]:
+        typer.echo(line, err=True)
+    label = plans.describe_step(store, ref) if "/" in ref else f"план «{plans.get_plan(store, ref).title}»"
+    if not typer.confirm(f"Отменить {label} и оставить перечисленные зависимости заблокированными?", err=True):
+        raise typer.Exit(1)
+    return {"user_approved": True, "preview_token": preview["preview_token"]}
 
 
 @plan_app.command("edit")
@@ -3353,8 +3540,8 @@ def plan_edit(key: str = typer.Argument(..., help="PLAN-3."),
 
     with _store() as store:
         p = _plan_run(plans.edit_plan, store, key, status=status, focus=focus, priority=priority, title=title,
-                      goal=goal, by="cli")
-    console.print(f"{p.key}: {p.status}{' ⭐' if p.focus else ''} — {p.title}")
+                      goal=goal, by="cli", **(_confirm_cancellation(store, key) if status == "dropped" else {}))
+    typer.echo(f"План: {p.title} · {p.status}{' ⭐' if p.focus else ''}")
 
 
 @plan_app.command("add")
@@ -3371,16 +3558,34 @@ def plan_add(plan: str = typer.Argument(..., help="PLAN-3."), title: str = typer
     with _store() as store:
         st = _plan_run(plans.add_step, store, plan, title, detail=detail, key=key, parent=parent, after=after,
                        executor=executor, needs=need, by="cli")
-    console.print(f"Шаг {plan.upper()}/{st.key}: {st.title}")
+        typer.echo(plans.describe_step(store, f"{plan}/{st.key}"))
+
+
+@plan_app.command("review-link")
+def plan_review_link(step: str, job_id: int, decision: str,
+                     preview_token: str = typer.Option("", "--preview-token"),
+                     yes: bool = typer.Option(False, "--yes")) -> None:
+    """Сверить связь с работой (confirm/reject). JSON-превью; запись по --yes --preview-token."""
+    from ..core import link_review, plans
+
+    try:
+        with link_review.link_review_store(_WORKSPACE_ARG, apply=yes) as store:
+            _emit_json(plans.review_link(store, step, job_id, decision, apply=yes,
+                                         preview_token=preview_token, user_approved=yes, by="cli"))
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
 
 
 @plan_app.command("step")
 def plan_step(step: str = typer.Argument(..., help="PLAN-3/4а."),
               status: Optional[str] = typer.Option(None, "--status", "-s", help="todo | doing | review | done | dropped."),
+              add_after: list[str] = typer.Option([], "--add-after", help="Добавить зависимость от шага (4а, PLAN-2/5)."),
+              remove_after: list[str] = typer.Option([], "--remove-after", help="Снять зависимость от шага."),
               evidence: list[str] = typer.Option([], "--evidence", help="вид:текст[@ссылка], напр. tests:pytest ok@job:61"),
               job: list[int] = typer.Option([], "--job", "-j", help="Привязать работу."),
               where: Optional[str] = typer.Option(None, "--where", help="none | branch | main | stand | prod."),
               force: bool = typer.Option(False, "--force", help="Откат сделанного, на котором строят."),
+              expected_scope: Optional[str] = typer.Option(None, "--expected-scope", help="scope_digest согласованного плана; только продвижение и доказательства."),
               as_json: bool = typer.Option(False, "--json", help="Вывести JSON.")) -> None:
     """Показать или изменить шаг (с проверкой правил плана)."""
     from ..core import plans
@@ -3390,23 +3595,34 @@ def plan_step(step: str = typer.Argument(..., help="PLAN-3/4а."),
         kind, _, rest = item.partition(":")
         text, _, ref = rest.partition("@")
         evs.append({"kind": kind.strip(), "text": text.strip(), "ref": ref.strip()})
-    with _store() as store:
-        if status is None and not evs and not job and where is None:
+    reading = status is None and not evs and not job and where is None and not add_after and not remove_after
+    with _read_store() if reading else _store() as store:
+        if reading:
             p, st = _plan_run(plans.get_step, store, step)
         else:
             res = _plan_run(plans.update_step, store, step, status=status, evidence=evs or None,
-                            links={"jobs": job} if job else None, where=where, force=force, by="cli")
+                            add_after=add_after or None, remove_after=remove_after or None,
+                            links={"jobs": job} if job else None, where=where, force=force, by="cli",
+                            expected_scope=expected_scope,
+                            **(_confirm_cancellation(store, step)
+                               if status == "dropped" and expected_scope is None else {}))
             p, st = res.plan, res.step
-            if res.freed:
-                console.print("Освободилось: " + ", ".join(res.freed))
-            if res.hanging:
-                console.print("[yellow]На отменённом шаге держатся: " + ", ".join(res.hanging) + "[/yellow]")
+            if res.freed and not as_json:
+                typer.echo("Освободилось: " + "; ".join(plans.describe_step(store, ref, p) for ref in res.freed))
+            if res.hanging and not as_json:
+                typer.echo("На отменённом шаге держатся: " + "; ".join(plans.describe_step(store, ref, p) for ref in res.hanging))
         data = plans.step_dict(store, p, st)
+        if not as_json:
+            data["after"] = [plans.describe_step(store, ref, p) for ref in data["after"]]
+        if not reading:
+            data["freed"] = res.freed
+            if res.hanging:
+                data["hanging"] = res.hanging
     if as_json:
         _emit_json(data)
         return
-    console.print(f"{data['step']} [{data['state']}] {data['title']}", highlight=False)
-    for k in ("detail", "waiting_for", "after", "evidence", "links", "where", "leftovers"):
+    typer.echo(f"{data['plan_label']}\n{data['step_title']} ({data['state']})")
+    for k in ("detail", "waiting_for", "after", "evidence", "unverified_evidence", "links", "where", "leftovers"):
         if data.get(k) and data[k] != "none":
             console.print(f"  {k}: {data[k]}", highlight=False)
 
@@ -3429,7 +3645,7 @@ def stats_tools(
     from ..core import toolstats
 
     _prepare_db()
-    with Store(str(db_path())) as store:
+    with local_ops.open_database(db_path()) as store:
         if reset:
             console.print(f"Удалено записей: {toolstats.clear(store)}. Замер начат заново.")
             return
@@ -3443,17 +3659,12 @@ def stats_tools(
 @db_app.command("stats")
 def db_stats(json_out: bool = typer.Option(False, "--json", help="Вывести JSON.")) -> None:
     """Сколько занимает БД и из чего она состоит (по воркспейсам)."""
-    with _open_store() as store:
-        current = store.workspace_id
-        rows = []
-        for ws in store.list_workspaces(include_archived=True):
-            store.use_workspace(ws.id)
-            rows.append((ws.slug, store.snapshot_counts()))
-        store.use_workspace(current)
+    with local_ops.read_database(db_path()) as store:
+        rows = local_ops.snapshot_counts(store)
         payload = {
             "path": str(db_path()),
-            "size": store.db_size(),
-            "free_ratio": round(store.free_ratio(), 4),
+            "size": local_ops.db_size(store),
+            "free_ratio": round(local_ops.free_ratio(store), 4),
             "workspaces": {slug: counts for slug, counts in rows},
         }
     if json_out:
@@ -3491,15 +3702,20 @@ def db_prune(
     Сохраняется всё, на чём держатся дельты: свежайший снапшот каждой задачи и PR и
     последние надёжные прогоны каждой вкладки. Остальное старше `--days` — под нож.
     """
-    with _open_store() as store:
-        before = store.db_size()
-        reports = store.prune_all_workspaces(days=days, dry_run=not apply)
-        freed = store.vacuum() if (apply and vacuum) else 0
+    if apply:
+        _prepare_db()
+    with (local_ops.open_database(db_path()) if apply else local_ops.read_database(db_path())) as store:
+        before = local_ops.db_size(store)
+        try:
+            reports, freed = local_ops.prune(store, days, apply, vacuum)
+        except ValueError as exc:
+            err.print(str(exc), markup=False)
+            raise typer.Exit(1) from exc
         payload = {
             "dry_run": not apply,
             "days": days,
             "size_before": before,
-            "size_after": store.db_size(),
+            "size_after": local_ops.db_size(store),
             "freed": freed,
             "workspaces": {
                 slug: {"issue_snapshots": r.issue_snapshots, "pr_snapshots": r.pr_snapshots,
@@ -3537,11 +3753,11 @@ def db_prune(
 def db_vacuum() -> None:
     """Пересобрать файл БД, вернув освободившееся место ОС (долго на большой базе)."""
     with _open_store() as store:
-        before, ratio = store.db_size(), store.free_ratio()
+        before, ratio = local_ops.db_size(store), local_ops.free_ratio(store)
         console.print(f"Пересобираю {_size_human(before)} "
                       f"[dim](свободно внутри: {ratio * 100:.1f}%)[/dim]…")
-        freed = store.vacuum()
-        console.print(f"[green]Готово[/green]: {_size_human(store.db_size())} "
+        freed = local_ops.compact(store)
+        console.print(f"[green]Готово[/green]: {_size_human(local_ops.db_size(store))} "
                       f"(освободилось {_size_human(freed)})")
 
 
@@ -3571,7 +3787,7 @@ def note(
     """Заметка-контекст по задаче, PR или ветке: читается везде, где сущность открывают."""
     with _store() as store:
         try:
-            saved = store.add_note(key, text, kind=kind, pinned=pin)
+            saved = local_ops.add_note(store, key, text, kind=kind, pinned=pin)
         except ValueError as exc:
             err.print(f"[red]{exc}[/red]")
             raise typer.Exit(code=1)
@@ -3588,12 +3804,12 @@ def notes(
     json_out: bool = typer.Option(False, "--json", help="Вывести JSON."),
 ) -> None:
     """Заметки-контекст по ключу (задача, PR, ветка)."""
-    with _store() as store:
+    with _store() if rm is not None else _read_store() as store:
         if rm is not None:
-            ok = store.delete_note(rm)
+            ok = local_ops.delete_note(store, rm)
             console.print("[green]Удалено.[/green]" if ok else "[yellow]Такой заметки нет.[/yellow]")
             return
-        items = store.get_notes(key)
+        items = local_ops.notes(store, key)
     if json_out:
         _emit_json([n.model_dump() for n in items])
         return
@@ -3653,6 +3869,7 @@ def worklog_chain(
         help="«KEY|1h 30m|описание» — по порядку, можно несколько."),
     on: str = typer.Option("today", "--on", help="Дата (YYYY-MM-DD или 'today')."),
     tz: Optional[str] = typer.Option(None, "--tz", help="Пояс (по умолчанию — из jwu worklog-tz)."),
+    reconcile_id: Optional[str] = typer.Option(None, "--reconcile-id", help="Подтвердить ID одной неизвестной записи без отправки в Jira."),
     yes: bool = typer.Option(False, "--yes", "-y", help="Записать без вопроса."),
     json_out: bool = typer.Option(False, "--json", help="Вывести JSON."),
 ) -> None:
@@ -3672,7 +3889,8 @@ def worklog_chain(
 
         try:
             with _http.deadline(60, "План ворклогов: Jira"):
-                plan = svc.worklog_chain(parsed, start=start, day=day, tz=tz or "", dry_run=True)
+                plan = svc.worklog_chain(parsed, start=start, day=day, tz=tz or "", dry_run=True,
+                                         reconcile_id=reconcile_id)
         except (timechain.ChainError, _http.DeadlineExceeded) as exc:
             err.print(f"[red]{exc}[/red]")
             raise typer.Exit(1)
@@ -3682,25 +3900,48 @@ def worklog_chain(
                 table.add_column(col)
             for it in plan["items"]:
                 table.add_row(it["key"], it["start_local"], it["end_local"], it["time"],
-                              (it["comment"] or "—")[:60])
+                              escape(it["comment"] or "—"))
             console.print(f"{day}, пояс {plan['timezone']}")
             console.print(table)
             console.print(f"Итого: {plan['total']}")
             for o in plan["overlaps"]:
                 err.print(f"[yellow]⚠ пересекается с уже затреканным: {o['key']} {o['from']}–{o['to']} ({o['time']})[/yellow]")
+            for check in plan.get("checks", []):
+                if check["status"] != "new":
+                    label = "уже записано" if check["status"] == "confirmed" else "требуется сверка"
+                    ids = ", ".join(check["matches"]) or check.get("worklog_id") or "—"
+                    console.print(f"{check['key']} с {check['from']}: {label}, ID: {ids}")
+        if plan["failed"]:
+            if json_out:
+                _emit_json({"ok": False, "reason": "verification_required", **plan})
+            else:
+                err.print(plan["failed"]["error"])
+            raise typer.Exit(1)
+        if plan.get("checks") and all(c["status"] == "confirmed" for c in plan["checks"]):
+            if json_out:
+                _emit_json(plan)
+            return
         if not yes:
             if json_out:
                 _emit_json({"ok": False, "reason": "confirm_required", **plan})
                 raise typer.Exit(0)
-            if not typer.confirm("Трекаем?", default=False):
+            question = f"Подтвердить локально ID {reconcile_id} без отправки в Jira?" if reconcile_id else "Трекаем?"
+            if not typer.confirm(question, default=False):
                 console.print("[dim]Отменено.[/dim]")
                 raise typer.Exit(1)
-        result = svc.worklog_chain(parsed, start=start, day=day, tz=tz or "", dry_run=False)
+        try:
+            result = svc.worklog_chain(parsed, start=start, day=day, tz=tz or "", dry_run=False,
+                                       reconcile_id=reconcile_id)
+        except timechain.ChainError as exc:
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(1) from exc
     if json_out:
         _emit_json(result)
         raise typer.Exit(1 if result["failed"] else 0)
     for w in result["written"]:
         console.print(f"[green]✓[/green] {w['key']} {w['from']}–{w['to']}")
+    if reconcile_id and not result["failed"]:
+        typer.echo(f"Подтверждён ворклог {reconcile_id}. Новых записей в Jira нет.")
     if result["failed"]:
         f = result["failed"]
         err.print(f"[red]✗[/red] {f['key']} с {f['from']}: {f['error']} — дальше не трекал")
@@ -3874,6 +4115,8 @@ def _render_similar(similar: list[dict]) -> None:
 def _render_create_preview(fields: dict, check: dict, similar: list[dict] | None = None) -> None:
     """Показать человеку, ЧТО именно уедет в Jira, и что об этом думает createmeta."""
     console.print("[b]Будет создана задача[/b]")
+    console.print(f"Сервер: {check.get('server')} · план: {check.get('plan_id')}", markup=False)
+    console.print(check.get("scope", ""), markup=False)
     type_name = check.get("issuetype") or (fields.get("issuetype") or {}).get("name", "?")
     console.print(f"  проект: [cyan]{(fields.get('project') or {}).get('key', '?')}[/cyan]"
                   f"   тип: [cyan]{type_name}[/cyan]")
@@ -3882,11 +4125,11 @@ def _render_create_preview(fields: dict, check: dict, similar: list[dict] | None
     # пользователь должен видеть ровно то, что уедет, а не причёсанный пересказ.
     payload = {k: v for k, v in fields.items() if k != "description"}
     console.print("[dim]--- payload ---[/dim]")
-    console.print(json.dumps(payload, ensure_ascii=False, indent=2))
+    console.print(json.dumps(payload, ensure_ascii=False, indent=2), markup=False)
     description = fields.get("description") or ""
     if description:
         console.print("[dim]--- описание ---[/dim]")
-        console.print(description)
+        console.print(description, markup=False)
         console.print("[dim]--- конец описания ---[/dim]")
     else:
         console.print("  [dim]описание пустое[/dim]")
@@ -3912,6 +4155,8 @@ def issue_create(
         help="Файл с описанием; «-» — читать из stdin. Основной способ."
     ),
     type_: str = typer.Option("Task", "--type", "-t", help="Тип задачи по имени."),
+    custom_fields: str = typer.Option("{}", "--custom-fields", help="JSON: customfield_N → строка."),
+    expected_plan: str = typer.Option("", "--expected-plan", help="check.plan_id из подтверждённого превью."),
     priority: Optional[str] = typer.Option(None, "--priority", help="Приоритет по имени."),
     assignee: Optional[str] = typer.Option(None, "--assignee", help="Исполнитель по логину."),
     label: list[str] = typer.Option([], "--label", help="Метка (можно несколько раз)."),
@@ -3949,12 +4194,15 @@ def issue_create(
         raise typer.Exit(code=1)
     svc = _service_with_jira()
     try:
+        custom = json.loads(custom_fields)
+        if not isinstance(custom, dict):
+            raise ValueError("--custom-fields: нужен JSON-объект")
         preview = svc.create_issue(
             project, summary,
             description=text, issuetype=type_, priority=priority, assignee=assignee,
             labels=list(label), components=list(component), fix_versions=list(fix_version),
             parent=parent, from_job=from_job, check_duplicates=not no_dupe_check,
-            dry_run=True,
+            dry_run=True, custom_fields=custom,
         )
         fields, check = preview["fields"], preview["check"]
         similar = preview.get("similar") or []
@@ -3983,7 +4231,7 @@ def issue_create(
             if json_out:
                 _emit_json({"ok": False, "reason": "confirm_required",
                             "fields": fields, "check": check, "similar": similar,
-                            "hint": "Показать payload пользователю и повторить с --yes"})
+                            "hint": "Показать payload и повторить с --yes --expected-plan CHECK_PLAN_ID"})
                 raise typer.Exit(code=0)
             _render_create_preview(fields, check, similar)
             if not typer.confirm("Создавать задачу в Jira?", default=False):
@@ -3994,8 +4242,11 @@ def issue_create(
             project, summary,
             description=text, issuetype=type_, priority=priority, assignee=assignee,
             labels=list(label), components=list(component), fix_versions=list(fix_version),
-            parent=parent, from_job=from_job,
+            parent=parent, from_job=from_job, dry_run=False, custom_fields=custom,
+            expected_plan=expected_plan if yes else check["plan_id"],
         )
+        if not result["ok"]:
+            raise ValueError("; ".join(result["check"]["problems"]))
     except (JiraError, GitHubError, ValueError) as exc:
         if json_out:
             _emit_json({"ok": False, "project": project, "error": str(exc)})
@@ -4133,7 +4384,7 @@ def issue_attach(
             sizes = []
             for name in files:
                 path = Path(name).expanduser()
-                sizes.append(f"{path.name} ({_human_size(path.stat().st_size)})"
+                sizes.append(f"{path.name} ({_size_human(path.stat().st_size)})"
                              if path.is_file() else f"{name} [нет файла]")
             if json_out:
                 _emit_json({"ok": False, "reason": "confirm_required", "key": key,
@@ -4157,7 +4408,7 @@ def issue_attach(
     else:
         for item in created:
             console.print(f"[green]✓[/green] {key}: {item['filename']} "
-                          f"[dim]{_human_size(item['size'])}[/dim]")
+                          f"[dim]{_size_human(item['size'])}[/dim]")
 
 
 @issue_app.command("similar")
@@ -4210,7 +4461,7 @@ def issue_link_types(
 # --------------------------------------------------------------------------- #
 
 
-def _render_jobs_table(jobs: list[Job]) -> None:
+def _render_jobs_table(jobs: list[dict]) -> None:
     if not jobs:
         console.print("[dim]Работ нет.[/dim]")
         return
@@ -4222,8 +4473,9 @@ def _render_jobs_table(jobs: list[Job]) -> None:
     table.add_column("PR")
     table.add_column("Title")
     for j in jobs:
-        prs = ", ".join(str(p.pr_id) for p in j.prs) or "—"
-        table.add_row(str(j.id), j.status, j.anchor, str(len(j.records)), prs, j.title)
+        prs = ", ".join(str(p["pr_id"]) for p in j["prs"]) or "—"
+        anchor = j["task_key"] or j["feature_key"] or f"#{j['id']}"
+        table.add_row(str(j["id"]), j["status"], anchor, str(j["records_count"]), prs, j["title"])
     console.print(table)
     console.print(f"[dim]Всего: {len(jobs)}[/dim]")
 
@@ -4237,38 +4489,31 @@ def job_start(
         None, "--feature", "-f", help="Локальная фича как якорь (id или ключ DEMO-1)."
     ),
     title: str = typer.Option("", "--title", "-t", help="Короткий заголовок работы."),
+    step: str = typer.Option("", "--step", help="Привязать к доступному шагу плана, например PLAN-3/1."),
     json_out: bool = typer.Option(False, "--json", help="Вывести JSON."),
 ) -> None:
     """Начать новую работу: по задаче Jira, по локальной фиче либо вовсе без якоря."""
-    if task_key and feature:
-        err.print("[red]Нужно что-то одно: ключ задачи Jira ИЛИ --feature.[/red]")
-        raise typer.Exit(code=1)
-    if not task_key and not feature and not title:
-        err.print("[red]Работе без якоря нужен --title, иначе её не опознать.[/red]")
-        raise typer.Exit(code=1)
     with _store() as store:
-        feature_row = None
-        if feature:
-            feature_row = store.get_feature(feature)
-            if feature_row is None:
-                err.print(f"[red]Фича «{feature}» не найдена.[/red] Список: jwu feature list")
-                raise typer.Exit(code=1)
-        existing = (
-            store.jobs_for_task(task_key) if task_key
-            else store.list_jobs(feature_id=feature_row.id) if feature_row
-            else []
-        )
-        job = store.create_job(
-            task_key or "", title, feature_id=feature_row.id if feature_row else None
-        )
+        try:
+            job, existing, display = local_ops.start_job(store, task_key=task_key, title=title, feature=feature,
+                                                        step=step, by="cli")
+        except ValueError as exc:
+            err.print(str(exc), markup=False)
+            raise typer.Exit(code=1)
     if json_out:
-        _emit_json(job.model_dump())
+        payload = job.model_dump()
+        if step:
+            payload["plan_step"] = step
+            payload.update(display)
+        _emit_json(payload)
         return
-    where = f" по {job.anchor}" if (task_key or feature_row) else ""
+    where = f" по {job.anchor}" if job.anchor else ""
+    if step:
+        typer.echo(f"{display['plan_label']}\n{display['step_title']}")
     console.print(f"[green]Работа #{job.id}[/green] начата{where}")
     if existing:
         console.print(f"[dim]Уже есть работы: "
-                      f"{', '.join(f'#{j.id}[{j.status}]' for j in existing)}[/dim]")
+                      + ", ".join("#{id}[{status}]".format(**j) for j in existing) + "[/dim]")
 
 
 @job_app.command("add")
@@ -4276,7 +4521,12 @@ def job_add(
     job_id: int = typer.Argument(..., help="ID работы."),
     text: str = typer.Argument(..., help="Текст записи."),
     kind: str = typer.Option("note", "--kind", "-k", help=" | ".join(JOB_RECORD_KINDS) + " (decision — решение с обоснованием, constraint — запрет, bug/bug-resolved — баг/исправлен, test-pass/test-fail — прогон тестов, todo — отложенное, summary — итог шага простыми словами для сводки дня).", click_type=click.Choice(JOB_RECORD_KINDS)),
-    status: Optional[str] = typer.Option(None, "--status", help="Опц. статус записи (напр. done)."),
+    status: Optional[str] = typer.Option(None, "--status", help="Статус фазы или bug:ID исходной записи для bug-resolved."),
+    suite_id: str = typer.Option("", "--suite-id", help="Идентификатор набора для test-pass/test-fail."),
+    resolves_id: Optional[int] = typer.Option(None, "--resolves-id", min=1, help="Номер записи, которую закрываем."),
+    supersedes_id: Optional[int] = typer.Option(None, "--supersedes-id", min=1, help="Номер заменяемой записи."),
+    lifecycle_token: str = typer.Option("", "--lifecycle-token", envvar="JWU_LIFECYCLE_TOKEN",
+                                        help="Исходная версия назначенной работы из job inspect."),
     git_state: bool = typer.Option(True, "--git/--no-git",
         help="Запомнить ветку и коммит HEAD текущей папки (читается из .git, в git не пишется)."),
     json_out: bool = typer.Option(False, "--json", help="Вывести JSON."),
@@ -4287,18 +4537,26 @@ def job_add(
     if kind == "note" and text.startswith(SESSION_MARK):
         err.print("Метка владельца записывается только при штатном взятии работы.")
         raise typer.Exit(code=1)
-    branch, commit = gitinfo.head_state(Path.cwd()) if git_state else ("", "")
-    with _store() as store:
-        if store.get_job(job_id) is None:
-            err.print(f"[red]Работа #{job_id} не найдена.[/red]")
-            raise typer.Exit(code=1)
-        rec = store.add_job_record(job_id, text, kind=kind, status=status,
-                                   branch=branch, commit=commit)
+    from ..core.jobgit import add_record
+    from ..core.job_access import actor
+
+    with _store() as store, actor(_job_session(), lifecycle_token):
+        try:
+            cwd = None
+            if git_state and local_ops.get_job(store, job_id) is not None:
+                if local_ops.has_checkout(store, job_id):
+                    cwd = str(gitinfo.find_repo_root(Path.cwd()) or Path.cwd())
+            rec = add_record(store, job_id, text, kind=kind, status=status, cwd=cwd, suite_id=suite_id,
+                             resolves_id=resolves_id, supersedes_id=supersedes_id)
+        except ValueError as exc:
+            err.print(str(exc), markup=False)
+            raise typer.Exit(code=1) from exc
+    branch, commit = rec.branch, rec.commit
     if json_out:
         _emit_json(rec.model_dump())
     else:
         where = f" · {branch}@{commit}" if branch or commit else ""
-        console.print(f"[green]Запись добавлена[/green] в работу #{job_id} (kind={kind}){where}")
+        console.print(f"[green]Запись #{rec.id} добавлена[/green] в работу #{job_id} (kind={kind}){where}")
 
 
 @job_app.command("link")
@@ -4310,26 +4568,29 @@ def job_link(
 ) -> None:
     """Привязать PR к работе."""
     with _store() as store:
-        if store.get_job(job_id) is None:
+        if local_ops.get_job(store, job_id) is None:
             err.print(f"[red]Работа #{job_id} не найдена.[/red]")
             raise typer.Exit(code=1)
-        store.link_job_pr(job_id, pr, project=project, repo=repo)
+        try:
+            local_ops.link_pr(store, job_id, pr, project=project, repo=repo)
+        except ValueError as exc:
+            raise ClickException(str(exc)) from exc
     console.print(f"[green]PR {pr} привязан[/green] к работе #{job_id}")
 
 
 @job_app.command("status")
 def job_status(
     job_id: int = typer.Argument(..., help="ID работы."),
-    status: str = typer.Argument(..., help="active | done | paused | cancelled.", click_type=click.Choice(["active", "done", "paused", "cancelled"])),
-    lifecycle_token: str = typer.Option("", "--lifecycle-token", help="Токен из job show ID --json, обязателен для active и done."),
+    status: str = typer.Argument(..., help=" | ".join(models.JOB_STATUSES), click_type=click.Choice(models.JOB_STATUSES)),
+    lifecycle_token: str = typer.Option("", "--lifecycle-token", help="Токен из job show ID --json, обязателен для всех статусов."),
 ) -> None:
-    """Сменить статус работы. Статус done изменить нельзя."""
+    """Сменить статус. done сохраняет заметки на задачу и PR; отменить завершение нельзя."""
     with _store() as store:
-        if store.get_job(job_id) is None:
+        if local_ops.get_job(store, job_id) is None:
             err.print(f"[red]Работа #{job_id} не найдена.[/red]")
             raise typer.Exit(code=1)
         try:
-            written = store.set_job_status(job_id, status, lifecycle_token=lifecycle_token if status in {"done", "active"} else None)
+            written, _ = local_ops.transition(store, job_id, status, lifecycle_token=lifecycle_token, session=_job_session())
         except ValueError as exc:
             err.print(str(exc), markup=False, highlight=False)
             raise typer.Exit(code=1) from exc
@@ -4351,8 +4612,8 @@ def job_done(
     summary = (summary or "").strip() or None
     with _store() as store:
         try:
-            already_closed, keys = store.close_job(job_id, summary=summary, save_context=not no_note,
-                                                  lifecycle_token=lifecycle_token)
+            already_closed, keys = local_ops.close_job(store, job_id, summary=summary, save_context=not no_note,
+                                                  lifecycle_token=lifecycle_token, session=_job_session())
         except (ValueError, JobSpaceError) as exc:
             err.print(str(exc), markup=False, highlight=False)
             raise typer.Exit(code=1) from exc
@@ -4362,14 +4623,15 @@ def job_done(
 
 
 @job_app.command("cancel")
-def job_cancel(job_id: int = typer.Argument(..., help="ID работы.")) -> None:
+def job_cancel(job_id: int = typer.Argument(..., help="ID работы."),
+               lifecycle_token: str = typer.Option("", "--lifecycle-token", help="Токен из job show ID --json.")) -> None:
     """Закрыть работу как неактуальную (статус cancelled)."""
     with _store() as store:
-        if store.get_job(job_id) is None:
+        if local_ops.get_job(store, job_id) is None:
             err.print(f"[red]Работа #{job_id} не найдена.[/red]")
             raise typer.Exit(code=1)
         try:
-            store.set_job_status(job_id, "cancelled")
+            local_ops.transition(store, job_id, "cancelled", lifecycle_token=lifecycle_token, session=_job_session())
         except ValueError as exc:
             err.print(str(exc), markup=False, highlight=False)
             raise typer.Exit(code=1) from exc
@@ -4383,15 +4645,17 @@ def job_delete(
     force: bool = typer.Option(False, "--force", hidden=True),
 ) -> None:
     """Удалить только запись работы без зарегистрированных ресурсов. Не запускает уборку."""
+    from ..core.job_history import delete_confirmed
+
     with _store() as store:
-        job = store.get_job(job_id)
+        job = local_ops.get_job(store, job_id)
         if job is None or force:
             err.print("Работа не найдена или запрошено принудительное удаление; ничего не удалено.")
             raise typer.Exit(code=1)
         if not yes and not typer.confirm(f"Безвозвратно удалить работу #{job_id} и её журнал?"):
             raise typer.Exit(code=1)
-        if not store.delete_job_without_resources(job_id, expected_uid=job.uid):
-            err.print("Работа изменилась, есть ресурсы или бронь рабочей копии. Запись сохранена.")
+        if not delete_confirmed(store, job):
+            err.print("Проверьте версию работы, исполнителя, ресурсы и бронь копии. Запись сохранена.")
             raise typer.Exit(code=1)
     console.print(f"Запись работы #{job_id} удалена. Уборка не запускалась.")
 
@@ -4400,11 +4664,13 @@ def job_delete(
 def job_reopen(
     job_id: int = typer.Argument(..., help="ID работы."),
     lifecycle_token: str = typer.Option("", "--lifecycle-token", help="Токен из job show ID --json до согласования."),
+    assign_current: bool = typer.Option(False, "--assign-current", help="Подтверждаю назначение исполнителю JWU_SESSION_NAME."),
 ) -> None:
     """Вернуть cancelled или paused в active. Завершённую (done) переоткрыть нельзя."""
     with _store() as store:
         try:
-            was = store.reopen_job(job_id, lifecycle_token=lifecycle_token)
+            was = local_ops.reopen_job(store, job_id, lifecycle_token=lifecycle_token,
+                                       session=_job_session(), assign_current=assign_current)
         except ValueError as exc:
             err.print(str(exc), markup=False, highlight=False)
             raise typer.Exit(code=1) from exc
@@ -4427,13 +4693,13 @@ def job_worktree(
     from ..core import gitops, jobspace
 
     with _store() as store:
-        job = store.get_job(job_id)
+        job = local_ops.get_job(store, job_id)
         if job is None:
             err.print(f"[red]Работа #{job_id} не найдена.[/red]")
             raise typer.Exit(code=1)
         try:
             res = jobspace.add_worktree(store, job, repo, branch=branch, base=base, low_disk_ok=low_disk_ok,
-                                        user_approved=yes)
+                                        user_approved=yes, session=_job_session())
         except gitops.Blocked as exc:
             blocked = exc.to_dict()
             if exc.level == "ask":
@@ -4475,7 +4741,7 @@ def job_worktree_rebind(
 
         def pr_client():
             nonlocal svc
-            ws = store.get_workspace(store.workspace_id)
+            ws = local_ops.current_workspace(store)
             if ws is None or ws.provider != "jira" or not ws.prs_enabled:
                 return None
             if svc is None:
@@ -4509,11 +4775,11 @@ def job_resource(
     from ..core import jobspace
 
     with _store() as store:
-        if store.get_job(job_id) is None:
+        if local_ops.get_job(store, job_id) is None:
             err.print(f"[red]Работа #{job_id} не найдена.[/red]")
             raise typer.Exit(code=1)
         try:
-            jobspace.register_resource(store, job_id, kind, ref, relation=relation)
+            jobspace.register_resource(store, job_id, kind, ref, relation=relation, session=_job_session())
         except jobspace.JobSpaceError as exc:
             err.print(str(exc), markup=False)
             raise typer.Exit(code=1) from exc
@@ -4525,6 +4791,12 @@ def job_reconcile_cmd(
     job_id: int = typer.Argument(..., help="ID работы."),
     resource_ids: list[int] = typer.Option(..., "--resource-id", help="Точные ID записей; можно повторять."),
     apply: bool = typer.Option(False, "--apply", help="Снять записи только после успешной сверки."),
+    preview_token: str = typer.Option("", "--preview-token", help="Точный токен согласованного превью."),
+    owner: bool = typer.Option(False, "--owner", help="Разовая сверка одной записи в отдельном терминале владельца."),
+    finish_attempt: str = typer.Option("", "--finish-attempt", help="Завершить прерванную попытку по её ID."),
+    detach: bool = typer.Option(False, "--detach", help="Только отсоединить подключённый ресурс."),
+    confirm_owned: bool = typer.Option(False, "--confirm-owned", help="Разово подтвердить принадлежность старой записи."),
+    verify_host: bool = typer.Option(False, "--verify-host", help="Повторно проверить прежний daemon при смене сокета."),
 ) -> None:
     """Сверить записи после внешней уборки. Без --apply только предпросмотр; ничего не удаляет с диска."""
     from ..core import resource_inventory
@@ -4533,8 +4805,20 @@ def job_reconcile_cmd(
     try:
         if not _WORKSPACE_ARG:
             raise JobSpaceError('Укажите контур явно через --workspace')
-        with _store() as store:
-            _emit_json(resource_inventory.reconcile(store, job_id, resource_ids, apply=apply))
+        if owner and not _owner_terminal():
+            raise JobSpaceError("Нужен отдельный терминал владельца")
+        options = dict(owner=owner, finish_attempt=finish_attempt, detach=detach,
+                       confirm_owned=confirm_owned, verify_host=verify_host)
+        with (_store() if apply else _read_store()) as store:
+            if owner and apply:
+                proposal = resource_inventory.reconcile(store, job_id, resource_ids, **options)
+                if not proposal["can_apply"] or proposal["preview_token"] != preview_token:
+                    raise JobSpaceError(proposal["reason"] or "Повторите превью и сверку снимка")
+                typer.echo(json.dumps(proposal["planned"], ensure_ascii=False), err=True)
+                typer.confirm(f"{_WORKSPACE_ARG} · работа #{job_id}. Все исполнители остановлены. "
+                              "Подтвердить только показанное изменение реестра?", abort=True, err=True)
+            _emit_json(resource_inventory.reconcile(store, job_id, resource_ids, apply=apply,
+                                                     preview_token=preview_token, **options))
     except JobSpaceError as exc:
         err.print(str(exc), markup=False)
         raise typer.Exit(code=1) from exc
@@ -4548,8 +4832,8 @@ def job_resources_cmd(
     """Что создала работа и ещё не убрано (плюс метка для docker)."""
     from ..core import resource_inventory
 
-    with _store() as store:
-        job = store.get_job(job_id)
+    with _read_store() as store:
+        job = local_ops.get_job(store, job_id)
         if job is None:
             err.print(f"[red]Работа #{job_id} не найдена[/red]")
             raise typer.Exit(code=1)
@@ -4577,11 +4861,11 @@ def job_ports(
     from ..core import jobspace
 
     with _store() as store:
-        if store.get_job(job_id) is None:
+        if local_ops.get_job(store, job_id) is None:
             err.print(f"[red]Работа #{job_id} не найдена.[/red]")
             raise typer.Exit(code=1)
         try:
-            ports = jobspace.allocate_ports(store, job_id, names)
+            ports = jobspace.allocate_ports(store, job_id, names, session=_job_session())
         except jobspace.JobSpaceError as exc:
             err.print(f"[red]{exc}[/red]")
             raise typer.Exit(code=1)
@@ -4590,49 +4874,6 @@ def job_ports(
         return
     for name, port in ports.items():
         console.print(f"{name}: {port}")
-
-
-@job_app.command("push")
-def job_push(job_id: int = typer.Argument(...), repo: str = typer.Option("", "--repo", help="Какая копия, если их несколько."),
-             yes: bool = typer.Option(False, "--yes", "-y", help="Без подтверждения.")) -> None:
-    """Запушить ветку рабочей копии работы: только своя ветка, без force, под политикой git."""
-    import sys
-
-    from ..core import gitops, gitpolicy, jobspace
-
-    with _store() as store:
-        job = store.get_job(job_id)
-        if job is None:
-            err.print(f"[red]Работа #{job_id} не найдена[/red]")
-            raise typer.Exit(code=1)
-        try:
-            plan = jobspace.push_worktree(store, job, repo, dry_run=True)
-            if not plan["commits"]:
-                console.print(f"{plan['branch']}: пушить нечего.")
-                return
-            console.print(f"{plan['branch']}" + (" (новая на origin)" if plan["new_branch"] else "")
-                          + f" ← {len(plan['commits'])} коммит(ов):", highlight=False)
-            for c in plan["commits"]:
-                console.print(f"  {c}", highlight=False)
-            if not yes and not typer.confirm("Пушим?"):
-                raise typer.Exit(code=1)
-            try:
-                res = jobspace.push_worktree(store, job, repo, user_approved=True)
-            except gitops.Blocked as b:
-                # допуск выдаёт только человек за терминалом: у агента в Bash нет TTY (и хук режет)
-                if b.level != "grant" or not b.grant_id or not sys.stdin.isatty():
-                    raise
-                if not typer.confirm(f"{b.reason}\nВыдать допуск на этот пуш?"):
-                    raise typer.Exit(code=1)
-                gitpolicy.answer_grant(store, b.grant_id, allow=True, via="cli")
-                res = jobspace.push_worktree(store, job, repo, user_approved=True)
-        except gitops.Blocked as b:
-            err.print(f"[red]{b.reason}[/red]\n{b.ask_user}", highlight=False)
-            raise typer.Exit(code=1)
-        except (jobspace.JobSpaceError, gitpolicy.PolicyError) as exc:
-            err.print(f"[red]{exc}[/red]")
-            raise typer.Exit(code=1)
-    console.print(f"Запушено: {res['branch']}, {len(res['commits'])} коммит(ов).")
 
 
 def _local_report_command(action, job_id: int, *args) -> None:
@@ -4645,7 +4886,7 @@ def _local_report_command(action, job_id: int, *args) -> None:
         raise typer.Exit(code=1)
     try:
         with _store() as store:
-            if store.get_workspace(store.workspace_id).slug != _WORKSPACE_ARG:
+            if local_ops.current_workspace(store).slug != _WORKSPACE_ARG:
                 raise jobspace.JobSpaceError("Укажите точный slug в --workspace")
             session = os.environ.get("JWU_SESSION_NAME", "").strip()
             report = action(store, job_id, session, *args)
@@ -4685,23 +4926,26 @@ def job_report_ready(
 @app.command("disk")
 def disk_cmd(
     path: Optional[str] = typer.Argument(None, help="Где проверять (по умолчанию — папка рабочих копий)."),
+    details: bool = typer.Option(False, "--details", help="Измерить копии, БД, WAL, бэкапы, логи, патчи, Graphify и вложения."),
     min_gb: Optional[float] = typer.Option(None, "--min", help="Задать мягкий порог свободного места, ГБ: ниже — "
                                            "копия только с разрешения (настройка воркспейса)."),
     hard_gb: Optional[float] = typer.Option(None, "--hard", help="Задать жёсткий порог, ГБ: ниже — отказ всегда."),
     as_json: bool = typer.Option(False, "--json", help="Вывести JSON."),
 ) -> None:
     """Свободное место: диск, docker и неубранное у закрытых работ. Код 3 — места мало."""
-    from ..core import jobspace
+    from ..core import disk_usage, jobspace
 
-    with _store() as store:
-        ws_id = store.workspace_id
+    changing = min_gb is not None or hard_gb is not None
+    with _store() if changing else _read_store() as store:
+        ws_id = local_ops.workspace_id(store)
         if min_gb is not None:
             jobspace.set_min_free_gb(store, ws_id, min_gb)
         if hard_gb is not None:
             jobspace.set_hard_min_free_gb(store, ws_id, hard_gb)
         report = jobspace.check_space(store, ws_id, path)
+        usage = disk_usage.breakdown(store) if details else None
     if as_json:
-        _emit_json(report.to_dict())
+        _emit_json({**report.to_dict(), **({"usage": usage} if usage else {})})
     else:
         color = "green" if report.ok else "red"
         console.print(f"[{color}]Диск {report.path}:[/{color}] {report.summary()}")
@@ -4710,6 +4954,30 @@ def disk_cmd(
         jobs = sorted({r["job_id"] for r in report.leftovers})
         if jobs:
             console.print(f"[yellow]Сохранённые ресурсы закрытых работ:[/yellow] {', '.join(f'#{j}' for j in jobs)}")
+        if usage:
+            console.print(f"{usage['workspace']}: копии и отчёты {_size_human(usage['job_bytes'])}, "
+                          f"из них у закрытых работ {_size_human(usage['closed_job_bytes'])}")
+            for item in usage["jobs"]:
+                console.print(f"  №{item['job_id']} {item['status']}: {_size_human(item['bytes'])}, "
+                              f"не измерено ресурсов: {len(item['unmeasured'])}")
+            for kind, data in usage["snapshots"].items():
+                console.print(f"  {kind}: {_size_human(data['payload_bytes'])}, по сроку можно убрать "
+                              f"{data['eligible_rows']} строк ({_size_human(data['eligible_payload_bytes'])})")
+            for kind, label in (("database_bytes", "База"), ("backup_bytes", "Резервные копии"),
+                                ("reusable_db_bytes", "Свободно внутри базы")):
+                size = usage["installation"][kind]
+                console.print(f"  {label}: {_size_human(size) if size is not None else 'не измерено'}")
+            installation = usage["installation"]
+            console.print("  Общие данные, выделено на диске (включая БД и копии выше):")
+            for kind, size in sorted(installation["allocated_bytes"].items()):
+                console.print(f"    {kind}: {_size_human(size)}")
+            old = installation["legacy_patches"]
+            if old["count"]:
+                console.print(f"  Патчи без привязки: {old['count']}, возраст {old['newest_days']}–"
+                              f"{old['oldest_days']} дн. Только отчёт.")
+            if installation["unmeasured"]:
+                console.print("  Неполный замер: " + ", ".join(installation["unmeasured"]))
+            console.print(usage["note"])
     if not report.ok:
         raise typer.Exit(code=3)
 
@@ -4720,6 +4988,8 @@ EDITABLE_SETTINGS = {
     "builds.not_tests": "какие сборки не тесты (ИИ-ревью, боты): маски ключа или имени через запятую — "
                         "видны, но не красят PR и не считаются сборкой (по умолчанию — все тесты)",
     "todo.review.check_key": "ключ CI-проверки нейроревью для доски; без настройки доска не ждёт её результата",
+    "todo.groups": "группы Dashboard и jwu-todo (JSON-массив групп с name и rules)",
+    "todo.statuses.qa_failed": "статусы возврата с QA через запятую",
     "todo.build.required": "где без зелёной сборки на последнем коммите PR не двигать: репозитории "
                            "через запятую, * — все, - — нигде (по умолчанию — где CI присылает сборки)",
 }
@@ -4731,10 +5001,10 @@ def workspace_setting(key: Optional[str] = typer.Argument(None, help="Имя н�
                       unset: bool = typer.Option(False, "--unset", help="Вернуть значение по умолчанию.")) -> None:
     """Настройки потока работы воркспейса: кругов ревью, защищённые ветки."""
     with _store() as store:
-        current = store.workspace_settings(store.workspace_id)
+        current = local_ops.settings(store)
         if key is None:
             for k, about in EDITABLE_SETTINGS.items():
-                console.print(f"[b]{k}[/b] = {current.get(k) or '—'}  [dim]{about}[/dim]", highlight=False)
+                console.print(f"[b]{k}[/b] = {escape(current.get(k) or '—')}  [dim]{about}[/dim]", highlight=False)
             return
         if key not in EDITABLE_SETTINGS:
             err.print(f"[red]Не знаю настройку {key}.[/red] Можно: {', '.join(EDITABLE_SETTINGS)}")
@@ -4742,137 +5012,23 @@ def workspace_setting(key: Optional[str] = typer.Argument(None, help="Имя н�
         if key == "job.review.max_iterations" and value is not None and not (value.isdigit() and int(value) > 0):
             err.print("[red]Нужно целое число больше нуля[/red]")
             raise typer.Exit(code=2)
+        if key == "todo.groups" and not unset and value is not None:
+            from ..core import board_groups
+            try:
+                value = json.dumps(board_groups.validate(json.loads(value)), ensure_ascii=False)
+            except ValueError as exc:
+                raise typer.BadParameter(str(exc)) from exc
         if unset:
-            store.delete_workspace_settings(store.workspace_id, [key])
+            local_ops.clear_settings(store, [key])
         elif value is not None:
-            store.set_workspace_settings(store.workspace_id, {key: value.strip()})
-        now = store.workspace_settings(store.workspace_id).get(key)
-    console.print(f"{key} = {now or '— (по умолчанию)'}", highlight=False)
+            local_ops.update_settings(store, {key: value.strip()})
+        now = local_ops.settings(store).get(key)
+    console.print(f"{key} = {now or '— (по умолчанию)'}", highlight=False, markup=False)
 
 
 _SWEEP_TITLES = {"closed_jobs": "Неубранное у закрытых работ", "orphan_docker": "Docker без живой работы",
                  "orphan_worktrees": "Рабочие копии без живой работы", "temp": "Старые скачанные вложения (только отчёт)",
-                 "dead_sessions": "Замолчавшие сессии", "dead_workers": "Упавшие воркеры"}
-
-
-# --------------------------------------------------------------------------- #
-# Воркеры оркестратора
-# --------------------------------------------------------------------------- #
-
-
-def _worker_err(exc: Exception) -> None:
-    err.print(f"[red]{exc}[/red]", highlight=False)
-    raise typer.Exit(code=1)
-
-
-@worker_app.command("orchestrator")
-def worker_orchestrator(name: str = typer.Option("", "--name", help="Имя этой сессии для сообщений (из ListAgents)."),
-                        session: str = typer.Option("", "--session", help="id сессии; по умолчанию CLAUDE_CODE_SESSION_ID."),
-                        off: bool = typer.Option(False, "--off", help="Снять роль оркестратора (воркеры не трогаются).")) -> None:
-    """Сделать текущую сессию Claude оркестратором: её строка статуса покажет воркеров."""
-    from ..core import workers
-
-    if off:
-        with _store() as store:
-            was = workers.clear_orchestrator(store)
-        console.print(f"Оркестратор снят: {was.get('name') or was.get('session_id') or 'его и не было'}", highlight=False)
-        return
-    with _store() as store:
-        try:
-            info = workers.set_orchestrator(store, session or os.environ.get("CLAUDE_CODE_SESSION_ID", ""),
-                                            name, str(Path.cwd()))
-        except workers.WorkerError as exc:
-            _worker_err(exc)
-    console.print(f"Оркестратор: {info['name'] or info['session_id']}", highlight=False)
-
-
-@worker_app.command("start")
-def worker_start(name: str = typer.Argument(..., help="Имя по делу: «PROJ-1 · выгрузка», «Сборки · PR 12–14»."),
-                 task_file: Optional[Path] = typer.Option(None, "--task-file", help="Файл с заданием (иначе --task)."),
-                 task: str = typer.Option("", "--task", help="Задание текстом."),
-                 cwd: Optional[Path] = typer.Option(None, "--cwd", help="Папка, где работать (по умолчанию текущая)."),
-                 job: list[int] = typer.Option([], "--job", help="Работы воркера (можно несколько)."),
-                 permission_mode: str = typer.Option("", "--permission-mode", help="Режим прав сессии (по умолчанию — из настроек Claude)."),
-                 json_out: bool = typer.Option(False, "--json")) -> None:
-    """Поднять воркер: фоновая сессия Claude с Remote Control под этим именем и со стартовым заданием."""
-    from ..core import workers
-
-    text = task_file.read_text() if task_file else task
-    with _store() as store:
-        ws = _resolve_workspace(store)
-        try:
-            info = workers.start(store, name, text, cwd=str(cwd or Path.cwd()), jobs=job,
-                                 workspace=ws.slug, permission_mode=permission_mode)
-            for job_id in job:
-                store.add_job_record(job_id, f"Задание воркеру «{info['name']}»:\n{text.strip()}", kind="brief")
-            info["url"] = workers.wait_url(store, info["name"])
-        except workers.WorkerError as exc:
-            _worker_err(exc)
-    if json_out:
-        _emit_json(info)
-        return
-    console.print(f"Воркер «{info['name']}» запущен" + (f" → {info['url']}" if info["url"] else " (ссылка ещё не готова — jwu worker list)"),
-                  highlight=False)
-
-
-@worker_app.command("list")
-def worker_list(json_out: bool = typer.Option(False, "--json")) -> None:
-    """Воркеры и их состояние: сначала те, кто ждёт тебя, и упавшие."""
-    from ..core import workers
-
-    with _store() as store:
-        items = workers.list_workers(store)
-    if json_out:
-        _emit_json({"workers": items, "summary": workers.summary(items)})
-        return
-    if not items:
-        console.print("Воркеров нет.")
-        return
-    for w in items:
-        jobs = " ".join(f"#{j}" for j in w.get("jobs", []))
-        console.print(f"{w['icon']} [b]{w['name']}[/b]  {w['state_text']}" + (f" · {w['note']}" if w.get("note") else "")
-                      + (f"  [dim]{w['ago']}[/dim]" if w.get("ago") else ""), highlight=False)
-        if jobs or w.get("url"):
-            console.print(f"   {jobs}  {w.get('url', '')}".rstrip(), highlight=False)
-
-
-@worker_app.command("report")
-def worker_report(state: str = typer.Argument(..., help="working | waiting | stuck | done"),
-                  note: str = typer.Option("", "--note", "-n", help="Что сейчас, одна строка."),
-                  name: str = typer.Option("", "--name", help="Имя воркера; по умолчанию JWU_SESSION_NAME."),
-                  job: list[int] = typer.Option([], "--job", help="Добавить работу к своим.")) -> None:
-    """Отчёт воркера о себе — его видят оркестратор и строка статуса."""
-    from ..core import workers
-
-    who = name or os.environ.get("JWU_SESSION_NAME", "")
-    if not who:
-        _worker_err(workers.WorkerError("Не знаю, какой это воркер: нет JWU_SESSION_NAME — передай --name."))
-    with _store() as store:
-        try:
-            info = workers.report(store, who, state, note, jobs=job)
-        except workers.WorkerError as exc:
-            _worker_err(exc)
-    console.print(f"{workers.ICONS[info['state']]} {info['name']}: {workers.STATES[info['state']]}"
-                  + (f" · {info['note']}" if info["note"] else ""), highlight=False)
-
-
-@worker_app.command("stop")
-def worker_stop(name: str = typer.Argument(...),
-                force: bool = typer.Option(False, "--force", help="Остановить и с открытыми работами (уйдут в паузу)."),
-                yes: bool = typer.Option(False, "--yes", "-y")) -> None:
-    """Остановить воркер. С открытыми работами — только с --force."""
-    from ..core import workers
-
-    if not yes and not typer.confirm(f"Остановить воркер «{name}»?"):
-        raise typer.Exit(code=1)
-    with _store() as store:
-        try:
-            res = workers.stop(store, name, force=force)
-        except workers.WorkerError as exc:
-            _worker_err(exc)
-    paused = res["paused_jobs"]
-    console.print(f"Воркер «{name}» остановлен" + (f"; на паузе: {', '.join(f'#{j}' for j in paused)}" if paused else ""),
-                  highlight=False)
+                 "dead_workers": "Упавшие воркеры"}
 
 
 # --------------------------------------------------------------------------- #
@@ -4887,8 +5043,26 @@ git_repo_app = typer.Typer(help="Репозитории в политике: н�
 git_app.add_typer(git_repo_app, name="repo")
 git_rule_app = typer.Typer(help="Правила политики: по веткам, префиксам задач, месту (копия работы / основная папка).")
 git_app.add_typer(git_rule_app, name="rule")
-git_hook_app = typer.Typer(help="Хук Claude Code: пишущий git из Bash — только через jwu_git_*.")
+git_hook_app = typer.Typer(help="Хук Claude Code: для команд Git используйте jwu_git.")
 git_app.add_typer(git_hook_app, name="hook")
+
+@git_app.command("patches")
+def git_patches(
+    preview_token: str = typer.Option("", "--preview-token"),
+    yes: bool = typer.Option(False, "--yes", help="Удалить только согласованный список из превью."),
+) -> None:
+    """Показать просроченные патчи выбранного workspace. Старые без привязки исключены."""
+    from ..core.gitops import patch_cleanup
+
+    if not _WORKSPACE_ARG or yes != bool(preview_token):
+        raise typer.BadParameter("Укажите --workspace; для удаления нужны --yes и --preview-token вместе")
+    try:
+        with local_ops.scoped_workspace(db_path(), _WORKSPACE_ARG, write=yes) as (store, _):
+            _emit_json(patch_cleanup(store, preview_token=preview_token, user_approved=yes))
+    except (OSError, ValueError) as exc:
+        err.print(str(exc), markup=False)
+        raise typer.Exit(1) from exc
+
 
 @git_app.command("commit-push")
 def git_commit_push(
@@ -4908,14 +5082,14 @@ def git_commit_push(
     from ..core import commitpush
 
     root = ctx.find_root()
-    if root.get_parameter_source("workspace") != click.core.ParameterSource.COMMANDLINE:
-        raise click.UsageError("Нужен явный -W <slug> перед git.", ctx)
+    if not explicit_workspace(root):
+        raise UsageError("Нужен явный -W <slug> перед git.", ctx)
     req = commitpush.Request(root.params["workspace"], job_id, path, tuple(files), message, pr_id, pr_project, pr_repo)
     try:
         result = commitpush.run(req, dry_run=not apply, expected_plan=expected_plan,
                                 approval="commit_and_push" if approve_both else "")
     except (ConfigError, BitbucketError, ValueError) as exc:
-        raise click.ClickException(str(exc)) from None
+        raise ClickException(str(exc)) from None
     _emit_json(result)
     if not result["ok"]:
         raise typer.Exit(code=1)
@@ -4937,14 +5111,14 @@ def git_local_merge(
     """Влить одну локальную ветку в другую без переключения, fetch и push. Ответ — JSON."""
     root = ctx.find_root()
     workspace = root.params.get("workspace")
-    if root.get_parameter_source("workspace") != click.core.ParameterSource.COMMANDLINE or not (
+    if not explicit_workspace(root) or not (
         workspace and workspace.strip()
     ):
-        raise click.UsageError("Перед git явно укажите --workspace <slug или id>.", ctx)
+        raise UsageError("Перед git явно укажите --workspace <slug или id>.", ctx)
     if not path.strip() or not Path(path).is_absolute() or not source.strip() or not target.strip():
-        raise click.UsageError("Нужны абсолютный --path и непустые --source и --target.", ctx)
+        raise UsageError("Нужны абсолютный --path и непустые --source и --target.", ctx)
     if apply and not (expected_source.strip() and expected_target.strip() and expected_plan.strip()):
-        raise click.UsageError("Для --apply нужны --expected-source, --expected-target и --expected-plan из превью.", ctx)
+        raise UsageError("Для --apply нужны --expected-source, --expected-target и --expected-plan из превью.", ctx)
 
     from ..core import gitops, localmerge
 
@@ -4954,9 +5128,9 @@ def git_local_merge(
             raise ValueError("--resolutions: нужен JSON-объект с путями и итоговым текстом")
         db = db_path()
         ensure_db_available(db)
-        with Store(db) as store:
+        with local_ops.open_database(db) as store:
             ws = workspaces.resolve_workspace(store, explicit=workspace)
-            store.use_workspace(ws.id)
+            local_ops.select_workspace(store, ws.id)
             try:
                 result = localmerge.local_merge(
                     store, path, source, target, dry_run=not apply,
@@ -5004,7 +5178,7 @@ def git_policy_show(as_toml: bool = typer.Option(False, "--toml", help="В ви�
     from ..core import gitpolicy as gp
 
     with _store() as store:
-        known = gp.has_policy(store, store.workspace_id)
+        known = gp.has_policy(store, local_ops.workspace_id(store))
         pol = gp.load(store)
     if as_toml:
         typer.echo(gp.to_toml(pol))
@@ -5015,6 +5189,8 @@ def git_policy_show(as_toml: bool = typer.Option(False, "--toml", help="В ви�
     console.print("Операции: " + ", ".join(f"{op} {_level(lv)}" for op, lv in pol.ops.items()))
     if "local_merge" not in pol.ops:
         console.print("Без явной настройки local_merge наследует sync для целевой ветки.")
+    if "add" not in pol.ops:
+        console.print("Без явной настройки add наследует commit для той же ветки и копии.")
 
     def rules(title: str, items) -> None:
         for i, r in enumerate(items, 1):
@@ -5038,7 +5214,7 @@ def git_policy_init(discover: bool = typer.Option(True, "--discover/--no-discove
     from ..core import gitpolicy as gp
 
     with _store() as store:
-        was = gp.has_policy(store, store.workspace_id)
+        was = gp.has_policy(store, local_ops.workspace_id(store))
         gp.ensure(store)
         added = gp.discover(store) if discover else []
     console.print(("Политика уже была." if was else "Политика записана (встроенные значения).")
@@ -5104,6 +5280,7 @@ def git_policy_import(path: Path = typer.Argument(..., help="TOML-файл по�
 def git_policy_check(op: str = typer.Argument(..., help="Операция: " + ", ".join(GIT_POLICY_OPS)),
                      branch: str = typer.Option("", "--branch", "-b", help="Ветка (по умолчанию — текущая в папке)."),
                      repo: str = typer.Option("", "--repo", "-r", help="project/repo (по умолчанию — из папки)."),
+                     server: str = typer.Option("", "--server", help="Сервер назначения для правил отправки."),
                      where: str = typer.Option("", "--where", help="job | main (по умолчанию — по папке)."),
                      path: str = typer.Option(".", "--path", help="Папка репозитория.")) -> None:
     """Какой уровень у операции и каким правилом решено."""
@@ -5116,12 +5293,10 @@ def git_policy_check(op: str = typer.Argument(..., help="Операция: " + "
         branch = branch or info.get("branch", "")
         where = where or (gp.where_of(store, info["root"]) if info.get("root") else "any")
         try:
-            d = gp.decide(pol, op, remote=repo, branch=branch, where=where)
+            d = gp.decide(pol, op, remote=repo, branch=branch, where=where, server=server)
         except gp.PolicyError as exc:
             _policy_fail(exc)
     console.print(f"{op} → {repo or '?'}:{branch or '?'} ({where}): {_level(d.level)} — {d.rule}", highlight=False)
-    if repo and not pol.repo(repo):
-        console.print(f"[dim]{repo} в политике не описан — действуют правила воркспейса.[/dim]")
 
 
 @git_repo_app.command("list")
@@ -5262,6 +5437,64 @@ def git_rule_move(number: int = typer.Argument(...), to: int = typer.Argument(..
     console.print("Порядок сохранён.")
 
 
+def _owner_terminal() -> bool:
+    markers = ("OPENCODE_SESSION_ID", "OPENCODE", "CLAUDE_CODE_SESSION_ID", "CLAUDECODE",
+               "CODEX_THREAD_ID", "CODEX_SANDBOX", "JWU_WORKER", "JWU_MCP_SHARED", "CI")
+    return (sys.stdin.isatty() and sys.stdout.isatty()
+            and not any(os.environ.get(key) for key in markers))
+
+
+def _answer_git_request(store, request, *, deny):
+    from ..core import gitpolicy as gp
+
+    if not _owner_terminal():
+        raise gp.PolicyError("Нужен отдельный терминал владельца")
+    row = gp._grant_row(store, request)
+    current = gp.load(store)
+    state = gp.grant_status(store, request)
+    if state["status"] != "pending" or "cli" not in current.grant_via:
+        raise gp.PolicyError(f"Запрос #{request} недоступен для ответа через CLI: {state['status']}")
+    snapshot = gp.grant_snapshot(row, current)
+    ws = local_ops.current_workspace(store)
+    if not ws or ws.archived:
+        raise gp.PolicyError("Нет активного воркспейса")
+    _emit_json({"workspace": ws.slug, "request": request, "op": row["op"], "remote": row["remote"],
+                "branch": row["branch"], "head": row["head_sha"], "detail": row["detail"],
+                "job": row["job_id"], "grant_seconds": current.grant_ttl, "expires_in": state["expires_in"]})
+    if not typer.confirm("Отказать?" if deny else "Выдать разовый допуск на показанный запрос?", default=False):
+        raise typer.Exit(code=1)
+    return gp.answer_grant(store, request, allow=not deny, via="cli", expected_snapshot=snapshot)
+
+
+@git_app.command("grant-route")
+def git_grant_route(ctx: typer.Context,
+                    target: Optional[str] = typer.Option(None, "--via", help="Воркспейс основного Telegram-бота"),
+                    disable: bool = typer.Option(False, "--disable", help="Отключить Telegram для допусков")) -> None:
+    """Только владелец: куда отправлять будущие запросы допуска из явного --workspace."""
+    from ..core import gitgrant, gitpolicy as gp
+
+    if not _owner_terminal():
+        err.print("Нужен отдельный терминал владельца")
+        raise typer.Exit(code=1)
+    root = ctx.find_root()
+    if not explicit_workspace(root) or bool(target) == disable:
+        raise typer.BadParameter("Укажите --workspace и ровно один вариант: --via SLUG или --disable")
+
+    def confirm(preview):
+        _emit_json(preview)
+        return typer.confirm("Отключить отправку допусков и прежние кнопки?" if disable else
+                             "Проверили ID бота и личного чата? Направлять сюда только новые запросы допуска "
+                             "и отключить прежние кнопки?", default=False)
+
+    try:
+        with _open_store() as store:
+            gitgrant.configure_route(store, root.params["workspace"], target or "", confirm=confirm)
+    except gp.PolicyError as exc:
+        err.print(str(exc))
+        raise typer.Exit(code=1)
+    typer.echo("Маршрут допусков обновлён.")
+
+
 @git_app.command("grant")
 def git_grant(request: Optional[int] = typer.Argument(None, help="Номер запроса допуска (из ответа агенту или "
                                                                  "jwu git grants)."),
@@ -5270,19 +5503,19 @@ def git_grant(request: Optional[int] = typer.Argument(None, help="Номер з�
               branch: str = typer.Option("", "--branch", "-b", help="Без запроса: ветка."),
               op: str = typer.Option("push", "--op", help="Без запроса: операция.")) -> None:
     """Выдать допуск на git-операцию уровня grant (только ты, в своём терминале)."""
-    import sys
-
     from ..core import gitpolicy as gp
 
-    if not sys.stdin.isatty():
-        err.print("[red]Допуск выдаётся только из терминала пользователя.[/red]")
+    if not _owner_terminal():
+        err.print("[red]Допуск выдаётся только из отдельного терминала владельца.[/red]")
         raise typer.Exit(code=2)
     with _store() as store:
         try:
             if request is not None:
-                row = gp.answer_grant(store, request, allow=not deny, via="cli")
+                row = _answer_git_request(store, request, deny=deny)
             elif repo and branch:
-                if not typer.confirm(f"Допуск: {op} → {repo}:{branch}?"):
+                if deny:
+                    raise gp.PolicyError("Для отказа укажите номер запроса")
+                if not typer.confirm(f"Допуск заранее без привязки к HEAD: {op} → {repo}:{branch}?", default=False):
                     raise typer.Exit(code=1)
                 row = gp.grant_direct(store, remote=repo.lower(), branch=branch, op=op, via="cli")
             else:
@@ -5290,11 +5523,7 @@ def git_grant(request: Optional[int] = typer.Argument(None, help="Номер з�
                 if len(pending) != 1:
                     raise gp.PolicyError("Укажи номер запроса (jwu git grants) или --repo и --branch"
                                          if pending else "Запросов нет — укажи --repo и --branch")
-                row = pending[0]
-                if not typer.confirm(f"#{row['id']}: {row['op']} → {row['remote']}:{row['branch']} "
-                                     f"({row['detail']}). Разрешить?"):
-                    raise typer.Exit(code=1)
-                row = gp.answer_grant(store, row["id"], allow=True, via="cli")
+                row = _answer_git_request(store, pending[0]["id"], deny=deny)
         except gp.PolicyError as exc:
             _policy_fail(exc)
     if row["status"] == "granted":
@@ -5355,20 +5584,43 @@ def git_hook_status() -> None:
     console.print("хук git-guard стоит" if gitguard.installed() else "хука git-guard нет — jwu git hook install")
 
 
+@job_app.command("compose-review")
+def job_compose_review(
+    job_id: int = typer.Argument(...),
+    container_id: str = typer.Option(..., "--container-id"),
+    volume: str = typer.Option(..., "--volume"),
+    preview_token: str = typer.Option(..., "--preview-token"),
+) -> None:
+    """Терминал владельца: повторно сверить пару из compose_data.proposals без удаления."""
+    from ..core import compose_inventory
+
+    if not _WORKSPACE_ARG or not _owner_terminal():
+        raise typer.BadParameter("Нужны --workspace и отдельный терминал владельца")
+    with _read_store() as store:
+        _emit_json(compose_inventory.verify(store, job_id, container_id, volume, preview_token))
+
+
 @app.command("sweep")
 def sweep_cmd(only: Optional[str] = typer.Option(None, "--only", help="Группы через запятую: " + ", ".join(_SWEEP_TITLES)),
-              yes: bool = typer.Option(False, "--yes", "-y", help="Убрать без подтверждения."),
+              yes: bool = typer.Option(False, "--yes", "-y", hidden=True),
               force: bool = typer.Option(False, "--force", hidden=True),
               json_out: bool = typer.Option(False, "--json", help="Только показать, JSON.")) -> None:
     """Глобальная инвентаризация. Ресурсы, копии и временные каталоги — только отчёт."""
     from ..core import sweep
 
-    with _store() as store:
+    if force or yes:
+        raise typer.BadParameter("Sweep — только отчёт. Уборка требует отдельного превью.")
+    with _read_store() as store:
         plan = sweep.scan(store)
         if json_out:
             _emit_json(plan)
             return
         groups = [g.strip() for g in only.split(",")] if only else list(sweep.GROUPS)
+        inventory = plan["docker_inventory"]
+        if not inventory["complete"]:
+            err.print("[yellow]Проверка Docker неполная. Отсутствие ресурсов не подтверждено.[/yellow]")
+            for kind, reason in inventory["errors"].items():
+                typer.echo(f"  {kind}: {reason}", err=True)
         total = 0
         for g in groups:
             items = plan.get(g) or []
@@ -5384,18 +5636,10 @@ def sweep_cmd(only: Optional[str] = typer.Option(None, "--only", help="Груп�
         for k in plan["kept"]:
             console.print(f"[yellow]не трогаю[/yellow] {k.get('path') or '#' + str(k.get('job_id'))}: {k.get('why')}", highlight=False)
         if not total:
-            console.print("Убирать нечего.")
+            if inventory["complete"] and not plan["kept"]:
+                console.print("Убирать нечего.")
             return
-        actionable = any(plan.get(g) for g in groups if g in sweep.GROUPS and g not in sweep.REPORT_ONLY)
-        prompt = "Освободить замолчавшие сессии и воркеров? Каталоги и ресурсы останутся."
-        if actionable and not yes and not typer.confirm(prompt):
-            raise typer.Exit(code=1)
-        res = sweep.apply(store, groups, force=force, plan=plan)
-    for g, items in res["done"].items():
-        if items:
-            console.print(f"убрано · {_SWEEP_TITLES.get(g, g)}: {len(items)}")
-    for e in res["errors"]:
-        err.print(f"[red]{e}[/red]")
+        console.print("Sweep — только отчёт. Для внешнего процесса используйте worker stop, для паузы работы — job status.")
 
 
 @workspace_app.command("jobs-dir")
@@ -5417,13 +5661,22 @@ def workspace_jobs_dir(path: Optional[str] = typer.Argument(None, help="Обща
 def job_show(
     job_id: int = typer.Argument(..., help="ID работы."),
     json_out: bool = typer.Option(False, "--json", help="Вывести JSON."),
+    summary: bool = typer.Option(False, "--summary", help="Результат, проверки, блокеры и продолжение без всего журнала."),
 ) -> None:
     """Показать работу: задача, статус, привязанные PR, все записи по времени."""
-    with _store() as store:
-        job = store.get_job(job_id)
+    with _read_store() as store:
+        job = local_ops.get_job(store, job_id)
+        if summary and job:
+            data = local_ops.resume_card(store, job)
     if job is None:
         err.print(f"[red]Работа #{job_id} не найдена.[/red]")
         raise typer.Exit(code=1)
+    if summary:
+        if json_out:
+            _emit_json(data)
+        else:
+            console.print(data["resume"])
+        return
     if json_out:
         _emit_json(job.model_dump())
         return
@@ -5440,15 +5693,21 @@ def job_show(
         console.print("\n[bold]Записи[/bold]")
         for r in job.records:
             st = f" [{r.status}]" if r.status else ""
+            if r.resolves_id:
+                st += f" · закрывает #{r.resolves_id}"
+            if r.supersedes_id:
+                st += f" · заменяет #{r.supersedes_id}"
+            if r.suite_id:
+                st += f" · {r.suite_id}"
             git = f" [dim]{r.branch}@{r.commit}[/dim]" if (r.branch or r.commit) else ""
             badge = JOB_RECORD_BADGES.get((r.kind or "").lower())
             if badge:
                 label, color = badge
                 console.print(
-                    f"[dim]{fmt_dt(r.ts)}[/dim] [bold {color}]{label}[/bold {color}]{st} "
+                    f"[dim]#{r.id} {fmt_dt(r.ts)}[/dim] [bold {color}]{label}[/bold {color}]{st} "
                     f"[{color}]{r.text}[/{color}]{git}")
             else:
-                console.print(f"[dim]{fmt_dt(r.ts)} · {r.kind}{st}[/dim] {r.text}{git}")
+                console.print(f"[dim]#{r.id} {fmt_dt(r.ts)} · {r.kind}{st}[/dim] {r.text}{git}")
 
 
 @job_app.command("handoff")
@@ -5461,8 +5720,8 @@ def job_handoff(
     json_out: bool = typer.Option(False, "--json", help="Вывести JSON вместо markdown."),
 ) -> None:
     """Самодостаточный промпт для следующей сессии: задача, git, сделано/осталось, PR, правила."""
-    with _store() as store:
-        job = store.get_job(job_id)
+    with (_read_store() if offline and not save else _store()) as store:
+        job = local_ops.get_job(store, job_id)
         if job is None:
             err.print(f"[red]Работа #{job_id} не найдена.[/red]")
             raise typer.Exit(code=1)
@@ -5511,19 +5770,14 @@ def jobs(
 ) -> None:
     """Список работ текущего воркспейса (по задаче / фиче / PR / статусу или за день)."""
     if on:
-        from datetime import date as _date
-
         from ..core import timechain
 
-        day = _date.today().isoformat() if on in ("today", "сегодня") else on
-        try:
-            day = _date.fromisoformat(day).isoformat()
-            zone = timechain.resolve_tz(tz) if tz else None
-        except (ValueError, timechain.ChainError) as exc:
-            err.print(f"[red]{exc}[/red]")
-            raise typer.Exit(code=2)
-        with _store() as store:
-            rows = store.jobs_on(day, zone)
+        with _read_store() as store:
+            try:
+                day, rows = local_ops.jobs_on(store, on, tz)
+            except (ValueError, timechain.ChainError) as exc:
+                err.print(str(exc), markup=False)
+                raise typer.Exit(code=2)
         if json_out:
             _emit_json(rows)
             return
@@ -5536,15 +5790,9 @@ def jobs(
         if not rows:
             console.print(f"[dim]За {day} записей в работах нет.[/dim]")
         return
-    with _store() as store:
-        feature_id = None
-        if feature:
-            row = store.get_feature(feature)
-            if row is None:
-                err.print(f"[red]Фича «{feature}» не найдена.[/red]")
-                raise typer.Exit(code=1)
-            feature_id = row.id
-        items = store.list_jobs(task_key=task, pr_id=pr, status=status, feature_id=feature_id)
+    with _read_store() as store:
+        read = local_ops.jobs if json_out else local_ops.job_briefs
+        items = read(store, task=task, pr=pr, status=status, feature=feature)
     if json_out:
         _emit_json([j.model_dump() for j in items])
     else:
@@ -5581,7 +5829,7 @@ def feature_add(
 ) -> None:
     """Завести локальную фичу — якорь для работ там, где нет Jira."""
     with _store() as store:
-        feature = store.create_feature(title, description=desc, priority=priority)
+        feature = local_ops.create_feature(store, title, description=desc, priority=priority)
     if json_out:
         _emit_json(feature.model_dump())
     else:
@@ -5597,8 +5845,8 @@ def feature_list(
     json_out: bool = typer.Option(False, "--json", help="Вывести JSON."),
 ) -> None:
     """Список локальных фич воркспейса."""
-    with _store() as store:
-        items = store.list_features(status=status)
+    with _read_store() as store:
+        items = local_ops.features(store, status=status)
     if json_out:
         _emit_json([f.model_dump() for f in items])
     else:
@@ -5611,12 +5859,12 @@ def feature_show(
     json_out: bool = typer.Option(False, "--json", help="Вывести JSON."),
 ) -> None:
     """Карточка фичи вместе со связанными работами."""
-    with _store() as store:
-        feature = store.get_feature(ref)
+    with _read_store() as store:
+        feature = local_ops.feature(store, ref)
         if feature is None:
             err.print(f"[red]Фича «{ref}» не найдена.[/red]")
             raise typer.Exit(code=1)
-        linked = store.list_jobs(feature_id=feature.id)
+        linked = local_ops.feature_jobs(store, feature.id)
     if json_out:
         payload = feature.model_dump()
         payload["jobs"] = [j.model_dump() for j in linked]
@@ -5646,11 +5894,11 @@ def feature_status(
 ) -> None:
     """Сменить статус фичи."""
     with _store() as store:
-        feature = store.get_feature(ref)
+        feature = local_ops.feature(store, ref)
         if feature is None:
             err.print(f"[red]Фича «{ref}» не найдена.[/red]")
             raise typer.Exit(code=1)
-        store.update_feature(feature.id, status=status)
+        local_ops.update_feature(store, feature.id, status=status)
     console.print(f"[green]{feature.key}[/green]: {feature.status} → {status}")
 
 
@@ -5663,11 +5911,11 @@ def feature_edit(
 ) -> None:
     """Изменить название / описание / приоритет фичи."""
     with _store() as store:
-        feature = store.get_feature(ref)
+        feature = local_ops.feature(store, ref)
         if feature is None:
             err.print(f"[red]Фича «{ref}» не найдена.[/red]")
             raise typer.Exit(code=1)
-        store.update_feature(feature.id, title=title, description=desc, priority=priority)
+        local_ops.update_feature(store, feature.id, title=title, description=desc, priority=priority)
     console.print(f"[green]{feature.key} обновлена.[/green]")
 
 
@@ -5678,16 +5926,20 @@ def feature_rm(
 ) -> None:
     """Удалить фичу. Работы по ней остаются, но теряют якорь."""
     with _store() as store:
-        feature = store.get_feature(ref)
+        feature = local_ops.feature(store, ref)
         if feature is None:
             err.print(f"[red]Фича «{ref}» не найдена.[/red]")
             raise typer.Exit(code=1)
-        linked = store.list_jobs(feature_id=feature.id)
+        linked = local_ops.feature_jobs(store, feature.id)
         if not yes and not typer.confirm(
             f"Удалить фичу {feature.key}? Работ по ней: {len(linked)}", default=False
         ):
             raise typer.Exit(code=1)
-        store.delete_feature(feature.id)
+        try:
+            local_ops.delete_feature(store, feature.id)
+        except ValueError as exc:
+            err.print(str(exc))
+            raise typer.Exit(code=1) from exc
     console.print(f"[red]{feature.key}[/red] удалена")
 
 
@@ -5771,7 +6023,7 @@ def rule_add(
         _confirm_global_rule("Добавить", {"title": title, "text": body, "kind": kind},
                              yes=yes, json_out=json_out)
     with (_open_store() if global_ else _store()) as store:
-        rule = store.add_rule(title, text=body, kind=kind, tag=tag, global_=global_)
+        rule = local_ops.add_rule(store, title, text=body, kind=kind, tag=tag, global_=global_)
     if json_out:
         _emit_json(rule.model_dump())
         return
@@ -5792,8 +6044,8 @@ def rule_list(
     global_: bool = typer.Option(False, "--global", help="Только правила всей установки."),
 ) -> None:
     """Правила установки и воркспейса."""
-    with (_open_store() if global_ else _store()) as store:
-        items = store.list_rules(kind=kind, tag=tag, include_global=True, global_only=global_)
+    with (local_ops.read_database(db_path()) if global_ else _read_store()) as store:
+        items = local_ops.rules(store, kind=kind, tag=tag, include_global=True, global_only=global_)
     if json_out:
         _emit_json([r.model_dump() for r in items])
         return
@@ -5807,10 +6059,10 @@ def rule_show(
     global_: bool = typer.Option(False, "--global", help="Искать правило установки."),
 ) -> None:
     """Правило целиком, вместе с подробностями."""
-    with (_open_store() if global_ else _store()) as store:
-        rule = store.get_rule(rule_id, global_=global_)
+    with (local_ops.read_database(db_path()) if global_ else _read_store()) as store:
+        rule = local_ops.rule(store, rule_id, global_=global_)
         if not global_ and rule is None:
-            rule = store.get_rule(rule_id, global_=True)
+            rule = local_ops.rule(store, rule_id, global_=True)
     if rule is None:
         err.print(f"[red]Правило #{rule_id} не найдено.[/red]")
         raise typer.Exit(code=1)
@@ -5846,7 +6098,7 @@ def rule_edit(
         raise typer.BadParameter("Правило установки не может иметь тег", param_hint="--tag")
     fields = {"title": title, "kind": kind, "tag": tag, "text": _read_rule_text(text, file)}
     with (_open_store() if global_ else _store()) as store:
-        rule = store.get_rule(rule_id, global_=global_)
+        rule = local_ops.rule(store, rule_id, global_=global_)
         if rule is None:
             err.print(f"[red]Правило #{rule_id} не найдено.[/red]")
             raise typer.Exit(code=1)
@@ -5854,7 +6106,7 @@ def rule_edit(
             preview = rule.model_dump(include={"id", "title", "text", "kind"})
             preview.update({k: v for k, v in fields.items() if v is not None})
             _confirm_global_rule("Изменить", preview, yes=yes)
-        store.update_rule(rule_id, global_=global_, **fields)
+        local_ops.update_rule(store, rule_id, global_=global_, **fields)
     console.print(f"[green]Правило #{rule_id} обновлено.[/green]")
 
 
@@ -5866,7 +6118,7 @@ def rule_rm(
 ) -> None:
     """Удалить правило."""
     with (_open_store() if global_ else _store()) as store:
-        rule = store.get_rule(rule_id, global_=global_)
+        rule = local_ops.rule(store, rule_id, global_=global_)
         if rule is None:
             err.print(f"[red]Правило #{rule_id} не найдено.[/red]")
             raise typer.Exit(code=1)
@@ -5875,7 +6127,7 @@ def rule_rm(
                                  yes=yes)
         elif not yes and not typer.confirm(f"Удалить правило «{rule.title}»?", default=False):
             raise typer.Exit(code=1)
-        store.delete_rule(rule_id, global_=global_)
+        local_ops.delete_rule(store, rule_id, global_=global_)
     console.print(f"[red]Правило #{rule_id}[/red] удалено")
 
 
@@ -5905,7 +6157,7 @@ app.add_typer(ssh_app, name="ssh")
 def _store_and_ws() -> tuple[Store, Workspace]:
     store = _open_store()
     ws = _resolve_workspace(store)
-    store.use_workspace(ws.id)
+    local_ops.select_workspace(store, ws.id)
     return store, ws
 
 
@@ -6093,7 +6345,7 @@ def ssh_config(
     with store:
         path = ssh_mod.write_config(store, ws.id, ws.slug)
         if show:
-            masked = {k: "***" for k, v in store.workspace_secrets(ws.id).items() if k.startswith("ssh.") and v}
+            masked = {k: "***" for k, v in local_ops.configured_slots(store, ws.id).items() if k.startswith("ssh.") and v}
             console.print(ssh_mod.render_config(ssh_mod.list_servers(store, ws.id), masked),
                           markup=False, highlight=False)
     console.print(f"[green]Конфиг[/green] {path}")
@@ -6136,7 +6388,7 @@ def ssh_uninstall() -> None:
     from ..core import ssh as ssh_mod
 
     store, ws = _store_and_ws()
-    store.close()
+    local_ops.close(store)
     try:
         results = ssh_mod.uninstall_mcp(ws.slug, [p.path for p in ws.paths])
     except ssh_mod.SshError as exc:
@@ -6166,12 +6418,12 @@ def voice_show(json_out: bool = typer.Option(False, "--json", help="Вывест
     """Агент голоса, путь к профилю и сводка корпуса."""
     from ..core import voice as voice_mod
 
-    store, ws = _store_and_ws()
-    with store:
+    with _read_store() as store:
+        ws = local_ops.current_workspace(store)
         agent = voice_mod.agent_name(store, ws.id)
-    path = voice_mod.ensure_profile(ws.slug)
-    stats = voice_mod.corpus_stats(ws.slug)
+    path = voice_mod.profile_path(ws.slug)
     analysis = voice_mod.analysis_info(ws.slug)
+    stats = voice_mod.corpus_stats(ws.slug)
     if json_out:
         _emit_json({"agent": agent, "profile": str(path), "corpus": stats, "analysis": analysis})
         return
@@ -6196,10 +6448,9 @@ def voice_agent(
     """Какой субагент пишет тексты от твоего имени в этом воркспейсе (настройка voice.agent)."""
     from ..core import voice as voice_mod
 
-    store, ws = _store_and_ws()
-    with store:
-        current = voice_mod.set_agent(store, ws.id, "" if name == "-" else name) if name else \
-            voice_mod.agent_name(store, ws.id)
+    with _store() if name else _read_store() as store:
+        wid = local_ops.workspace_id(store)
+        current = voice_mod.set_agent(store, wid, "" if name == "-" else name) if name else voice_mod.agent_name(store, wid)
     console.print(f"Агент голоса: [cyan]{current}[/cyan]")
 
 
@@ -6240,7 +6491,9 @@ def voice_examples(
     """Примеры твоих текстов для канала — то, что получит агент голоса."""
     from ..core import voice as voice_mod
 
-    items = voice_mod.examples(_voice_ws().slug, channel, audience=audience, limit=limit)
+    with _read_store() as store:
+        slug = local_ops.current_workspace(store).slug
+        items = voice_mod.examples(slug, channel, audience=audience, limit=limit)
     if json_out:
         _emit_json(items)
         return
@@ -6308,10 +6561,8 @@ def review_queue(
 
     with _service_with_prs() as svc:
         ws = svc.workspace
-        items = svc.prs("review", with_conflicts=False, with_builds=False)
-        result = reviewq.plan(svc.store, ws.id, ws.slug, items, svc.pr_username(),
-                              include_approved=include_approved, include_needs_work=include_needs_work,
-                              ids=pr_ids, repos=repos, client=svc.pr_client)
+        result = reviewq.queue(svc, ws, include_approved=include_approved,
+                               include_needs_work=include_needs_work, ids=pr_ids, repos=repos)
     if json_out:
         _emit_json(result)
         return
@@ -6341,9 +6592,12 @@ def review_agents(
     if reviewer is not None and not repo:
         err.print("[red]--reviewer задаётся вместе с --repo.[/red]")
         raise typer.Exit(code=1)
-    store, ws = _store_and_ws()
-    with store:
-        info = reviewq.set_agents(store, ws.id, repo=repo, reviewer=reviewer, filter_name=filter_name)
+    if reviewer is None and filter_name is None:
+        with _read_store() as store:
+            info = reviewq.agents(store, local_ops.workspace_id(store))
+    else:
+        with _store() as store:
+            info = reviewq.set_agents(store, local_ops.workspace_id(store), repo=repo, reviewer=reviewer, filter_name=filter_name)
     if json_out:
         _emit_json(info)
         return
@@ -6359,20 +6613,27 @@ def review_history(
     project: Optional[str] = typer.Option(None, "--project", help="Проект (по умолчанию из конфига)."),
     repo: Optional[str] = typer.Option(None, "--repo", help="Репозиторий (по умолчанию из конфига)."),
     max_chars: int = typer.Option(5000, "--max-chars", help="Предел выжимки, символов."),
-    offline: bool = typer.Option(False, "--offline", help="Без сети: не читать треды PR."),
+    offline: bool = typer.Option(False, "--offline", help="Только уже импортированная история."),
+    refresh: bool = typer.Option(False, "--refresh", help="Импортировать журнал работ и комментарии PR."),
     json_out: bool = typer.Option(False, "--json", help="Вывести JSON."),
 ) -> None:
     """История ревью PR: отклонено и почему, исправлено (проверить регрессию), открыто."""
     from rich.markdown import Markdown
 
-    from ..core.reviewhist import ReviewError
+    import sqlite3
+    from ..core.reviewhist import ReviewError, cached_history
 
-    with _service_with_prs() as svc:
-        try:
-            out = svc.pr_review_history(project, repo, pr_id, fetch_comments=not offline, max_chars=max_chars)
-        except ReviewError as exc:
-            err.print(f"[red]{exc}[/red]")
-            raise typer.Exit(code=1)
+    if refresh and offline:
+        raise typer.BadParameter("--refresh и --offline несовместимы")
+    try:
+        if refresh:
+            with _service_with_prs() as svc:
+                out = svc.pr_review_history(project, repo, pr_id, fetch_comments=True, max_chars=max_chars)
+        else:
+            out = cached_history(db_path(), _WORKSPACE_ARG, project, repo, pr_id, max_chars)
+    except (ReviewError, workspaces.WorkspaceError, sqlite3.Error, ConfigError) as exc:
+        err.print(str(exc), markup=False)
+        raise typer.Exit(code=1) from exc
     if json_out:
         _emit_json(out)
         return
@@ -6395,7 +6656,7 @@ def review_compare(
     with _service_with_prs() as svc:
         default_project, default_repo = svc.default_pr_ref()
         ref = reviewhist.PRRef(pr_id, project or default_project, repo or default_repo)
-        rows = reviewhist.compare_all(svc.store, ref, local_label)
+        rows = reviewhist.compare_service(svc, ref, local_label)
     if json_out:
         _emit_json(rows)
         return
@@ -6416,8 +6677,7 @@ def review_misses(
 
     from ..core import reviewhist
 
-    store, _ws = _store_and_ws()
-    with store:
+    with _read_store() as store:
         rep = reviewhist.misses(store, days, examples=examples)
     if json_out:
         _emit_json(rep)
@@ -6590,6 +6850,28 @@ def pr_comment_edit(
                       json_out=json_out, done=f"PR #{pr_id}: комментарий #{comment_id} изменён")
 
 
+@app.command("pr-reviewers")
+def pr_reviewers(pr_id: int, project: str = typer.Option(..., "--project"),
+                 repo: str = typer.Option(..., "--repo"), add: list[str] = typer.Option([], "--add"),
+                 remove: list[str] = typer.Option([], "--remove"), expected_plan: str = typer.Option("", "--expected-plan"),
+                 yes: bool = typer.Option(False, "--yes"), json_out: bool = typer.Option(False, "--json")) -> None:
+    """Bitbucket: превью ревьюеров своего PR. Применение: --yes --expected-plan PLAN_ID."""
+    with _service_with_prs() as svc:
+        try:
+            result = svc.pr_reviewers(project, repo, pr_id, add=add, remove=remove, dry_run=not yes,
+                                      expected_plan=expected_plan, user_approved=yes)
+        except (ValueError, BitbucketError) as exc:
+            if json_out:
+                _emit_json({"ok": False, "error": str(exc)})
+            else:
+                err.print(str(exc), markup=False)
+            raise typer.Exit(code=1) from exc
+        if json_out:
+            _emit_json(result)
+        else:
+            console.print(result)
+
+
 @app.command("pr-edit")
 def pr_edit(
     pr_id: int = typer.Argument(..., help="Числовой id своего PR."),
@@ -6672,8 +6954,8 @@ def confluence_setup(
         updates = {k: v for k, v in ((conf_mod.BASE_URL_SETTING, (url or "").rstrip("/")),
                                      (conf_mod.SPACE_SETTING, space or "")) if v}
         if updates:
-            store.set_workspace_settings(ws.id, updates)
-        settings = store.workspace_settings(ws.id)
+            local_ops.update_settings(store, updates, ws.id)
+        settings = local_ops.settings(store, ws.id)
     console.print(f"Confluence: [cyan]{settings.get(conf_mod.BASE_URL_SETTING) or 'не задан'}[/cyan] · "
                   f"пространство: [cyan]{settings.get(conf_mod.SPACE_SETTING) or '—'}[/cyan]")
 
@@ -6750,20 +7032,31 @@ def confluence_update(
     body_file: Optional[str] = typer.Option(None, "--file", "-F", help="Новый текст целиком; «-» — stdin."),
     fmt: str = typer.Option("storage", "--format", click_type=click.Choice(["storage", "wiki"])),
     message: str = typer.Option("", "--message", "-m", help="Комментарий к версии."),
+    expected_version: Optional[int] = typer.Option(None, "--expected-version", min=1,
+                                                  help="Версия из согласованного превью. Обязательна с --yes."),
     yes: bool = typer.Option(False, "--yes", "-y"),
     json_out: bool = typer.Option(False, "--json"),
 ) -> None:
     """Новая версия страницы: заголовок и/или текст (ВНЕШНЯЯ запись; без --yes — превью)."""
+    if yes and expected_version is None:
+        raise typer.BadParameter("С --yes укажите --expected-version из превью")
     body = None if body_file is None else (sys.stdin.read() if body_file == "-" else Path(body_file).read_text(encoding="utf-8"))
     preview = _conf_run(lambda svc: svc.confluence_update(page_id, title=title, body=body, fmt=fmt,
                                                            message=message, dry_run=True), json_out)
+    if expected_version is not None and expected_version != preview["version"]:
+        raise typer.BadParameter("Версия страницы изменилась. Повторите превью.")
+    if json_out and not yes:
+        _emit_json({"ok": False, "reason": "confirm_required", **preview,
+                    "hint": "После согласия повторите с --yes --expected-version из поля version"})
+        return
     _confirm_external(
         f"[bold]«{preview['title_before']}» v{preview['version']} → v{preview['version'] + 1}[/bold]"
         + (f"\nзаголовок → «{preview['title_after']}»" if preview["title_after"] != preview["title_before"] else "")
         + (f"\nтекст: {preview['body_chars_before']} → {preview['body_chars_after']} символов" if preview["body_changed"] else ""),
         yes=yes, json_out=json_out)
     res = _conf_run(lambda svc: svc.confluence_update(page_id, title=title, body=body, fmt=fmt,
-                                                       message=message, dry_run=False), json_out)
+                                                       message=message, dry_run=False,
+                                                       expected_version=preview["version"]), json_out)
     if json_out:
         _emit_json({"ok": True, **res})
     else:
@@ -6886,8 +7179,10 @@ def statusline_preview() -> None:
 
 @app.command("todo")
 def todo_cmd(
-    take_numbers: list[int] = typer.Argument(None, help="Номера из показанного списка — взять в работу этой сессией."),
-    group: Optional[str] = typer.Option(None, "--group", "-g", help="Взять всю группу: simple | fixes | todo | review.",
+    take_numbers: list[int] = typer.Argument(None, help="Необязательные номера только для подписи результата."),
+    keys: list[str] = typer.Option(None, "--key", help="Точный ключ пункта из JSON доски."),
+    revisions: list[str] = typer.Option(None, "--revision", help="revision из JSON доски в порядке ключей."),
+    group: Optional[str] = typer.Option(None, "--group", "-g", help="Проверить раздел выбранных ключей.",
                                         click_type=click.Choice(["simple", "build", "fixes", "demo", "todo", "review"])),
     session: str = typer.Option("", "--session", "-s", help="Имя сессии — видно другим сессиям в «взято»."),
     refresh_opt: Optional[bool] = typer.Option(None, "--refresh/--no-refresh",
@@ -6896,21 +7191,29 @@ def todo_cmd(
 ) -> None:
     """Что делать: конфликты и сборки, правки ревью/QA, несделанные задачи, чужие PR на ревью.
 
-    Из кеша, без сети. С номерами или --group — взять пункты в работу (заводит работы
+    С --key и --revision — взять пункты в работу (заводит работы
     атомарно: уже взятое другой сессией пропускается).
     """
     from ..core import jobspace
     from ..core import todo as todo_mod
     from ..core.service import _read_identity
 
+    if take_numbers or group or keys or revisions:
+        try:
+            todo_mod.validate_selection(take_numbers or [], keys or [], revisions or [], group or "")
+        except ValueError as exc:
+            raise typer.BadParameter(str(exc)) from exc
     with _store() as store:
-        ws_id = store.workspace_id
+        ws_id = local_ops.workspace_id(store)
         login = _read_identity(store).get("user", "")
-        # без -s имя придумывается, но в CLI каждый вызов — новый процесс: для «делай 1 и 3»
-        # после показа доски передай то же -s, что напечатано в шапке
-        session = session or os.environ.get("JWU_SESSION_NAME", "").strip() or todo_mod.random_session_name(todo_mod.active_session_names(store))
-        if take_numbers or group:
-            result = todo_mod.take(store, ws_id, login, numbers=take_numbers or [], group=group or "", session=session)
+        session = session or os.environ.get("JWU_SESSION_NAME", "").strip()
+        if take_numbers or group or keys or revisions:
+            try:
+                result = todo_mod.take(store, ws_id, login, numbers=take_numbers or [], group=group or "",
+                                       session=session, keys=keys or [], revisions=revisions or [])
+            except ValueError as exc:
+                err.print(str(exc), markup=False)
+                raise typer.Exit(code=1) from exc
             if as_json:
                 _emit_json(result)
                 return
@@ -6930,7 +7233,7 @@ def todo_cmd(
             except Exception as exc:  # noqa: BLE001
                 err.print(f"[dim]Точечно не обновилось: {exc}[/dim]")
         board = todo_mod.build(store, ws_id, login, session=session)
-        if refresh_opt or (refresh_opt is None and board.stale):
+        if refresh_opt or (refresh_opt is None and board.stale and not board.syncing_since):
             err.print("[dim]Обновляю данные (синк через демон)…[/dim]")
             res = todo_mod.refresh(store)
             if not res.get("ok"):
@@ -6961,8 +7264,8 @@ def guide_root(ctx: typer.Context, as_json: bool = typer.Option(False, "--json",
         return
     from ..core import guides as g
 
-    with _store() as store:
-        items = g.list_guides(store, store.workspace_id)
+    with _read_store() as store:
+        items = g.list_guides(store, local_ops.workspace_id(store))
     if as_json:
         _emit_json([i.brief() for i in items])
         return
@@ -6981,9 +7284,9 @@ def guide_show(name: str = typer.Argument(..., help="Имя инструкции
 
     from ..core import guides as g
 
-    with _store() as store:
+    with _read_store() as store:
         try:
-            item = g.get_guide(store, store.workspace_id, name)
+            item = g.get_guide(store, local_ops.workspace_id(store), name)
         except g.GuideError as exc:
             err.print(f"[red]{exc}[/red]")
             raise typer.Exit(code=1)
@@ -7004,7 +7307,7 @@ def guide_add(
     text = sys.stdin.read() if file == "-" else Path(file).expanduser().read_text()
     with _store() as store:
         try:
-            item = g.save_guide(store, store.workspace_id, g.Guide(
+            item = g.save_guide(store, local_ops.workspace_id(store), g.Guide(
                 name=name, title=title, text=text, tag=tag, scope="global" if global_ else "workspace"))
         except g.GuideError as exc:
             err.print(f"[red]{exc}[/red]")
@@ -7022,7 +7325,7 @@ def guide_rm(name: str = typer.Argument(..., help="Имя инструкции."
         raise typer.Exit(code=1)
     with _store() as store:
         try:
-            g.remove_guide(store, store.workspace_id, name)
+            g.remove_guide(store, local_ops.workspace_id(store), name)
         except g.GuideError as exc:
             err.print(f"[red]{exc}[/red]")
             raise typer.Exit(code=1)
@@ -7076,7 +7379,7 @@ def zephyr_setup(project: str = typer.Option(..., "--project", "-p", help="Кл�
         values = {z.PROJECT_SETTING: project.strip()}
         if agent is not None:
             values[z.AGENT_SETTING] = agent.strip()
-        store.set_workspace_settings(store.workspace_id, values)
+        local_ops.update_settings(store, values)
     console.print(f"Zephyr: проект кейсов {project}" + (f", агент {agent}" if agent else ""))
 
 
@@ -7087,7 +7390,7 @@ def zephyr_rules(file: str = typer.Argument(..., help="Markdown регламен
     from ..core import zephyr as z
 
     with _store() as store:
-        g.save_guide(store, store.workspace_id, g.Guide(
+        g.save_guide(store, local_ops.workspace_id(store), g.Guide(
             name=z.RULES_GUIDE, title="Регламент тест-кейсов Zephyr", text=Path(file).expanduser().read_text()))
     console.print(f"Регламент загружен — инструкция {z.RULES_GUIDE}; скилл и агент прочтут его сами.")
 
@@ -7206,19 +7509,28 @@ def update_cmd(
     notify_bot: bool = typer.Option(False, "--notify", help="Итог — в чаты ботов (так зовёт кнопка в боте)."),
     as_json: bool = typer.Option(False, "--json", help="Вывести JSON (с --check)."),
 ) -> None:
-    """Проверить обновление jwu и обновиться: копия БД → pipx → аддоны → jwu install → демон."""
+    """Обновить пакеты и демон. Для клиентских файлов отдельно вызовите jwu install --for КЛИЕНТ."""
     import html
 
     from ..core import update as upd
 
     try:
-        info = upd.check()
+        inst = upd.current_install()
+        if inst.from_folder:
+            if check_only:
+                if as_json:
+                    _emit_json({"current": upd.__version__, "source": "local", "checked": False,
+                                "latest": None, "newer": None, "url": "", "tag": "", "notes": ""})
+                else:
+                    console.print("Локальная установка. Проверка релизов пропущена.")
+                return
+            info = None
+        else:
+            inst.release_repo()
+            info = upd.check()
     except upd.UpdateError as exc:
-        info = None
-        if check_only:
-            err.print(f"[red]{exc}[/red]")
-            raise typer.Exit(code=1)
-        err.print(f"[yellow]{exc}[/yellow] — проверить релиз не вышло")
+        err.print(f"[red]{escape(str(exc))}[/red]")
+        raise typer.Exit(code=1)
     if check_only:
         if as_json:
             _emit_json(info)
@@ -7231,19 +7543,18 @@ def update_cmd(
         else:
             console.print(f"У тебя последняя версия: {info['current']} (релиз — {info['latest'] or 'нет'}).")
         return
-    try:
-        inst = upd.current_install()
-    except upd.UpdateError as exc:
-        err.print(f"[red]{exc}[/red]")
-        raise typer.Exit(code=1)
     target = upd.Release(info["latest"], info["tag"], info["url"], info["notes"]) if info else None
-    if inst.from_folder:
-        console.print(f"jwu стоит из папки {inst.source} — переставлю из неё (релизы GitHub не трогаю).")
-    elif not (info and info["newer"]) and not force:
-        console.print(f"У тебя последняя версия: {info['current'] if info else '?'}. Переставить всё равно — --force.")
+    if info is None:
+        console.print("Локальная установка. Переустановлю jwu из исходной папки.")
+    elif not info["newer"] and not force:
+        console.print(f"У тебя последняя версия: {info['current']}. Переставить всё равно — --force.")
         return
-    steps = upd.plan(target, inst)
-    console.print("Шаги:\n" + "\n".join("  " + " ".join(c) for c in steps))
+    try:
+        steps = upd.plan(target, inst)
+    except upd.UpdateError as exc:
+        err.print(f"[red]{escape(str(exc))}[/red]")
+        raise typer.Exit(code=1)
+    console.print("Шаги:\n" + "\n".join("  " + escape(" ".join(c)) for c in steps))
     if not yes and not typer.confirm("Обновляем?", default=True):
         raise typer.Exit(code=1)
     store = _open_store() if notify_bot else None
@@ -7254,7 +7565,7 @@ def update_cmd(
         if store is not None:
             upd.announce(store, f"⚠️ Обновление jwu не удалось: {html.escape(str(exc))[:800]}")
         raise typer.Exit(code=1)
-    done = f"jwu обновлён ({res['from']} → {target.version if target and not inst.from_folder else 'из папки'})"
+    done = f"jwu обновлён ({res['from']} → {target.version if target else 'из папки'})"
     console.print(f"[green]{done}.[/green] В сессиях агента переподключи jwu: /mcp")
     if store is not None:
         upd.announce(store, f"✅ {html.escape(done)}. В сессиях агента переподключи jwu (/mcp).")
@@ -7286,7 +7597,8 @@ def addons_list(as_json: bool = typer.Option(False, "--json", help="Вывест
     for col in ("Аддон", "Версия", "Состояние", "Требует", "Причина"):
         table.add_column(col)
     for r in rows:
-        table.add_row(r["name"], r["version"], addons.STATE_RU.get(r["state"], r["state"]),
+        label = r["name"] + (" (обязательный)" if r.get("mandatory") else "")
+        table.add_row(label, r["version"], addons.STATE_RU.get(r["state"], r["state"]),
                       ", ".join(r["requires"]) or "—", r["error"] or "")
     console.print(table)
 
@@ -7323,6 +7635,8 @@ def addons_disable(name: str = typer.Argument(..., help="Имя аддона (jw
     from ..core import addons
 
     _known_addon(name)
+    if name == addons.CLAUDE_WORKERS:
+        raise ClickException("claude-workers — обязательный встроенный аддон Jwu")
     deps = addons.dependents(name)
     if deps and not force:
         typer.echo(f"От {name} зависят: {', '.join(deps)} — они тоже отключатся. "
@@ -7341,21 +7655,24 @@ def _load_addon_cli() -> None:
 
     from ..core import addons
 
-    for addon in addons.active():
+    for addon in addons.registration_order():
         if not addon.has("register_cli"):
             continue
         probe = typer.Typer()
-        if addon.call("register_cli", probe) is None and addon.error:
+        addon.call("register_cli", probe)
+        if not addon.active:
             continue
         try:
             get_command(probe)   # собрать заранее: тут вылезают кривые аннотации и пр.
         except Exception as exc:  # noqa: BLE001
-            addon.error = f"команды CLI не собрались: {type(exc).__name__}: {exc}"
+            addon.registration_failed(f"команды CLI не собрались: {type(exc).__name__}: {exc}")
             continue
-        addon.call("register_cli", app)
+        app.registered_commands.extend(probe.registered_commands)
+        app.registered_groups.extend(probe.registered_groups)
 
 
-_load_addon_cli()
+if not (sys.argv[1:2] == ["install"] and "--core-only" in sys.argv[2:]):
+    _load_addon_cli()
 
 
 if __name__ == "__main__":  # pragma: no cover

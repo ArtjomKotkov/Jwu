@@ -249,16 +249,13 @@ def test_all_sync_events_have_titles_and_default_set():
 def test_backup_bot_takes_over_when_main_is_down(monkeypatch):
     """Основной бот не отвечает — сообщение уходит через резервный; лежащий не ждём заново."""
     tg._DOWN.clear()
-    main = respx.post(f"{TG}/botmain/sendMessage").mock(side_effect=httpx.ReadTimeout("timed out"))
+    main = respx.post(f"{TG}/botmain/sendMessage").mock(side_effect=httpx.ConnectTimeout("timed out"))
     backup = respx.post(f"{TG}/botspare/sendMessage").mock(
         return_value=httpx.Response(200, json={"ok": True, "result": {"message_id": 9}}))
     sender = tg.FallbackNotifier(tg.TelegramNotifier("main", "42"),
                                      tg.TelegramNotifier("spare", "42", role="backup"))
-    tg._NOTICED.clear()
-    assert sender.send("привет") == [9] and main.call_count == 1 and backup.call_count == 2
-    notice = json.loads(backup.calls[0].request.content)["text"]          # сначала — почему пишем сюда
-    assert notice.startswith("⚠️ Основной бот не отвечает (сообщение не ушло")
-    assert sender.send("ещё") == [9] and main.call_count == 1 and backup.call_count == 3   # без повтора
+    assert sender.send("привет") == [9] and main.call_count == 1 and backup.call_count == 1
+    assert sender.send("ещё") == [9] and main.call_count == 1 and backup.call_count == 2
     clock = [tg.time.monotonic() + tg.DOWN_FOR + 1]
     monkeypatch.setattr(tg.time, "monotonic", lambda: clock[0])
     main.mock(return_value=httpx.Response(200, json={"ok": True, "result": {"message_id": 5}}))
@@ -302,27 +299,22 @@ def test_split_message_keeps_html_tags_balanced():
 
 
 @respx.mock
-def test_poll_timeouts_switch_to_backup_only_after_several_in_a_row():
-    """Сорвавшийся длинный опрос — заминка: в резерв только после POLL_FAILS_TO_DOWN подряд."""
+def test_poll_timeouts_do_not_switch_sends_to_backup():
     tg._DOWN.clear()
-    tg._POLL_FAILS.clear()
-    tg._NOTICED.clear()
     poll = respx.get(f"{TG}/botmain/getUpdates").mock(side_effect=httpx.ReadTimeout("timed out"))
     backup = respx.post(f"{TG}/botspare/sendMessage").mock(
         return_value=httpx.Response(200, json={"ok": True, "result": {"message_id": 9}}))
     sender = tg.FallbackNotifier(tg.TelegramNotifier("main", "42"),
                                  tg.TelegramNotifier("spare", "42", role="backup"))
-    for _ in range(tg.POLL_FAILS_TO_DOWN - 1):
+    for _ in range(3):
         with pytest.raises(tg.TelegramDown):
             sender.get_updates(timeout=25)
     assert not tg.is_down("main") and backup.call_count == 0
     poll.mock(return_value=httpx.Response(200, json={"ok": True, "result": []}))
-    assert sender.get_updates() == [] and "main" not in tg._POLL_FAILS     # удачный опрос — счёт заново
+    assert sender.get_updates() == []
     poll.mock(side_effect=httpx.ReadTimeout("timed out"))
-    for _ in range(tg.POLL_FAILS_TO_DOWN):
+    for _ in range(3):
         with pytest.raises(tg.TelegramDown):
             sender.get_updates(timeout=25)
-    assert tg.is_down("main") and backup.call_count == 1
-    assert "опроса подряд сорвались" in json.loads(backup.calls[0].request.content)["text"]
+    assert not tg.is_down("main") and backup.call_count == 0
     tg._DOWN.clear()
-    tg._POLL_FAILS.clear()

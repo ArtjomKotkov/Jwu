@@ -10,7 +10,8 @@ audit = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/check_
 @pytest.fixture
 def setup():
     documents = [{
-        "mcp": {"servers": {"jwu": {"command": ["/venv/bin/jwu-mcp"]}}},
+        "mcp": {"servers": {"jwu": {"command": ["/venv/bin/jwu-mcp"], "protocol":"legacy",
+                                     "codemode":True, "environment":{"JWU_MCP_SHARED":"1"}}}},
         "policies": [{"action": "experimental.tool.auto", "resource": "jwu_jwu_comment:*", "effect": "deny"}],
     }]
     servers = [{"name": "jwu", "status": {"status": "connected"}}]

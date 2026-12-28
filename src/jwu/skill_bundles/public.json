@@ -1,0 +1,21 @@
+{
+  "skills": [
+    "jwu-start-job", "jwu-continue-job", "jwu-close-job", "jwu-todo",
+    "jwu-zephyr-testcase", "jwu-cleanup", "jwu-orchestrator", "jwu-job-review",
+    "jwu-commit-message", "jwu-task-create", "jwu-task-comment", "jwu-task-status",
+    "jwu-task-attach", "jwu-task-branches", "jwu-track-time", "jwu-build-failure",
+    "jwu-workspace-setup", "jwu-update", "jwu-prompt-refine", "jwu-pr-task",
+    "jwu-pr-comment", "jwu-context", "jwu-review-pr", "jwu-setup-remote",
+    "jwu-session-init", "jwu-review-queue", "jwu-voice-profile", "jwu-voice-rewrite",
+    "jwu-confluence"
+  ],
+  "opencode_skills": ["jwu-task-goal", "jwu-ui-qa", "jwu-review-summary"],
+  "agents": [
+    "reviewer-jwu-sample", "jenkins-build-analyst", "voice-writer-sample",
+    "review-filter-sample", "jwu-testing-agent", "jwu-job-cleaner"
+  ],
+  "opencode_agents": [
+    "jwu-review-verifier", "jwu-reviewer-external-pr", "jwu-scope-analyst", "jwu-ui-qa",
+    "jenkins-build-analyst", "reviewer-jwu-sample", "review-filter-sample", "jwu-testing-agent", "voice-writer-sample"
+  ]
+}

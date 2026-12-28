@@ -285,7 +285,31 @@ def test_rewritten_comment_adds_findings_to_same_round(store):
                         findings=[{"text": "находка после правки коммента"}])["skipped"]
 
 
-def test_link_jobs_by_branch(store):
+def test_cached_history_cli_and_mcp_do_not_initialize_or_import(store, monkeypatch):
+    import asyncio
+    import json
+    import sqlite3
+    from typer.testing import CliRunner
+    from jwu import mcp_server
+    from jwu.cli import main as cli
+
+    store.conn.execute("DROP TABLE review_findings")
+    before = list(store.conn.iterdump())
+    monkeypatch.setattr(cli, "db_path", lambda: store.path)
+    monkeypatch.setattr(mcp_server, "db_path", lambda: store.path)
+    monkeypatch.setattr(cli, "_service_with_prs", lambda: pytest.fail("network"))
+    monkeypatch.setattr(mcp_server, "_full_svc", lambda ws: pytest.fail("network"))
+    response = CliRunner().invoke(cli.app, ["--workspace", "work", "review", "history", "42",
+                                            "--project", "PROJ", "--repo", "app", "--json"])
+    assert response.exit_code == 0, response.output
+    result = asyncio.run(mcp_server.jwu_pr_review_history(42, "PROJ", "app", workspace="work"))
+    assert result == json.loads(response.stdout) and result["cached"] and result["rounds"] == 0
+    assert list(store.conn.iterdump()) == before
+    with Store(store.path, read_only=True) as reader, pytest.raises(sqlite3.OperationalError):
+        reader.set_meta("test", "forbidden")
+
+
+def test_link_jobs_by_branch(store, monkeypatch):
     from jwu.core.service import Service
 
     job = store.create_job("X-1")
@@ -294,9 +318,98 @@ def test_link_jobs_by_branch(store):
     store.add_job_record(dev.id, "в develop", branch="develop")
     svc = Service.__new__(Service)
     svc.store = store
+    assert svc._link_jobs_by_branch([(PR, "feature/X-1-cache")]) == 0
+    other = store.create_job("X-3")
+    store.add_job_record(other.id, "начал", branch="feature/X-1-cache")
+    monkeypatch.setattr(svc, "_job_remote", lambda j, branch: "proj/app")
+    assert svc._link_jobs_by_branch([(PR, "feature/X-1-cache")]) == 0
+    monkeypatch.setattr(svc, "_job_remote", lambda j, branch: "proj/app" if j.id == job.id else "proj/other")
+    assert svc._link_jobs_by_branch([(PR, "feature/X-1-cache"),
+                                    (rh.PRRef(43, "PROJ", "app"), "feature/X-1-cache")]) == 0
     assert svc._link_jobs_by_branch([(PR, "feature/X-1-cache"), (rh.PRRef(43, "PROJ", "app"), "develop")]) == 1
     assert svc._link_jobs_by_branch([(PR, "feature/X-1-cache")]) == 0
     assert [j.id for j in store.jobs_for_pr(42, "PROJ", "app")] == [job.id]
+
+
+@pytest.fixture
+def registered_job(store, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from jwu.core import jobgit, jobspace
+
+    job = store.create_job("X-1")
+    branch = "feature/topic"
+    store.add_job_record(job.id, "started", branch=branch)
+    meta = {"git_common_node": [1, 2]}
+    store.add_job_resource(job.id, "worktree", str(tmp_path / "copy"),
+                           {"repo": str(tmp_path / "source"), "branch": branch, **meta})
+    monkeypatch.setattr(jobspace, "_checked_worktree", lambda *args: SimpleNamespace(registration_meta=lambda: meta))
+    monkeypatch.setattr(jobgit, "checkout_state", lambda *args: (branch, "a" * 12))
+    return job, branch
+
+
+@pytest.mark.parametrize("provider,base,origin", [
+    ("jira", "https://bb.invalid", "ssh://git@bb.invalid:7999/proj/app.git"),
+    ("jira", "https://bb.invalid:8443/git", "https://bb.invalid:8443/git/scm/PROJ/app.git"),
+    ("github", "https://github.com", "git@github.com:PROJ/app.git"),
+    ("github", "https://gh.invalid", "https://gh.invalid/proj/app.git"),
+])
+def test_link_checks_registered_copy_and_remote(store, registered_job, monkeypatch, provider, base, origin):
+    from jwu.core import jobspace
+    from jwu.core.config import Config
+    from jwu.core.models import PR as Pull, Workspace
+    from jwu.core.service import BitbucketClient, GitHubClient, Service
+
+    job, branch = registered_job
+    cfg = Config()
+    workspace = Workspace(provider=provider, bitbucket_enabled=provider == "jira")
+    if provider == "jira":
+        client = BitbucketClient.__new__(BitbucketClient)
+        client.base_url = cfg.bitbucket.base_url = base
+        path = "/projects/PROJ/repos/app/pull-requests/42/overview"
+    else:
+        client = GitHubClient.__new__(GitHubClient)
+        client.web_url = cfg.github.web_url = base
+        if base != "https://github.com":
+            cfg.github.api_url = base + "/api/v3"
+        client.api_url = cfg.github.api_url
+        path = "/PROJ/app/pull/42"
+    service = Service(cfg, None, client, store, workspace=workspace)
+    store.link_job_pr(job.id, 41, "OLD", "repo")
+    before = store.get_job(job.id).prs
+    draft = dict(source=branch, target="main", title="test", description="", reviewers=[],
+                 from_job=job.id, dry_run=True)
+    foreign = "https://other.invalid/PROJ/app.git"
+    for remote in (foreign, "git@other.invalid:PROJ/app.git", origin + "\n" + foreign,
+                   origin + "?other", origin.replace("app.git", "other/app.git"),
+                   "ssh://git@bad:port/PROJ/app.git", "/tmp/PROJ/app.git"):
+        monkeypatch.setattr(jobspace, "_run", lambda cmd: (0, remote))
+        assert service._link_jobs_by_branch([(PR, branch)]) == 0
+    with pytest.raises(ValueError, match="репозиторий"):
+        service.create_pr_for_job("PROJ", "app", **draft)
+    monkeypatch.setattr(jobspace, "_run", lambda cmd: (0, foreign if "--push" in cmd else origin))
+    assert service._link_jobs_by_branch([(PR, branch)]) == 0
+    monkeypatch.setattr(jobspace, "_run", lambda cmd: (0, origin))
+    with monkeypatch.context() as patch:
+        patch.setattr(client, "base_url" if provider == "jira" else "api_url", "https://other.invalid")
+        assert service._link_jobs_by_branch([(PR, branch)]) == 0
+        if provider == "github":
+            patch.setattr(cfg.github, "api_url", client.api_url)
+            assert service._link_jobs_by_branch([(PR, branch)]) == 0
+    with monkeypatch.context() as patch:
+        patch.setattr(workspace, "provider", "local")
+        assert service._link_jobs_by_branch([(PR, branch)]) == 0
+    pull = Pull(id=42, project="PROJ", repository="app", source_branch=branch, url="https://other.invalid" + path)
+    monkeypatch.setattr(store, "latest_prs", lambda: [pull])
+    assert service._pr_source_branch(PR, online=False) == ""
+    assert service._link_jobs_by_branch([(pull, branch)]) == 0
+    assert service._link_jobs_by_branch([(rh.PRRef(7, "PROJ", "other"), branch)]) == 0
+    assert store.get_job(job.id).prs == before
+    pull.url = base + path
+    assert service.create_pr_for_job("PROJ", "app", **draft)["from"] == branch
+    assert service._pr_source_branch(PR, online=False) == branch
+    assert service._link_jobs_by_branch([(pull, branch)]) == 1
+    assert service._link_jobs_by_branch([(PR, branch)]) == 0
+    assert sorted(p.pr_id for p in store.get_job(job.id).prs) == [41, 42]
 
 
 def test_reworded_finding_updates_text_keeps_fate(store):

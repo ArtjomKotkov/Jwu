@@ -1,6 +1,7 @@
 """Тесты CI-сборок: build-status (Bitbucket) + детализация из Jenkins."""
 
 import httpx
+import pytest
 import respx
 
 from jwu.core.bitbucket import BitbucketClient
@@ -178,6 +179,8 @@ def test_fill_builds_marks_pr_queued_in_jenkins(tmp_path):
     queue = respx.get(f"{JEN}/queue/api/json").mock(return_value=httpx.Response(200, json={"items": [
         {"task": {"name": "app-pr-tests"},
          "actions": [{}, {"parameters": [{"name": "SOURCE_BRANCH", "value": "AB-42-fix"},
+                                         {"name": "BITBUCKET_PROJECT_KEY", "value": "PROJ"},
+                                         {"name": "BITBUCKET_REPO_SLUG", "value": "repo"},
                                          {"name": "MAXFAIL", "value": 3}]}]},
     ]}))
     svc = _service(tmp_path)
@@ -186,8 +189,75 @@ def test_fill_builds_marks_pr_queued_in_jenkins(tmp_path):
     svc._fill_builds(queued)
     svc._fill_builds(idle)
     assert queued.latest_commit == "c42" and queued.builds == [] and queued.build_queued
-    assert not idle.build_queued and queue.call_count == 1
+    assert queued.queue_checked and idle.queue_checked and not idle.build_queued and queue.call_count == 1
     svc.close()
+
+
+def _queue_item(task, **params):
+    return {"task": {"name": task}, "actions": [{"parameters": [
+        {"name": key, "value": value} for key, value in params.items()]}]}
+
+
+@pytest.mark.parametrize("items", [
+    [_queue_item("PR-42")],
+    [_queue_item("tests", SOURCE_BRANCH="fix")],
+    [_queue_item("PR-42", PROJECT_KEY="PROJ"), _queue_item("tests", REPO_SLUG="repo", SOURCE_BRANCH="fix")],
+    [_queue_item("PR-42", PROJECT_KEY="PROJ", REPO_SLUG="repo", SOURCE_BRANCH="other")],
+    [_queue_item("PR-42", REPOSITORY="PROJ/repo", REPO_SLUG="other")],
+    [_queue_item("PR-42", REPOSITORY="https://git.test/PROJ/repo.git")],
+])
+@respx.mock
+def test_ambiguous_queue_keeps_commit_result(tmp_path, items):
+    from jwu.core.models import PR
+
+    respx.get(f"{JEN}/queue/api/json").respond(200, json={"items": items})
+    respx.get(f"{BB}/rest/build-status/1.0/commits/abc").respond(200, json=_build_status_raw())
+    with _service(tmp_path) as svc:
+        pr = PR(id=42, project="PROJ", repository="repo", source_branch="fix", latest_commit="abc")
+        svc._fill_builds(pr)
+        assert pr.queue_unavailable and not pr.queue_checked and not pr.build_queued
+        assert pr.build_state == "FAILED" and not pr.ci_unavailable
+
+
+@respx.mock
+def test_partial_queue_keeps_confirmed_match(tmp_path):
+    from jwu.core.models import PR
+
+    respx.get(f"{JEN}/queue/api/json").respond(200, json={"items": [
+        None, _queue_item("tests", CHANGE_ID="42", REPOSITORY="PROJ/repo"),
+    ]})
+    respx.get(f"{BB}/rest/build-status/1.0/commits/abc").respond(200, json={"values": []})
+    with _service(tmp_path) as svc:
+        confirmed = PR(id=42, project="PROJ", repository="repo", latest_commit="abc")
+        unknown = PR(id=43, project="PROJ", repository="repo", latest_commit="abc")
+        svc._fill_builds(confirmed)
+        svc._fill_builds(unknown)
+        assert confirmed.build_queued and confirmed.queue_checked and not confirmed.queue_unavailable
+        assert not unknown.build_queued and not unknown.queue_checked and unknown.queue_unavailable
+
+
+@respx.mock
+def test_queue_scope_per_pr_in_shared_cache(tmp_path):
+    from jwu.core.models import PR
+
+    route = respx.get(f"{JEN}/queue/api/json").respond(200, json={"items": [
+        _queue_item("PR-42", REPOSITORY="PROJ/repo"),
+        _queue_item("tests", SOURCE_BRANCH="fix"),
+        _queue_item("tests", COMMENT="other", DESCRIPTION="PR-43"),
+    ]})
+    respx.get(f"{BB}/rest/build-status/1.0/commits/abc").respond(200, json={"values": []})
+    with _service(tmp_path) as svc:
+        def check(project, repo, number, branch):
+            pr = PR(id=number, project=project, repository=repo, source_branch=branch, latest_commit="abc")
+            svc._fill_builds(pr)
+            return pr.build_queued, pr.queue_checked, pr.queue_unavailable
+
+        assert check("PROJ", "other", 42, "fix") == (False, False, True)
+        assert check("PROJ", "repo", 42, "fix") == (True, True, False)
+        assert check("PROJ", "other", 42, "other") == (False, True, False)
+        assert check("OTHER", "repo", 42, "other") == (False, True, False)
+        assert check("PROJ", "repo", 43, "other") == (False, True, False)
+        assert route.call_count == 1
 
 
 @respx.mock

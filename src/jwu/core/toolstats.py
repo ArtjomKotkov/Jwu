@@ -2,7 +2,7 @@
 
 Пишет обёртка инструментов в ``mcp_server`` — без аргументов и содержимого (там ключи задач и
 рабочие тексты), только имя, сессия, воркспейс, время, размер ответа и успех. Для jwu_query —
-ещё вызовы внутри скрипта и вес их сырых ответов: разница с итогом и есть экономия.
+ещё число внутренних вызовов и размер их ответов. Дельта описывает только сериализацию на сервере.
 
 Записи копятся в памяти сервера и раз в минуту ложатся в БД своим соединением; хранятся
 ``KEEP_DAYS`` дней (чистит демон). Отчёт — ``jwu stats tools``.
@@ -11,10 +11,12 @@
 from __future__ import annotations
 
 import os
+import sqlite3
 import threading
 import time
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
+from functools import reduce
 from typing import TYPE_CHECKING, Optional
 
 if TYPE_CHECKING:
@@ -47,7 +49,9 @@ _flusher_started = False
 
 
 def ensure_schema(conn) -> None:
-    conn.executescript(SCHEMA)
+    from .schema_sql import execute_schema
+
+    execute_schema(conn, SCHEMA)
 
 
 def _iso(dt: Optional[datetime] = None) -> str:
@@ -59,32 +63,54 @@ def enabled() -> bool:
     return os.environ.get("JWU_TOOLSTATS", "1") != "0"
 
 
-def record(tool: str, *, session: str, workspace: str, ms: int, chars: int, ok: bool,
-           inner_calls: int = 0, raw_chars: int = 0) -> None:
+def database_identity(path):
+    try:
+        info = os.stat(path)
+        return info.st_dev, info.st_ino
+    except OSError:
+        return ()
+
+
+def record(tool: str, *, session: str, workspace: str, ms: int, chars: Optional[int], ok: bool,
+           inner_calls: Optional[int] = None, raw_chars: Optional[int] = None, database=None, workspace_id=None) -> None:
     """Запомнить вызов (в памяти; в БД — при сбросе)."""
     if not enabled():
         return
+    # Существующие столбцы NOT NULL: -1 означает отсутствие замера.
+    if tool != "jwu_query":
+        inner_calls = raw_chars = 0
     with _lock:
-        _buffer.append((_iso(), session, workspace, tool, int(ms), int(chars), int(ok), int(inner_calls),
-                        int(raw_chars)))
+        _buffer.append((_iso(), session, workspace, tool, int(ms), -1 if chars is None else int(chars),
+                        int(ok), -1 if inner_calls is None else int(inner_calls),
+                        -1 if raw_chars is None else int(raw_chars), workspace_id, database))
 
 
 def flush(store: "Store") -> int:
     """Записать накопленное в БД. → сколько строк."""
+    return _flush(store.conn, _take_rows(), database_identity(store.path))
+
+
+def _take_rows():
     with _lock:
         rows, _buffer[:] = list(_buffer), []
+    return rows
+
+
+def _flush(conn, rows, identity) -> int:
+    # При переключении или восстановлении БД безопаснее потерять метрику, чем сменить адресата.
+    rows = [r[:-1] for r in rows if r[-1] is None or (identity and r[-1] == identity)]
     if not rows:
         return 0
-    ensure_schema(store.conn)
-    store.conn.executemany(
+    count = conn.executemany(
         "INSERT INTO tool_usage (ts, session, workspace, tool, ms, chars, ok, inner_calls, raw_chars)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", rows)
-    store.conn.commit()
-    return len(rows)
+        " SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9 WHERE ?3='' OR EXISTS"
+        " (SELECT 1 FROM workspaces WHERE slug=?3 AND (?10 IS NULL OR id=?10))", rows).rowcount
+    conn.commit()
+    return count
 
 
-def start_flusher(open_store) -> None:
-    """Фоновый сброс раз в минуту (``open_store()`` — своё соединение на каждый сброс)."""
+def start_flusher(db_path) -> None:
+    """Фоновый сброс раз в минуту через отдельное соединение."""
     global _flusher_started
     if _flusher_started:
         return
@@ -93,20 +119,25 @@ def start_flusher(open_store) -> None:
     def loop() -> None:
         while True:
             time.sleep(FLUSH_EVERY)
-            flush_now(open_store)
+            flush_now(db_path)
 
     threading.Thread(target=loop, name="jwu-toolstats", daemon=True).start()
 
 
-def flush_now(open_store) -> None:
+def flush_now(db_path) -> None:
     """Сбросить буфер своим соединением. Пустой буфер — БД не открывается вовсе (иначе выход
     любого процесса, хоть тестового, открывал бы БД по пути из окружения на тот момент)."""
-    if not _buffer:
+    rows = _take_rows()
+    if not rows:
         return
     try:
-        own = open_store()
+        # Метрики не должны создавать базу или запускать миграции после просмотра.
+        path = db_path().absolute()
+        identity = database_identity(path)
+        own = sqlite3.connect(path.as_uri() + "?mode=rw", uri=True)
         try:
-            flush(own)
+            if identity and database_identity(path) == identity:
+                _flush(own, rows, identity)
         finally:
             own.close()
     except Exception:  # noqa: BLE001 — метрики не критичны
@@ -114,7 +145,6 @@ def flush_now(open_store) -> None:
 
 
 def prune(store: "Store", days: int = KEEP_DAYS) -> int:
-    ensure_schema(store.conn)
     cur = store.conn.execute("DELETE FROM tool_usage WHERE ts < ?",
                              (_iso(datetime.now(timezone.utc) - timedelta(days=days)),))
     store.conn.commit()
@@ -123,7 +153,6 @@ def prune(store: "Store", days: int = KEEP_DAYS) -> int:
 
 def clear(store: "Store") -> int:
     """Начать замер с нуля: удалить все записи."""
-    ensure_schema(store.conn)
     cur = store.conn.execute("DELETE FROM tool_usage")
     store.conn.commit()
     return cur.rowcount or 0
@@ -136,9 +165,12 @@ def _is_read(tool: str) -> bool:
     return tool in {m.tool for m in API}
 
 
+def _add(total, value):
+    return None if total is None or value < 0 else total + value
+
+
 def report(store: "Store", days: int = 7, workspace: str = "") -> dict:
     """Сводка за ``days`` дней: топ инструментов, jwu_query, упущенные цепочки, сессии."""
-    ensure_schema(store.conn)
     since = _iso(datetime.now(timezone.utc) - timedelta(days=days))
     rows = store.conn.execute(
         "SELECT ts, session, workspace, tool, ms, chars, ok, inner_calls, raw_chars FROM tool_usage"
@@ -150,20 +182,20 @@ def report(store: "Store", days: int = 7, workspace: str = "") -> dict:
     for r in rows:
         t = tools[r["tool"]]
         t["calls"] += 1
-        t["chars"] += r["chars"]
+        t["chars"] = _add(t["chars"], r["chars"])
         t["ms"] += r["ms"]
         t["errors"] += 0 if r["ok"] else 1
         s = sessions[r["session"] or "?"]
         s["calls"] += 1
-        s["chars"] += r["chars"]
+        s["chars"] = _add(s["chars"], r["chars"])
         if r["tool"] == "jwu_query":
             s["query"] += 1
             query["calls"] += 1
             query["errors"] += 0 if r["ok"] else 1
-            query["inner_calls"] += r["inner_calls"]
-            query["raw_chars"] += r["raw_chars"]
-            query["chars"] += r["chars"]
-    query["saved_chars"] = max(0, query["raw_chars"] - query["chars"])
+            for key in ("inner_calls", "raw_chars", "chars"):
+                query[key] = _add(query[key], r[key])
+    query["saved_chars"] = (None if None in (query["raw_chars"], query["chars"])
+                            else query["raw_chars"] - query["chars"])
 
     # упущенные цепочки: ≥ CHAIN_MIN читающих вызовов одной сессии подряд, без jwu_query между
     missed: Counter = Counter()
@@ -176,7 +208,7 @@ def report(store: "Store", days: int = 7, workspace: str = "") -> dict:
             missed[key] += 1
             if len(missed_examples) < 10:
                 missed_examples.append({"session": run[0]["session"], "at": run[0]["ts"], "calls": len(run),
-                                        "chars": sum(r["chars"] for r in run), "tools": key})
+                                        "chars": reduce(_add, (r["chars"] for r in run), 0), "tools": key})
         run.clear()
 
     prev = None
@@ -191,26 +223,35 @@ def report(store: "Store", days: int = 7, workspace: str = "") -> dict:
         prev = r
     close_run()
 
-    top = sorted(({"tool": k, **v} for k, v in tools.items()), key=lambda x: -x["chars"])
-    return {"days": days, "calls": len(rows), "chars": sum(r["chars"] for r in rows),
+    def by_size(item):
+        return (item["chars"] is None, -(item["chars"] or 0))
+
+    top = sorted(({"tool": k, **v} for k, v in tools.items()), key=by_size)
+    return {"days": days, "calls": len(rows), "chars": reduce(_add, (r["chars"] for r in rows), 0),
             "tools": top, "query": query,
             "missed_chains": [{"tools": k, "times": n} for k, n in missed.most_common(10)],
             "missed_examples": missed_examples,
-            "sessions": sorted(({"session": k, **v} for k, v in sessions.items()), key=lambda x: -x["chars"])}
+            "sessions": sorted(({"session": k, **v} for k, v in sessions.items()), key=by_size)}
 
 
 def render(rep: dict, limit: int = 15) -> str:
     """Отчёт текстом (markdown) — для CLI."""
-    tok = lambda n: f"~{n // 3:,}".replace(",", " ")  # noqa: E731 — грубо: 3 символа на токен
-    L = [f"## Инструменты jwu за {rep['days']} дн.: {rep['calls']} вызовов, ответы {tok(rep['chars'])} ток.", ""]
+    def size(n):
+        return "неизвестно" if n is None else f"{n:,}".replace(",", " ")
+
+    L = [f"## Инструменты jwu за {rep['days']} дн.: {rep['calls']} вызовов, "
+         f"ответы сервера: {size(rep['chars'])} симв.", ""]
     if not rep["calls"]:
         return L[0] + "\n\nЗаписей нет: метрики пишет MCP-сервер jwu 3.2.1+ (перезапусти сессии)."
-    L += ["| инструмент | вызовов | ответы, ток. | ср. мс | ошибок |", "|---|---:|---:|---:|---:|"]
+    L += ["| инструмент | вызовов | ответы, симв. | ср. мс | ошибок |", "|---|---:|---:|---:|---:|"]
     for t in rep["tools"][:limit]:
-        L.append(f"| {t['tool']} | {t['calls']} | {tok(t['chars'])} | {t['ms'] // max(1, t['calls'])} | {t['errors']} |")
+        L.append(f"| {t['tool']} | {t['calls']} | {size(t['chars'])} | {t['ms'] // max(1, t['calls'])} | {t['errors']} |")
     q = rep["query"]
-    L += ["", f"**jwu_query:** {q['calls']} скриптов ({q['errors']} с ошибкой), внутри {q['inner_calls']} вызовов; "
-              f"сырые ответы {tok(q['raw_chars'])} → в контекст {tok(q['chars'])} ток., сэкономлено {tok(q['saved_chars'])}."]
+    if q["calls"]:
+        delta = "неизвестно" if q["saved_chars"] is None else f"{q['saved_chars']:+d}"
+        L += ["", f"**jwu_query:** {q['calls']} скриптов ({q['errors']} с ошибкой), "
+              f"внутренних вызовов: {size(q['inner_calls'])}; ответы внутри: {size(q['raw_chars'])}, "
+              f"клиенту: {size(q['chars'])}, разница (внутри − клиенту): {delta} симв."]
     if rep["missed_chains"]:
         L += ["", f"**Упущенные цепочки** ({CHAIN_MIN}+ чтений подряд мимо jwu_query):"]
         L += [f"- {m['times']}× {m['tools']}" for m in rep["missed_chains"]]
@@ -218,5 +259,5 @@ def render(rep: dict, limit: int = 15) -> str:
         L += ["", "Упущенных цепочек нет."]
     if rep["sessions"]:
         L += ["", "**Сессии:** " + ", ".join(
-            f"{s['session']} — {s['calls']} выз., {tok(s['chars'])} ток., query {s['query']}" for s in rep["sessions"][:8])]
+            f"{s['session']} — {s['calls']} выз., {size(s['chars'])} симв., query {s['query']}" for s in rep["sessions"][:8])]
     return "\n".join(L)

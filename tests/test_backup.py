@@ -3,6 +3,7 @@
 import json
 import sqlite3
 import tarfile
+from pathlib import Path
 
 import pytest
 from typer.testing import CliRunner
@@ -68,12 +69,126 @@ def test_backup_archive_contents_and_no_secrets(monkeypatch, tmp_path):
         db_bytes = tar.extractfile("b/state.db").read()
     assert manifest["with_secrets"] and manifest["user"] == "alice" and "reviewer-myproj.md" in str(manifest["extras"])
     assert "jwu restore b.tar.gz" in restore_md and "СЕКРЕТЫ" in restore_md
+    assert "jwu install --for <клиент>" in restore_md and "opencode" in restore_md
+    assert "install-claude-skills" not in restore_md and "claude mcp add" not in restore_md
     assert b"SECRET-TOKEN" in db_bytes
 
-    clean = bk.create_backup(tmp_path / "out" / "clean.tar.gz", with_secrets=False, extras=False)
+    clean = bk.create_backup(tmp_path / "out" / "clean.tar.gz", with_secrets=False)
+    assert clean.notes == [bk.NO_SECRETS_NOTE]
     with tarfile.open(clean.archive) as tar:
+        assert all(not any((m.uid, m.gid, m.uname, m.gname)) for m in tar.getmembers())
+        assert "clean/config.toml" not in tar.getnames()
+        assert bk.NO_SECRETS_NOTE in tar.extractfile("clean/RESTORE.md").read().decode()
         assert not any("claude-extras" in m.name for m in tar.getmembers())
         assert b"SECRET-TOKEN" not in tar.extractfile("clean/state.db").read()
+    bk.restore_backup(clean.archive, target_db=tmp_path / "clean.db")
+
+
+def test_legacy_archive_and_gzip_footer(monkeypatch, tmp_path):
+    _env(monkeypatch, tmp_path)
+    archive = bk.create_backup(tmp_path / "b.tar.gz").archive
+    root = tmp_path / "legacy"
+    with tarfile.open(archive) as tar:
+        tar.extractall(root)
+    manifest = root / "b/manifest.json"
+    manifest.write_text(json.dumps(dict(json.loads(manifest.read_text()), format=1)))
+    sums = root / "b/SHA256SUMS"
+    sums.write_text("\n".join(sums.read_text().splitlines()[:-2]) + "\n")
+    with tarfile.open(archive, "w:gz") as tar:
+        tar.add(root / "b", arcname="b")
+    target = tmp_path / "target.db"
+    assert bk.restore_backup(archive, db_only=True, target_db=target, dry_run=True).notes
+    archive.write_bytes(archive.read_bytes()[:-4])
+    with pytest.raises(bk.BackupError):
+        bk.restore_backup(archive, db_only=True, target_db=target)
+    assert not target.exists()
+
+
+def test_publication_refuses_links_and_collisions(monkeypatch, tmp_path):
+    db, cfg, _, _ = _env(monkeypatch, tmp_path)
+    archive = bk.create_backup(tmp_path / "b.tar.gz").archive
+    before = archive.read_bytes()
+    with pytest.raises(bk.BackupError):
+        bk.create_backup(archive)
+    assert before == archive.read_bytes()
+    link = tmp_path / "link"
+    link.symlink_to(db)
+    with pytest.raises(bk.BackupError):
+        bk.restore_backup(archive, target_db=link, force=True)
+    directory = tmp_path / "dir"
+    directory.symlink_to(cfg.parent, target_is_directory=True)
+    with pytest.raises(bk.BackupError):
+        bk.restore_backup(archive, target_config=directory / cfg.name, force=True)
+    assert not list(db.parent.glob("*.pre-restore-*"))
+
+
+def test_restore_refuses_busy_wal(monkeypatch, tmp_path):
+    db, cfg, _, _ = _env(monkeypatch, tmp_path)
+    archive = bk.create_backup(tmp_path / "b.tar.gz").archive
+    before = cfg.read_bytes()
+    writer = sqlite3.connect(db)
+    try:
+        writer.execute("BEGIN IMMEDIATE")
+        writer.execute("INSERT INTO meta VALUES ('pending', 'write')")
+        with pytest.raises(bk.BackupError):
+            bk.restore_backup(archive, force=True)
+        writer.commit()
+        assert cfg.read_bytes() == before
+        assert writer.execute("SELECT value FROM meta WHERE key='pending'").fetchone() == ("write",)
+    finally:
+        writer.close()
+
+
+def test_restore_unique_preimages_and_rollback(monkeypatch, tmp_path):
+    db, cfg, agents, skills = _env(monkeypatch, tmp_path)
+    archive = bk.create_backup(tmp_path / "b.tar.gz").archive
+    agent = agents / "reviewer-myproj.md"
+    skill = skills / "myproj-helper/SKILL.md"
+    for target in (agent, skill, cfg):
+        target.write_text("local")
+    mode = db.parent.stat().st_mode
+    replace = bk.os.replace
+
+    def fail_last(src, dest):
+        if dest == db:
+            raise OSError("publish")
+        replace(src, dest)
+
+    with monkeypatch.context() as m:
+        m.setattr(bk.os, "replace", fail_last)
+        with pytest.raises(bk.BackupError, match="publish"):
+            bk.restore_backup(archive, force=True)
+    assert all(p.read_text() == "local" for p in (cfg, agent, skill))
+    one = bk.restore_backup(archive, force=True)
+    two = bk.restore_backup(archive, force=True)
+    assert set(one.backups) == {str(p) for p in (db, cfg, agent, skill)}
+    assert not set(one.backups.values()).intersection(two.backups.values())
+    assert Path(one.backups[str(agent)]).read_text() == "local"
+    assert db.parent.stat().st_mode == mode
+    assert all(Path(p).stat().st_mode & 0o777 == 0o600 for p in one.backups.values())
+    assert not Path(f"{db}-wal").exists()
+
+
+@pytest.mark.parametrize("bad", ["missing", "link", "duplicate", "escape", "extra", "partial"])
+def test_strict_archive(monkeypatch, tmp_path, bad):
+    _env(monkeypatch, tmp_path)
+    archive = bk.create_backup(tmp_path / "b.tar.gz").archive
+    broken = tmp_path / "bad.tar.gz"
+    with tarfile.open(archive) as src, tarfile.open(broken, "w:gz") as dst:
+        for member in src:
+            if member.name == "b/SHA256SUMS" and bad == "missing":
+                continue
+            if member.name == "b/SHA256SUMS" and bad == "partial":
+                member.size = 0
+            dst.addfile(member, src.extractfile(member) if member.isfile() else None)
+        if bad in {"link", "duplicate", "escape", "extra"}:
+            obj = tarfile.TarInfo({"link": "b/claude-extras/agents/link.md", "duplicate": "b/state.db",
+                                   "escape": "b/../state.db", "extra": "b/other"}[bad])
+            if bad == "link":
+                obj.type, obj.linkname = tarfile.SYMTYPE, "state.db"
+            dst.addfile(obj)
+    with pytest.raises(bk.BackupError):
+        bk.restore_backup(broken, force=True, dry_run=True)
 
 
 def test_restore_into_fresh_home_rewrites_db_path_and_extras(monkeypatch, tmp_path):
@@ -100,6 +215,7 @@ def test_restore_into_fresh_home_rewrites_db_path_and_extras(monkeypatch, tmp_pa
     finally:
         restored.close()
     assert not rep.db_backup
+    assert any("jwu install --for <клиент>" in note for note in rep.notes)
 
     # повторно поверх существующей — только с force, старая копия остаётся рядом
     with pytest.raises(bk.BackupError, match="force"):

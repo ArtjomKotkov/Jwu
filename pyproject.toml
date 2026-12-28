@@ -1,10 +1,8 @@
 [project]
 name = "jwu"
-version = "3.17.0"
-description = "CLI для Jira Server + Bitbucket Server с памятью, для интеграции с Claude Code"
-authors = [
-    {name = "Artem Kotkov", email = "ArtjomKotkov@users.noreply.github.com"}
-]
+version = "4.4.2"
+description = "Jwu: CLI, MCP и Dashboard для Jira, Bitbucket, GitHub и локальных проектов"
+authors = [{name = "Jwu contributors"}]
 readme = "README.md"
 requires-python = ">=3.10,<4.0"
 dependencies = [
@@ -23,16 +21,28 @@ dependencies = [
 
 [project.scripts]
 jwu = "jwu.cli.main:app"
+jwu_git = "jwu.cli.git_proxy:main"
 jwu-mcp = "jwu.mcp_server:main"
 jwu-git-guard = "jwu.core.gitguard:main"
 
-# Встроенные аддоны — тем же механизмом, что и внешние: их можно выключить (jwu addons disable).
+# Встроенные аддоны поставляются с ядром. claude-workers обязателен.
 [project.entry-points."jwu.addons"]
 telegram = "jwu.builtin.telegram"
+claude-workers = "jwu.builtin.claude_workers"
 
 [tool.poetry]
 packages = [{include = "jwu", from = "src"}]
 include = [
+    { path = "dashboard/opencode/README.md", format = ["sdist", "wheel"] },
+    { path = "dashboard/opencode/agent.py", format = ["sdist", "wheel"] },
+    { path = "dashboard/opencode/bridge.mjs", format = ["sdist", "wheel"] },
+    { path = "dashboard/opencode/launch.mjs", format = ["sdist", "wheel"] },
+    { path = "dashboard/opencode/package.json", format = ["sdist", "wheel"] },
+    { path = "dashboard/opencode/init.js", format = ["sdist", "wheel"] },
+    { path = "dashboard/opencode/plugin.toml", format = ["sdist", "wheel"] },
+    { path = "dashboard/src/live/index.html", format = ["sdist", "wheel"] },
+    { path = "dashboard/src/live/*.js", format = ["sdist", "wheel"] },
+    { path = "dashboard/src/*.css", format = ["sdist", "wheel"] },
     { path = "src/jwu/skill_bundles/**", format = ["sdist", "wheel"] },
     { path = "src/jwu/agents/*.md", format = ["sdist", "wheel"] },
 ]
@@ -47,3 +57,5 @@ build-backend = "poetry.core.masonry.api"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+tmp_path_retention_policy = "failed"
+tmp_path_retention_count = 3

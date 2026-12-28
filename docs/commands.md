@@ -1,28 +1,208 @@
 # Команды
 
-У большинства команд есть `--json`; у всех пишущих наружу — превью без `--yes`.
-Воркспейс по умолчанию — по текущей папке (привязанной или папке копий работ `jobs.dir`), явно — `jwu -W <имя> <команда>`.
+[Документация](README.md) · [Установка](setup.md) · [CLI и MCP](local-operations.md)
 
-| Группа | Команды |
+В примерах `atlas` — имя воркспейса, `3` — номер работы внутри него,
+`AT-124` — задача, `82` — PR. Подставьте свои значения. Глобальный
+`-W` (`--workspace`) ставится перед командой. Справка: `jwu --help`,
+`jwu job --help`, `jwu job show --help`.
+
+## Обзор проекта
+
+```bash
+jwu workspace current
+jwu -W atlas todo --no-refresh --json
+jwu -W atlas plan now
+jwu -W atlas plan next --slots 2
+jwu -W atlas jobs --status active
+jwu -W atlas jobs --on today
+```
+
+`todo --no-refresh` показывает кеш, `--refresh` запрашивает синхронизацию.
+Без этих флагов CLI может обновить устаревшую доску. У общего MCP
+[свой порядок обновления](agents.md). Для постоянного наблюдения:
+
+| Где смотреть | Команда |
 |---|---|
-| установка | `install [--for claude\|cursor\|both]`, `install-claude-skills`, `doctor`, `addons list\|enable\|disable` ([addons.md](addons.md)), `update [--check]`, `configure [export\|import]`, `auth check`, `statusline [install\|uninstall\|preview]` |
-| проект | `init`, `workspace jobs-dir`, `workspace list\|create\|use\|current\|show\|provider\|add-path\|remove-path\|tag\|paths\|rename\|delete\|migrate\|thresholds`, `rule add\|list\|show\|edit\|rm`, `guide [show\|add\|rm]` |
-| чтение | `todo [номера] [-g simple\|fixes\|todo\|review] [-s сессия]`, `tasks`, `task`, `attachments`, `prs`, `pr [--diff [--numbered]\|--download]`, `video-frames`, `builds`, `build`, `branches`, `mentions list`, `changes`, `sync`, `action day-analyze`, `review queue\|agents\|history\|compare\|misses` |
-| память | `job start\|add\|link\|status\|done [--summary] --lifecycle-token TOKEN\|reopen --lifecycle-token TOKEN\|cancel\|delete\|show\|handoff\|worktree\|push\|ports\|resource\|resources\|reconcile`, `disk`, `sweep [--only] [--force]`, `jobs`, `note`, `notes`, `feature …`, `features`, `plan list\|show\|now\|next\|create\|edit\|add\|step`, `stats tools`, `mentions read\|archive`, `memory export\|import\|sync` |
-| задачи Jira | `issue create\|edit\|link\|transition\|transitions\|attach\|similar\|link-types`, `comment`, `comment-edit`, `comment-delete` |
-| время | `worklog`, `worklog-chain`, `worklog-tz`, `worklog-edit`, `worklog-delete`, `worklogs` |
-| PR | `pr-create`, `pr-edit`, `pr-review`, `pr-comment`, `pr-comment-edit`, `pr-comment-delete`, `pr-task list\|add\|done\|reopen\|edit\|delete` |
-| интеграции | `confluence setup\|page\|children\|search\|create\|update`, `zephyr setup\|projects\|fields\|folders\|case\|search\|for-issue\|create\|update\|link\|folder-create\|rules`, `ssh add\|list\|rm\|config\|install\|uninstall`, `voice show\|collect\|examples\|agent\|analysis\|feedback` |
-| git | `git local-merge` ([предпросмотр и применение](git.md#слияние-двух-локальных-веток)), `git policy show\|init\|edit\|export\|import\|check`, `git repo list\|set\|rm`, `git rule add\|rm\|move`, `git grant [N] [--deny]`, `git grants`, `git log`, `git hook install\|uninstall\|status` — [git.md](git.md) |
-| воркеры | `worker orchestrator [--name] [--off]`, `worker start <имя> --task\|--task-file [--cwd] [--job]`, `worker list`, `worker report working\|waiting\|stuck\|done [--note]`, `worker stop <имя> [--force]` |
-| фон и данные | `daemon run\|install\|uninstall\|status\|kick`, `notify status\|settings\|test\|poll`, `backup`, `restore`, `db stats\|prune\|vacuum`, `dashboard` |
+| Терминальная панель | `jwu -W atlas dashboard` |
+| Веб-панель только для чтения | `jwu web --allow atlas` |
+| [Вкладка OpenCode Desktop](../dashboard/opencode/README.md#установка-из-wheel) после установки плагина | `jwu web --opencode --allow atlas` |
+| Фоновая синхронизация и [уведомления](notifications.md) | `jwu daemon status`, `jwu -W atlas notify status` |
 
-Для `job report-start`, `job report-ready` и уборки по точному ID см. [Временные отчёты работы](job-reports.md).
+`web` запускается в отдельном терминале владельца. Повторите `--allow` для
+каждого разрешённого воркспейса. В режиме `--opencode` доступ получат все
+клиенты и плагины этого сервера. `--admin` расширяет права; проверьте
+получателей доступа до включения.
 
-`git local-merge` по умолчанию показывает план. Для применения передайте
-`--apply --expected-source <SHA> --expected-target <SHA> --expected-plan <plan_id>`
-со значениями из одного предпросмотра. Для простых текстовых конфликтов передайте
-`--resolutions` (JSON: путь → полный текст) и в новом превью, и при применении. Уровень `local_merge` проверяется для цели;
-при `ask` добавьте `--yes` только после согласия на этот план. [Пример и правила допуска](git.md#слияние-двух-локальных-веток).
+## Работы и планы
 
-Подробнее по каждой — `jwu <команда> --help`.
+Для продолжения проверьте исполнителя, копию, результат и ресурсы:
+
+```bash
+jwu -W atlas job inspect 3 --json
+jwu -W atlas job show 3 --summary
+jwu -W atlas job resources 3 --json
+```
+
+`job show 3 --json` возвращает полный журнал и `lifecycle_token`.
+Для защищённых изменений используйте версию, полученную до согласования.
+При смене версии или исполнителя остановитесь и [сверьте состояние](job-recovery.md).
+
+Для **нового** цикла выберите один способ:
+
+- **С доски:** передайте в `todo` пары `--key` и `--revision` из одного
+  показа `todo --json`. Проверьте `taken` и `skipped`. Работа уже создана
+  для каждого взятого пункта. Номер строки нужен только для отображения.
+- **Вручную:** `jwu -W atlas job start --title "Проверить фильтры"` создаёт
+  работу без привязки. Для задачи используйте `jwu -W atlas job start AT-124`,
+  для локальной фичи — `job start --feature` с её ключом. Каждый вызов
+  начинает новый цикл. При потере ответа сначала проверьте `jobs`.
+- **По [плану](plans.md):** добавьте к ручному старту `--step PLAN-1/1`.
+  Шаг должен быть доступен в активном плане. Создание и привязка выполняются
+  вместе. Для просмотра используйте `plan list`, `plan show PLAN-1`,
+  `plan step PLAN-1/1`.
+
+Для записи решения в журнал ручной работы:
+
+```bash
+jwu -W atlas job add 3 "Проверяем фильтры на синтетических данных" --kind decision
+```
+
+Для паузы есть `job status 3 paused`, для возврата из паузы или отмены —
+`job reopen 3`, для завершения — `job done 3 --summary "Фильтры проверены"`.
+В каждой команде укажите `--lifecycle-token` с исходным значением.
+`done` — окончательный статус. Закрытие сохраняет ресурсы.
+См. [временные отчёты](job-reports.md) и [порядок уборки](workflow.md).
+
+Для сверки старой связи `jwu -W atlas plan review-link PLAN-1/1 3 confirm`
+показывает превью. Чтобы снять связь, выберите `reject`. После проверки
+шага, работы и даты создания повторите с `--yes --preview-token TOKEN`
+из того же превью. Доказательства прежней работы не переносятся.
+
+## Выбор объёма ответа
+
+Для подключённых Jira и Bitbucket можно запрашивать отдельные страницы.
+Задайте `--project` и `--repo` у команд PR, если репозиторий отличается
+от настроенного по умолчанию.
+
+```bash
+jwu -W atlas tasks --offset 0 --limit 20 --json
+jwu -W atlas task AT-124 --brief --json
+jwu -W atlas task AT-124 --comments-offset 0 --comments-limit 10 --json
+jwu -W atlas pr 82 --brief
+jwu -W atlas pr 82 --page threads --start 0
+jwu -W atlas pr-diff 82 --include 'src/*' --exclude '*/generated/*' --json
+```
+
+- В Jira передавайте `next` как `--offset`, даже если фильтр упоминаний
+  оставил пустую страницу. Краткая карточка и выборка комментариев доступны
+  также для Support.
+- В Bitbucket `--brief` пропускает обсуждения и CI. Для `--page threads`
+  или `--page commits` передавайте `next_start` как `--start`. Проверьте
+  `complete`, `error`, `retry_start`. При повторе замените неполную страницу.
+- `pr-diff` и `pr 82 --diff` поддерживают повторяемые `--include` и `--exclude`.
+  Проверяются оба пути переименования, исключение важнее. `--context`
+  и `--ignore-whitespace` доступны в Bitbucket. `files` строится до ограничения
+  `--max-chars`. Проверьте `truncated_jwu` и `truncated_upstream`: `null`
+  означает, что полнота не подтверждена.
+
+### Вложения
+
+`jwu -W atlas attachments AT-124` выводит список. `--download` скачивает
+файлы без распаковки, видео нужно указать явно через `--kind video`.
+`--download --extract` распаковывает ZIP и TAR в отдельные каталоги,
+до 10 000 элементов и 1 ГиБ на архив. Ссылки и специальные файлы исключены.
+Для вложений PR используйте `jwu -W atlas pr 82 --download`.
+
+По умолчанию файлы разделены по воркспейсу, источнику и объекту внутри
+`<tmp>/jwu/attachments/`. `--dest` задаёт другую папку. При совпадении имён
+появится суффикс, поэтому берите путь из `downloaded[].path`. Диск назначения
+должен поддерживать жёсткие ссылки. `--low-disk-ok` допускается только после
+согласования использования мягкого резерва. Жёсткий порог остаётся в силе.
+
+## Запись и подтверждение
+
+Проверьте адресата, текст, видимость, ревизию и последствия действия.
+У команд разные режимы подтверждения: `--json` сам по себе **не гарантирует**
+просмотр без записи. Уточните поведение через `--help`. Передавайте `--yes`
+только после согласия на показанное действие. При изменении данных обновите
+превью, при неизвестном результате проверьте фактическое состояние.
+
+### Автотесты PR
+
+Проверьте `jwu -W atlas builds 82 --json`. При `queued` или `running`
+избегайте повторного запуска. Если подключён аддон запуска автотестов,
+согласуйте PR, полный SHA его HEAD и параметры. Затем, подставив согласованный
+SHA в `HEAD_SHA`, выполните:
+
+```bash
+jwu -W atlas pr-autotests-run 82 --expected-head "$HEAD_SHA" --option maxfail=10
+```
+
+`--option` можно повторять. При смене ревизии или параметров нужно новое решение.
+
+### Доступ к стенду по SSH
+
+`jwu -W atlas ssh policy test` показывает правила для стенда `test`.
+Для встроенного `jwu_ssh` по умолчанию действует `deny`. Владелец меняет
+[правила SSH](integrations.md) в своём терминале. Если запрошен допуск,
+подставьте его номер в `jwu -W atlas ssh grant 15`. Проверьте действие
+и цель перед подтверждением. Допуск действует один раз в течение 10 минут.
+Для отказа используйте `jwu -W atlas ssh grant 15 --deny`.
+
+## Повтор записи времени
+
+Для проверки цепочки в Jira без отправки:
+
+```bash
+jwu -W atlas worklog-chain --on today --start 10:00 --item 'AT-124|30m|Проверка фильтров' --json
+```
+
+В `checks` значение `confirmed` означает, что Jira подтвердила ранее
+полученный ID, `new` — новую строку. `written` содержит только новые записи.
+`existing` означает совпадение без подтверждённого ID, `unknown` — неизвестный
+исход. В обоих случаях запись останавливается, даже с `--yes`. Сверьте день
+и ID в Jira, отдельно согласуйте остаток.
+
+Для одного `unknown` повторите исходные задачу, дату, время, пояс,
+длительность и комментарий с `--reconcile-id ID`. После проверки превью
+подтвердите локальную отметку. Требуется единственное точное совпадение
+с Jira. Новая запись не отправляется. Сверка действует в пределах базы
+и воркспейса.
+
+## Ресурсы и удаление
+
+- `jwu -W atlas disk --details --json` измеряет копии и отчёты работ.
+  Данные Docker, базы и резервных копий относятся ко всей установке.
+  `unmeasured` обозначает неполные замеры. Занятый объём не гарантирует
+  такую же экономию после удаления. `--min` и `--hard` меняют пороги.
+- `jwu sweep --json` показывает общую инвентаризацию. Удаление здесь
+  недоступно. Проверьте полноту сведений о Docker.
+- `jwu -W atlas git patches` показывает просроченные патчи с проверенной
+  привязкой. После согласования списка повторите с `--yes --preview-token TOKEN`.
+  Старые патчи без привязки и ссылки `refs/jwu/backup/` обрабатываются отдельно.
+- `jwu workspace delete atlas --json` показывает состав удаления из базы.
+  Проверьте `rows`, `open_jobs`, `resources`, `blocked`, заранее сохраните
+  резервную копию. После закрытия работ и сверки ресурсов получите новое
+  превью. Только после подтверждения владельца используйте
+  `jwu workspace delete atlas --yes --preview-token TOKEN`. Будут удалены
+  настройки, секреты, правила и история воркспейса. Файлы проекта, внешние
+  задачи и прежние копии сохранятся. В MCP доступно только превью.
+
+## Где искать остальные команды
+
+| Задача | Команды и справка |
+|---|---|
+| [Установка, доступы и данные](setup.md) | `install`, `init`, `workspace`, `configure`, `auth check`, `doctor`, `update`, `backup`, `restore`, `memory`, `db` |
+| [Задачи, PR и учёт времени](tasks-and-prs.md) | `issue`, `comment`, `prs`, `pr-create`, `pr-edit`, `pr-review`, `pr-reviewers`, `pr-comment`, `pr-task`, `worklogs` |
+| [История ревью](review-history.md) | `review queue`, `review history`, `review compare`, `review misses`, `review fate` |
+| [Git](git.md) | `git policy`, `git repo`, `git rule`, `git grant`, `git local-merge`, `git commit-push`, `git log` |
+| [Интеграции](integrations.md) и [аддоны](addons.md) | `confluence`, `zephyr`, `ssh`, `addons list` |
+| [Профиль и наблюдение за агентами](agents.md) | `voice`, `statusline`, `stats tools`, `workspace chat-target` |
+
+`worker start`, `list`, `report`, `stop` встроенного аддона `claude-workers`
+управляют внешними запусками Claude Remote Control. Чатами OpenCode управляет
+сам клиент. Для остановки внешнего запуска сначала проверьте
+`jwu -W atlas worker stop NAME --json`. Если нужна пауза связанных работ,
+добавьте `--force` уже в превью. После согласования замените `--json`
+на `--yes --preview-token TOKEN`, сохранив остальные аргументы.

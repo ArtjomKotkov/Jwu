@@ -3,18 +3,19 @@
 Проверка — последний релиз GitHub-репозитория jwu против исполняемой версии. Обновление —
 теми же руками, что и скилл jwu-update, но одной командой:
 
-1. копия БД (``state.db.pre-update-<версия>-<дата>`` в каталоге бэкапов);
+1. проверенная копия БД и отдельная приватная копия настроек и профилей;
 2. ``pipx install --force`` — из тега релиза на GitHub, а если jwu стоит из папки (разработка),
    то из той же папки;
 3. аддоны, вколотые в venv jwu (``pipx inject``), — обратно, с теми же источниками и ``-e``:
    переустановка venv их теряет;
-4. ``jwu install`` (скиллы, субагенты, MCP) и перезапуск демона с прежним интервалом.
+4. перезапуск установленного демона с прежним интервалом и проверка запуска CLI.
 
 Запущенные MCP-серверы в сессиях остаются на старом коде до ``/mcp``.
 """
 
 from __future__ import annotations
 
+import html
 import json
 import os
 import re
@@ -24,10 +25,14 @@ from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
 from typing import Callable, Optional
+from urllib.parse import unquote, urlsplit
 
 from .. import __version__
 
-REPO = "ArtjomKotkov/Jwu"
+CLIENT_INSTALL_HINT = (
+    "Для обновления скиллов, агентов и настроек MCP отдельно выполни jwu install --for <клиент>. "
+    "Выбери claude, cursor, codex, opencode, both (claude + cursor) или all (все четыре)."
+)
 CHECK_META = "update:checked"         # когда последний раз смотрели релиз (дата) — глобальный meta
 NOTIFIED_META = "update:notified"     # о какой версии уже сказали в бот
 SNOOZE_META = "update:snooze_until"   # «отложить на 3 дня» — до какой даты молчим
@@ -50,7 +55,10 @@ def _run(cmd: list[str]) -> tuple[int, str]:
 
 
 def repo() -> str:
-    return os.environ.get("JWU_UPDATE_REPO") or REPO
+    value = os.environ.get("JWU_UPDATE_REPO", "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+", value) or value.split("/")[-1] in {".", ".."}:
+        raise UpdateError("Для проверки релизов укажите JWU_UPDATE_REPO в формате owner/repository")
+    return value
 
 
 # --------------------------------------------------------------------------- #
@@ -90,10 +98,11 @@ def latest_release(client=None) -> Release:
     """Последний релиз на GitHub (без черновиков и пре-релизов)."""
     from .http import new_client
 
+    source = repo()
     own = client is None
     client = client or new_client(timeout=15)
     try:
-        resp = client.get(f"https://api.github.com/repos/{repo()}/releases/latest",
+        resp = client.get(f"https://api.github.com/repos/{source}/releases/latest",
                           headers={"Accept": "application/vnd.github+json"})
     except Exception as exc:  # noqa: BLE001
         raise UpdateError(f"GitHub недоступен: {exc}") from exc
@@ -101,9 +110,11 @@ def latest_release(client=None) -> Release:
         if own:
             client.close()
     if resp.status_code >= 400:
-        raise UpdateError(f"GitHub ответил {resp.status_code} на запрос релиза {repo()}")
+        raise UpdateError(f"GitHub ответил {resp.status_code} на запрос релиза {source}")
     data = resp.json()
     tag = str(data.get("tag_name") or "")
+    if not tag:
+        raise UpdateError("В ответе GitHub нет тега релиза")
     return Release(version=tag.lstrip("v"), tag=tag, url=str(data.get("html_url") or ""),
                    notes=str(data.get("body") or "").strip())
 
@@ -123,10 +134,41 @@ def check(client=None, *, current: str = __version__) -> dict:
 class Install:
     source: str                      # путь до папки или URL, откуда ставили jwu
     injected: list[dict] = field(default_factory=list)   # [{name, source, editable}]
+    editable: bool = False
+
+    @property
+    def folder(self) -> Optional[Path]:
+        if self.source.startswith("file:"):
+            url = urlsplit(self.source)
+            if url.netloc not in ("", "localhost"):
+                raise UpdateError("Ожидался локальный путь установки jwu")
+            path = Path(unquote(url.path))
+        elif "://" in self.source or self.source.lower() == "jwu":
+            return None
+        elif self.source:
+            path = Path(self.source).expanduser()
+        else:
+            raise UpdateError("pipx не сообщил источник установки jwu")
+        if not path.is_dir() or not os.access(path, os.R_OK | os.X_OK):
+            raise UpdateError("Исходная папка jwu недоступна. Восстановите её перед обновлением.")
+        return path.absolute()
 
     @property
     def from_folder(self) -> bool:
-        return bool(self.source) and Path(self.source).expanduser().is_dir()
+        return self.folder is not None
+
+    def release_repo(self) -> str:
+        source = repo()
+        if self.source.lower() != "jwu" and not re.fullmatch(
+            rf"(?:git\+)?(?:https://|ssh://git@)github\.com/{re.escape(source)}(?:\.git)?/?(?:@[^#]+)?",
+            self.source, re.IGNORECASE,
+        ):
+            raise UpdateError("Источник установки не совпадает с JWU_UPDATE_REPO. Смена источника отменена.")
+        return source
+
+
+def _editable(pkg: dict) -> bool:
+    return any(arg in ("-e", "--editable") for arg in pkg.get("pip_args") or [])
 
 
 def current_install(runner: Runner = _run) -> Install:
@@ -141,8 +183,9 @@ def current_install(runner: Runner = _run) -> Install:
     injected = []
     for name, pkg in (meta.get("injected_packages") or {}).items():
         injected.append({"name": name, "source": str(pkg.get("package_or_url") or name),
-                         "editable": "--editable" in (pkg.get("pip_args") or []) or "-e" in (pkg.get("pip_args") or [])})
-    return Install(source=str(main.get("package_or_url") or ""), injected=injected)
+                         "version": pkg.get("package_version"),
+                         "editable": _editable(pkg)})
+    return Install(source=str(main.get("package_or_url") or ""), injected=injected, editable=_editable(main))
 
 
 # --------------------------------------------------------------------------- #
@@ -150,19 +193,38 @@ def current_install(runner: Runner = _run) -> Install:
 # --------------------------------------------------------------------------- #
 
 
-def _backup_db(version: str) -> Optional[Path]:
+def _backup_db(version: str, db: Optional[Path] = None) -> Optional[Path]:
     from .config import data_dir, db_path
-    from .maintenance import _sqlite_copy
+    from .maintenance import ensure_db_available
+    from .recovery import verified_copy
 
-    db = db_path()
+    db = db or db_path()
+    ensure_db_available(db)
     if not db.exists():
         return None
-    bdir = data_dir() / "backups"
-    bdir.mkdir(parents=True, exist_ok=True)
-    dest = bdir / f"{db.name}.pre-update-{version}-{date.today().isoformat()}"
-    if not dest.exists():
-        _sqlite_copy(db, dest)
-    return dest
+    return verified_copy(db, data_dir() / "backups", f"{db.name}.pre-update-{version}-{date.today()}")
+
+
+def _prepare_update(inst: Install) -> tuple[Optional[Path], Path]:
+    import sqlite3
+    from contextlib import ExitStack
+
+    from .config import data_dir, db_path
+    from .recovery import private_settings
+
+    db = db_path()
+    with ExitStack() as stack:
+        existed = db.exists()
+        if existed:
+            guard = sqlite3.connect(db.absolute().as_uri() + "?mode=rw", uri=True)
+            stack.callback(guard.close)
+            guard.execute("BEGIN IMMEDIATE")
+        backup = _backup_db(__version__, db)
+        settings = private_settings(data_dir() / "backups", __version__,
+                                    {p["name"]: p.get("version") for p in inst.injected}, backup)
+        if db != db_path() or db.exists() != existed or existed != (backup is not None):
+            raise UpdateError("Путь или наличие БД изменились при подготовке")
+        return backup, settings
 
 
 def daemon_interval() -> Optional[int]:
@@ -180,29 +242,33 @@ def daemon_interval() -> Optional[int]:
 
 def plan(target: Optional[Release], inst: Install) -> list[list[str]]:
     """Команды обновления по порядку (без бэкапа — его делает run)."""
-    if inst.from_folder:
-        spec = inst.source
+    folder = inst.folder
+    if folder is not None:
+        spec = str(folder)
     elif target is not None:
-        spec = f"git+https://github.com/{repo()}.git@{target.tag}"
+        spec = f"git+https://github.com/{inst.release_repo()}.git@{target.tag}"
     else:
         raise UpdateError("Нет ни папки, откуда стоит jwu, ни релиза — ставить нечего")
-    cmds = [["pipx", "install", "--force", spec]]
+    cmds = [["pipx", "install", "--force", *(["-e"] if folder and inst.editable else []), spec]]
     for pkg in inst.injected:
         cmds.append(["pipx", "inject", "--force", "jwu", *(["-e"] if pkg["editable"] else []), pkg["source"]])
-    jwu = shutil.which("jwu") or "jwu"
-    cmds.append([jwu, "install"])
     interval = daemon_interval()
     if interval is not None:
+        jwu = shutil.which("jwu") or "jwu"
         cmds.append([jwu, "daemon", "install", "--interval", str(interval)])
     return cmds
 
 
 def run(target: Optional[Release], *, runner: Runner = _run, log: Callable[[str], None] = print,
         inst: Optional[Install] = None) -> dict:
-    """Обновить: бэкап → pipx → аддоны → jwu install → демон. Ошибка шага — стоп с UpdateError."""
+    """Обновить: бэкап → pipx → аддоны → демон → проверка CLI. Ошибка шага — стоп с UpdateError."""
     inst = inst or current_install(runner)
     cmds = plan(target, inst)
-    backup = _backup_db(__version__)
+    try:
+        backup, settings = _prepare_update(inst)
+    except Exception as exc:
+        raise UpdateError(f"Обновление остановлено: не удалось проверить точку возврата: {exc}") from exc
+    log(f"приватная копия настроек: {settings}")
     if backup:
         log(f"копия БД: {backup}")
     for cmd in cmds:
@@ -213,8 +279,10 @@ def run(target: Optional[Release], *, runner: Runner = _run, log: Callable[[str]
     code, out = runner([shutil.which("jwu") or "jwu", "--help"])
     if code != 0:
         raise UpdateError(f"jwu после обновления не запускается: {out[-600:]}")
+    log(CLIENT_INSTALL_HINT)
     return {"ok": True, "from": __version__, "source": inst.source if inst.from_folder else (target.tag if target else ""),
-            "addons": [p["name"] for p in inst.injected], "backup": str(backup or ""), "steps": len(cmds)}
+            "addons": [p["name"] for p in inst.injected], "backup": str(backup or ""),
+            "settings_backup": str(settings), "steps": len(cmds)}
 
 
 # --------------------------------------------------------------------------- #
@@ -233,9 +301,8 @@ def _notes_short(notes: str, limit: int = 1500) -> str:
 
 
 def offer_text(info: dict) -> str:
-    import html
-
     lines = [f"⬆️ <b>Вышел jwu {html.escape(info['latest'])}</b> · у тебя {html.escape(info['current'])}"]
+    lines += ["", html.escape(CLIENT_INSTALL_HINT)]
     if info.get("notes"):
         lines += ["", html.escape(_notes_short(info["notes"]))]
     if info.get("url"):
@@ -246,12 +313,18 @@ def offer_text(info: dict) -> str:
 def due_offer(store, *, today: Optional[date] = None, client=None) -> Optional[dict]:
     """Пора ли предложить обновление: раз в день смотрим релиз; о версии говорим один раз,
     «отложить» — молчим SNOOZE_DAYS дней. → info для offer_text или None."""
+    if not os.environ.get("JWU_UPDATE_REPO", "").strip():
+        return None
     today = today or date.today()
     if (store.get_meta(CHECK_META) or "") == today.isoformat():
         return None
     snooze = store.get_meta(SNOOZE_META) or ""
     if snooze and today.isoformat() < snooze:
         return None
+    inst = current_install()
+    if inst.from_folder:
+        return None
+    inst.release_repo()
     info = check(client)
     store.set_meta(CHECK_META, today.isoformat())
     if not info["newer"]:
@@ -291,8 +364,9 @@ def handle_callback(store, data: str) -> tuple[str, dict]:
         return f"⏰ Ок, напомню не раньше {date.fromisoformat(until).strftime('%d.%m')}.", {}
     if action == "go":
         pid = start_detached()
-        return (f"⬆️ Обновляю (процесс {pid}). Демон перезапустится — итог пришлю сюда. "
-                "В сессиях агента потом переподключи jwu (/mcp)."), {}
+        return (f"⬆️ Обновляю (процесс {pid}). Итог пришлю сюда.\n"
+                f"После успешного обновления: {html.escape(CLIENT_INSTALL_HINT)}\n"
+                "В сессиях агента переподключи jwu (/mcp)."), {}
     return "Эта кнопка устарела.", {}
 
 

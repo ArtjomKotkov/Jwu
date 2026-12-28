@@ -87,11 +87,12 @@ class ReviewError(ValueError):
 
 
 def ensure_schema(conn) -> None:
-    conn.executescript(SCHEMA)
+    from .schema_sql import execute_schema
+
+    execute_schema(conn, SCHEMA)
     cols = {r[1] for r in conn.execute("PRAGMA table_info(review_findings)")}
     if "link_manual" not in cols:      # 3.4.0 → 3.4.1: ручные связи не пересчитываются
         conn.execute("ALTER TABLE review_findings ADD COLUMN link_manual INTEGER NOT NULL DEFAULT 0")
-        conn.commit()
 
 
 def _now() -> str:
@@ -291,7 +292,6 @@ def add_round(store: "Store", pr: PRRef, *, side: str, label: str = "", findings
     этого PR: похожая — звено её цепочки (``same_as``).
     → {round_id, added, matched: [{id, same_as}], skipped: bool}
     """
-    ensure_schema(store.conn)
     if side not in SIDES:
         raise ReviewError(f"side: {' | '.join(SIDES)}")
     ts = _ts(ts)
@@ -384,7 +384,6 @@ def set_fate(store: "Store", ids: Iterable[int], fate: str, *, reason: str = "",
     rejected / out_of_pr / fabricated — только с доводом: без него следующий ревьюер не поймёт,
     почему не поднимать.
     """
-    ensure_schema(store.conn)
     if fate and fate not in FATES:
         raise ReviewError(f"fate: {' | '.join(FATES)} (или пусто — снять)")
     if fate in REJECTED and not reason.strip():
@@ -446,7 +445,6 @@ def import_job_reviews(store: "Store", pr: PRRef, source_branch: str = "") -> in
     Коммит записи берётся, только если её ветка — ветка PR (``source_branch``): запись, сделанная
     из другой папки, несёт чужой HEAD, и сверка «на том же коде» по нему соврала бы.
     """
-    ensure_schema(store.conn)
     added = 0
     for job in store.jobs_for_pr(pr.pr_id, pr.project, pr.repo):
         for rec in job.records:
@@ -477,7 +475,6 @@ def import_pr_comments(store: "Store", pr: PRRef, comments: list, me: str = "") 
     Берутся треды верхнего уровня не от меня: на строку кода (file) или с задачами на них.
     Задачи треда все закрыты, а судьбы ещё нет — «исправлено» (по задачам PR).
     """
-    ensure_schema(store.conn)
     me = (me or "").casefold()
     added = 0
     for c in comments:
@@ -530,9 +527,7 @@ class Issue:
 
 def issues(store: "Store", pr: PRRef, *, ensure: bool = True) -> tuple[list[Issue], list[dict]]:
     """Находки PR → проблемы (цепочки) с состоянием; второе — круги PR."""
-    if ensure:
-        ensure_schema(store.conn)
-    elif store.conn.execute(
+    if not ensure and store.conn.execute(
         "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('review_rounds', 'review_findings')"
     ).fetchone()[0] != 2:
         return [], []
@@ -631,6 +626,43 @@ def _gone_tail(issue: Issue) -> str:
     return f" → нет в круге {_day(rd['ts'])}{at}"
 
 
+def compare_service(svc, ref, label):
+    return compare_all(svc.store, ref, label)
+
+
+def record_round(svc, ref, **values):
+    return add_round(svc.store, ref, **values)
+
+
+def checked_at(svc, pr):
+    return svc.store.get_workspace_meta(f"review:checked:{pr.project}/{pr.repository}#{pr.id}")
+
+
+def cached_history(path, workspace, project, repo, pr_id, max_chars=MAX_CHARS, *, exact=False) -> dict:
+    """Open only the existing database. Do not initialize clients, migrate or register sessions."""
+    from .store import Store
+    from .workspaces import config_for_workspace, resolve_workspace
+
+    with Store(path, read_only=True) as store:
+        ws = store.get_workspace_by_slug(workspace) if exact else resolve_workspace(store, explicit=workspace)
+        if not ws or ws.archived:
+            raise ReviewError("Укажите точный slug активного воркспейса")
+        store.use_workspace(ws.id)
+        if not project or not repo:
+            cfg = config_for_workspace(store, ws)
+            if ws.provider == "github":
+                project = project or cfg.github.owner
+                repo = repo or next(iter(cfg.github.repo_list), "")
+            else:
+                project = project or cfg.bitbucket.project
+                repo = repo or cfg.bitbucket.repo
+        if not project or not repo or pr_id <= 0:
+            raise ReviewError("Нужен точный PR: проект, репозиторий и номер")
+        result = history(store, PRRef(pr_id, project, repo), max_chars=max_chars, ensure=False)
+        return {**result, "cached": True, "project": project, "repo": repo, "pr_id": pr_id, "workspace": ws.slug,
+                "checked_at": store.get_workspace_meta(f"review:checked:{project}/{repo}#{pr_id}")}
+
+
 def history(store: "Store", pr: PRRef, max_chars: int = MAX_CHARS, *, ensure: bool = True) -> dict:
     """Выжимка для ревьюера: отклонено и почему · исправлено (проверить регрессию) · открыто.
 
@@ -641,8 +673,7 @@ def history(store: "Store", pr: PRRef, max_chars: int = MAX_CHARS, *, ensure: bo
     found, rounds = cache
     name = f"{pr.project}/{pr.repo} " if pr.project or pr.repo else ""
     if not rounds:
-        md = (f"## История ревью PR {name}#{pr.pr_id}\n\nКругов ревью нет: ни записей ревью в работах по "
-              "этому PR, ни замечаний в тредах.")
+        md = f"## История ревью PR {name}#{pr.pr_id}\n\nКругов ревью нет в локальной истории."
         return {"markdown": md, "rounds": 0, "counts": {}, "rejected_repeats": 0, "findings": []}
 
     counts: dict[str, int] = {}
@@ -908,7 +939,6 @@ def misses(store: "Store", days: int = 30, examples: int = 3) -> dict:
     Отклонённое, «вне PR», «не подтвердилось» и дубли в пропуски не идут.
     → {prs, compared, matched, only_local, only_external, categories: [{name, count, examples}], markdown}
     """
-    ensure_schema(store.conn)
     since = datetime.now(timezone.utc).timestamp() - days * 86400
     since_iso = datetime.fromtimestamp(since, timezone.utc).isoformat(timespec="seconds")
     prs = store.conn.execute(
@@ -972,8 +1002,7 @@ def misses_line(store: "Store", days: int = 30) -> str:
 
 def brief(store: "Store", pr: PRRef) -> Optional[dict]:
     """Коротко для сборок и доски, без сети: последний внешний круг против прошлого. None — кругов нет."""
-    ensure_schema(store.conn)
-    cache = issues(store, pr)
+    cache = issues(store, pr, ensure=False)
     if not cache[1]:
         return None
     diff = round_diff(store, pr, _cache=cache)

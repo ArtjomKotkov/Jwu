@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -12,7 +13,7 @@ import httpx
 
 from .http import new_client
 
-from .models import Issue
+from .models import Comment, Issue, link_inline_images
 
 DEFAULT_FIELDS = "summary,status,assignee,reporter,priority,created,updated,resolution"
 DETAIL_FIELDS = DEFAULT_FIELDS + ",description,comment,issuelinks,attachment"
@@ -132,7 +133,32 @@ def _by_id(item: dict, fallback_name: str) -> dict:
     return {"id": str(value_id)} if value_id else {"name": fallback_name}
 
 
-def check_create_fields(meta: dict, fields: dict) -> dict:
+def _custom_value(field: dict, value: str):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("нужно непустое строковое значение")
+    schema = field.get("schema") or {}
+    kind = schema.get("type")
+    choices = field.get("allowedValues") or []
+    if choices:
+        matches = [x for x in choices if isinstance(x, dict) and value in
+                   (x.get("name"), x.get("value"), str(x.get("id", "")))]
+        if len(matches) != 1:
+            raise ValueError("значение отсутствует в списке или неоднозначно")
+        if kind == "option" and matches[0].get("id"):
+            return {"id": str(matches[0]["id"])}
+    if kind == "user" and not any(c.isspace() for c in value):
+        return {"name": value}
+    epic = str(schema.get("custom", "")).endswith(":gh-epic-link")
+    if kind == "issue" or epic:
+        if not re.fullmatch(r"[A-Z][A-Z0-9_]*-[1-9]\d*", value):
+            raise ValueError("нужен ключ задачи")
+        return value if epic else {"key": value}
+    if kind == "string":
+        return value
+    raise ValueError("тип поля или значение не поддерживается")
+
+
+def check_create_fields(meta: dict, fields: dict, custom_fields: dict | None = None) -> dict:
     """Сверить будущий payload с ``createmeta`` проекта ДО отправки и привести его к id.
 
     У разных проектов свои обязательные поля и свои наборы типов задач, поэтому вслепую
@@ -169,11 +195,14 @@ def check_create_fields(meta: dict, fields: dict) -> dict:
         )
         return result
 
-    type_meta = next(
-        (t for t in meta.get("issuetypes") or []
-         if str(t.get("name", "")).lower() == wanted_type.lower()),
-        None,
-    )
+    if result["project"].casefold() != fields["project"]["key"].casefold():
+        problems.append("Метаданные другого проекта")
+        return result
+    matches = [t for t in meta.get("issuetypes") or [] if str(t.get("name", "")).casefold() == wanted_type.casefold()]
+    if len(matches) > 1:
+        problems.append("Неоднозначное имя типа задачи")
+        return result
+    type_meta = matches[0] if matches else None
     if type_meta is None:
         problems.append(
             f"Тип задачи «{wanted_type}» недоступен в проекте {result['project']}. "
@@ -186,6 +215,23 @@ def check_create_fields(meta: dict, fields: dict) -> dict:
     resolved["issuetype"] = _by_id(type_meta, result["issuetype"])
 
     meta_fields: dict = type_meta.get("fields") or {}
+    if (not isinstance(meta_fields, dict) or "summary" not in meta_fields
+            or any(not isinstance(v, dict) or type(v.get("required")) is not bool for v in meta_fields.values())):
+        problems.append("Неполные метаданные полей Jira: отправка остановлена")
+        return result
+    if custom_fields is not None and not isinstance(custom_fields, dict):
+        raise ValueError("custom_fields должен быть объектом")
+    for key, value in (custom_fields or {}).items():
+        if not re.fullmatch(r"customfield_[0-9]+", key) or key not in meta_fields:
+            problems.append(f"Недоступное пользовательское поле: {key}")
+            continue
+        if "set" not in meta_fields[key].get("operations", ["set"]):
+            problems.append(f"Запись поля {key} недоступна")
+            continue
+        try:
+            resolved[key] = _custom_value(meta_fields[key], value)
+        except ValueError as exc:
+            problems.append(f"{key}: {exc}")
     for field_id, field_meta in meta_fields.items():
         if field_id in _META_IGNORED_FIELDS:
             continue
@@ -193,7 +239,8 @@ def check_create_fields(meta: dict, fields: dict) -> dict:
         allowed = _allowed_names(field_meta)
         if field_meta.get("required"):
             result["required"].append(title)
-            if field_id not in fields or fields.get(field_id) in ("", [], None):
+            if (field_id not in resolved or resolved.get(field_id) in ("", [], None)
+                    or isinstance(resolved.get(field_id), str) and not resolved[field_id].strip()):
                 problems.append(
                     f"Не заполнено обязательное поле «{title}» ({field_id})"
                     + (f". Допустимые значения: {', '.join(allowed)}" if allowed else "")
@@ -209,6 +256,9 @@ def check_create_fields(meta: dict, fields: dict) -> dict:
             name = entry.get("name") if isinstance(entry, dict) else None
             if not name:
                 converted.append(entry)
+                continue
+            if sum(n.casefold() == str(name).casefold() for n in allowed) > 1:
+                problems.append(f"Неоднозначное значение {field_id}: {name}")
                 continue
             match = index.get(str(name).lower())
             if match is None:
@@ -416,20 +466,62 @@ class JiraClient:
         """
         return self._post(f"/api/2/issue/{key}/comment", {"body": body})
 
-    def create_meta(self, project: str) -> dict:
+    def _create_pages(self, path: str) -> list[dict]:
+        rows = []
+        total = None
+        while True:
+            page = self._get(path, params={"startAt": len(rows), "maxResults": 50})
+            values = page.get("values")
+            if (not isinstance(values, list) or page.get("startAt") != len(rows)
+                    or type(page.get("total")) is not int or (total is not None and total != page["total"])
+                    or any(not isinstance(v, dict) for v in values)):
+                raise JiraError("Неполная или изменившаяся страница createmeta")
+            total = page["total"]
+            rows.extend(values)
+            if len(rows) == total:
+                return rows
+            if not values or len(rows) > total or page.get("isLast"):
+                raise JiraError("Не удалось прочитать все страницы createmeta")
+
+    def create_meta(self, project: str, issuetype: str = "") -> dict:
         """Метаданные создания задач проекта: типы задач и их обязательные поля.
 
-        Отдаёт сырой блок ``projects[0]`` из
-        ``/issue/createmeta?projectKeys=<KEY>&expand=projects.issuetypes.fields``.
+        Читает все страницы типов и полей. На старых серверах (404/405 списка типов)
+        использует ``/issue/createmeta?projectKeys=<KEY>&expand=projects.issuetypes.fields``.
         Пустой словарь — проекта нет или на создание в нём нет прав (Jira в этом случае
         возвращает не 403, а просто пустой список проектов).
         """
+        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", project):
+            raise ValueError("Некорректный ключ проекта Jira")
+        path = f"/api/2/issue/createmeta/{project}/issuetypes"
+        try:
+            types = self._create_pages(path)
+        except JiraError as exc:
+            if exc.status_code not in (404, 405):
+                raise
+        else:
+            seen = set()
+            for item in types:
+                type_id = str(item.get("id", ""))
+                if not type_id.isdigit() or type_id in seen or not item.get("name"):
+                    raise JiraError("Некорректный список типов createmeta")
+                seen.add(type_id)
+                if issuetype and item["name"].casefold() != issuetype.casefold():
+                    continue
+                fields = {}
+                for field in self._create_pages(f"{path}/{type_id}"):
+                    key = field.get("fieldId") or field.get("key")
+                    if not key or key in fields or type(field.get("required")) is not bool:
+                        raise JiraError("Неполные или повторяющиеся поля createmeta")
+                    fields[key] = field
+                item["fields"] = fields
+            return {"key": project, "issuetypes": types}
         data = self._get(
             "/api/2/issue/createmeta",
             params={"projectKeys": project, "expand": "projects.issuetypes.fields"},
         )
         projects = data.get("projects") or []
-        return projects[0] if projects else {}
+        return next((p for p in projects if p.get("key", "").casefold() == project.casefold()), {})
 
     def create_issue(self, fields: dict) -> dict:
         """Создать задачу из готового набора полей (``POST /issue``).
@@ -440,6 +532,8 @@ class JiraClient:
         """
         created = self._post("/api/2/issue", {"fields": fields})
         key = created.get("key", "") or ""
+        if not key:
+            raise JiraError("Ответ без ключа задачи. Сверьте результат в Jira без повторной отправки")
         return {"key": key, "id": created.get("id", ""), "url": self.browse_url(key)}
 
     def transitions(self, key: str) -> list[dict]:
@@ -520,6 +614,29 @@ class JiraClient:
         """Текущий пользователь — заодно проверка токена."""
         return self._get("/api/2/myself")
 
+    def _page(self, path: str, field: str, offset: int, limit: int, **params) -> dict:
+        if type(offset) is not int or offset < 0 or type(limit) is not int or limit <= 0:
+            raise ValueError("Нужны целые offset >= 0 и limit > 0")
+        data = self._get(path, params={**params, "startAt": offset, "maxResults": limit})
+        if not isinstance(data, dict):
+            raise JiraError("Jira: неверный формат страницы")
+        rows, total, start = data.get(field), data.get("total"), data.get("startAt")
+        identity = "key" if field == "issues" else "id"
+        if (type(start) is not int or start != offset or type(total) is not int or total < 0
+                or not isinstance(rows, list) or len(rows) > limit
+                or any(not isinstance(row, dict) or row.get(identity) in (None, "") for row in rows)
+                or len({str(row[identity]) for row in rows}) != len(rows)
+                or (rows and start + len(rows) > total) or (not rows and start < total)):
+            raise JiraError(f"Jira: неполная или неверная страница {field}, offset={offset}")
+        end = start + len(rows)
+        return {"items": rows, "offset": start, "total": total, "next": end if end < total else None}
+
+    def search_page(self, jql: str, *, offset: int = 0, limit: int = 50,
+                    fields: str = DEFAULT_FIELDS) -> dict:
+        page = self._page("/api/2/search", "issues", offset, limit, jql=jql, fields=fields)
+        page["items"] = [Issue.from_jira(raw) for raw in page["items"]]
+        return page
+
     def search(
         self,
         jql: str,
@@ -530,28 +647,59 @@ class JiraClient:
         """Поиск задач по JQL с пагинацией."""
         issues: list[Issue] = []
         start_at = 0
-        while True:
-            data = self._get(
-                "/api/2/search",
-                params={
-                    "jql": jql,
-                    "fields": fields,
-                    "startAt": start_at,
-                    "maxResults": max_results,
-                },
-            )
-            batch = data.get("issues", []) or []
-            issues.extend(Issue.from_jira(raw) for raw in batch)
-            total = data.get("total", len(issues))
-            start_at += len(batch)
-            if not batch or start_at >= total:
-                break
+        while start_at is not None:
+            page = self.search_page(jql, offset=start_at, limit=max_results, fields=fields)
+            issues.extend(page["items"])
+            start_at = page["next"]
         return issues
+
+    def issue_brief(self, key: str) -> dict:
+        raw = self._get(f"/api/2/issue/{key}", params={"fields": "summary,status,assignee,priority,updated"})
+        return {**Issue.from_jira(raw).brief(),
+                "omitted": ["description", "comments", "attachments", "links", "dev", "notes", "jobs", "ci"]}
+
+    def comments_page(self, key: str, *, offset: int = 0, limit: int = 10) -> dict:
+        page = self._page(f"/api/2/issue/{key}/comment", "comments", offset, limit)
+        page["items"] = [Comment.from_jira(raw) for raw in page["items"]]
+        return page
+
+    def _complete_comments(self, key: str, issue: Issue, embedded: dict | None) -> None:
+        # Старые ответы без пагинации содержат только comments.
+        if (isinstance(embedded, dict) and set(embedded) == {"comments"}
+                and isinstance(embedded["comments"], list)):
+            return
+        total = embedded.get("total") if isinstance(embedded, dict) else None
+        start = embedded.get("startAt", 0) if isinstance(embedded, dict) else None
+        offset = len(issue.comments) if start == 0 else 0
+        try:
+            if (type(total) is not int or total < len(issue.comments) or type(start) is not int
+                    or start < 0 or not isinstance(embedded.get("comments"), list)):
+                raise JiraError("Некорректные метаданные комментариев")
+            seen = {c.id for c in issue.comments} if not start else set()
+            if not start and (len(seen) != offset or "" in seen):
+                raise JiraError("Некорректные id комментариев")
+            # Если вложен хвост, читаем заново с начала, не приписывая его к префиксу.
+            while offset < total:
+                page = self.comments_page(key, offset=offset, limit=50)
+                ids = {c.id for c in page["items"]}
+                if page["total"] != total or seen.intersection(ids):
+                    raise JiraError("Набор комментариев изменился")
+                if offset == 0:
+                    issue.comments = []
+                seen.update(ids)
+                issue.comments.extend(page["items"])
+                offset = len(issue.comments)
+            issue.comments_incomplete = None
+        except (JiraError, ValueError):
+            issue.comments_incomplete = {"total": total if type(total) is int else None,
+                                         "received": len(issue.comments), "next": offset}
+        link_inline_images(issue.description, issue.comments, issue.attachments)
 
     def issue(self, key: str, *, with_dev: bool = True) -> Issue:
         """Полная карточка задачи: поля, описание, комментарии, links + dev-панель."""
         raw = self._get(f"/api/2/issue/{key}", params={"fields": DETAIL_FIELDS})
         issue = Issue.from_jira(raw)
+        self._complete_comments(key, issue, (raw.get("fields") or {}).get("comment"))
         if with_dev:
             issue_id = raw.get("id")
             if issue_id:
@@ -586,37 +734,29 @@ class JiraClient:
             break
         return out
 
-    def download_attachment(self, url: str, dest: Path) -> Path:
+    def download_attachment(self, url: str, dest: Path, *, expected=None, reserve=0) -> Path:
         """Скачать файл вложения по абсолютному content-URL в dest (стримингом).
 
         URL — абсолютный (на хосте Jira), а у клиента base_url указывает на /rest;
         httpx при абсолютном URL игнорирует base_url, но заголовки авторизации/куки
         сессии остаются на клиенте и применяются. Каталог dest.parent создаётся.
         """
-        dest.parent.mkdir(parents=True, exist_ok=True)
+        from .attachments import save
 
-        def _download() -> int:
-            """Скачать в dest; вернуть код ответа (файл пишется только при успехе)."""
-            with self._client.stream("GET", url) as resp:
-                if resp.status_code >= 400:
-                    resp.read()
-                    return resp.status_code
-                with dest.open("wb") as fh:
-                    for chunk in resp.iter_bytes():
-                        fh.write(chunk)
-            return resp.status_code
+        target, base = httpx.URL(url), httpx.URL(self.base_url)
+        if target.userinfo or (target.scheme, target.host, target.port) != (base.scheme, base.host, base.port):
+            raise JiraError("Вложение не принадлежит настроенному серверу Jira")
 
         try:
-            status = _download()
-            # Сессия могла протухнуть за время жизни процесса — как и в _send.
-            if status == 401 and self._session_login is not None:
+            for attempt in range(2):
+                with self._client.stream("GET", target, follow_redirects=False) as resp:
+                    if resp.status_code == 200:
+                        return save(resp, dest, expected=expected, reserve=reserve)
+                    if resp.status_code != 401 or attempt or self._session_login is None:
+                        raise JiraError(f"{resp.status_code}: не скачать вложение Jira", resp.status_code)
                 self._login(*self._session_login)
-                status = _download()
         except httpx.HTTPError as exc:
-            raise JiraError(f"Сеть/Jira недоступна при скачивании вложения: {exc}") from exc
-        if status >= 400:
-            raise JiraError(f"{status}: не скачать вложение {url}", status)
-        return dest
+            raise JiraError("Не удалось получить вложение Jira") from exc
 
     def _dev_status(self, issue_id: str) -> tuple[dict, bool]:
         """Слить ветки (dataType=branch), коммиты (repository) и PR (pullrequest).

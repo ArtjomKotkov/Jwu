@@ -375,6 +375,17 @@ def test_parse_actions_url():
 
 
 @respx.mock
+def test_unavailable_status_is_not_an_empty_list():
+    from jwu.core.github import GitHubError
+
+    base = f"{GH}/repos/{OWNER}/{REPO}/commits/abc"
+    respx.get(base + "/check-runs").respond(200, json={"check_runs": []})
+    respx.get(base + "/status").respond(403, json={"message": "denied"})
+    with _client() as gh, pytest.raises(GitHubError):
+        gh.build_statuses("abc", project=OWNER, repo=REPO)
+
+
+@respx.mock
 def test_build_statuses_merge_checks_and_commit_statuses():
     respx.get(f"{GH}/repos/{OWNER}/{REPO}/commits/abc1234def/check-runs").mock(
         return_value=httpx.Response(200, json={"check_runs": [

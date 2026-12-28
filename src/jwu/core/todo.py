@@ -8,20 +8,20 @@
 - ``todo`` — несделанные задачи на мне: не начата / в работе, без моего открытого PR;
 - ``review`` — чужие PR, которые ждут моего ревью.
 
-«Взято» = по задаче/PR есть активная работа (кем и когда — из её записей). ``take``
-заводит работы атомарно: две сессии не возьмут одно и то же. Номера привязаны к тому
-списку, который показали этой сессии (``todo:board:<сессия>`` в meta), — между запусками
-синк мог обновиться, а «1» должна остаться той задачей, что ты видел.
+«Взято» = по задаче/PR есть активная или приостановленная работа. ``take`` сверяет ключ и ревизию
+показанного действия перед атомарным взятием. Номера служат для отображения.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Callable, Iterable, Optional
 
+from . import board_groups
 from .dates import fmt_ago
 from .models import task_url
 
@@ -29,7 +29,7 @@ if TYPE_CHECKING:
     from .models import PR, Issue, Job
     from .store import Store
 
-GROUPS = ("simple", "build", "fixes", "ai_review_wait", "demo", "reply", "move", "todo", "review", "close")
+GROUPS = ("simple", "build", "fixes", "ai_review_wait", "prs", "demo", "reply", "move", "todo", "tasks", "review", "close")
 GROUP_TITLES = {
     "reply": "📣 Ответить",
     "move": "➡️ Двигать дальше",
@@ -37,6 +37,8 @@ GROUP_TITLES = {
     "simple": "🔧 Конфликты и сборки",
     "build": "🧪 Запустить сборку",
     "fixes": "✍️ Правки по ревью и QA",
+    "prs": "Мои PR",
+    "tasks": "Мои задачи",
     "ai_review_wait": "⏳ Ожидает нейроревью",
     "demo": "🎬 Демо и подготовка",
     "todo": "📋 Несделанные задачи",
@@ -49,9 +51,10 @@ def _addon_boards() -> list[dict]:
     """Группы доски от аддонов (хук ``board_groups``) — встают первыми, перед своими.
 
     Группа: ``{"group", "title", "items": fn(store, workspace_id, login) -> [{"key", "title",
-    "problems", "job_id"}], "take": fn(store, key, session) -> job_id, "columns"?,
+    "problems", "job_id", "revision"?}], "take": fn(store, key, session) -> job_id, "columns"?,
     "hide_job": fn(job) -> bool?}`` — ``hide_job``: служебные работы аддона, которые доска не
-    предлагает закрыть.
+    предлагает закрыть. ``take_locked`` выполняется вместо take под блокировкой SQLite,
+    без сети и commit, возвращает dict с job_id и created.
     """
     from . import addons
 
@@ -118,6 +121,8 @@ class Item:
     priority: str = ""
     fresh: str = ""                 # данные пункта обновлены jwu после синка — когда (ЧЧ:ММ)
     reply: str = ""                 # к пункту приклеено непрочитанное упоминание по той же задаче
+    revision: str = ""
+    sections: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -128,19 +133,32 @@ class Board:
     items: list[Item]
     synced_at: str = ""
     synced_ago: str = ""
+    sync_state: dict = field(default_factory=dict)
     stale: bool = False
     session: str = ""
     syncing_since: str = ""   # синк идёт прямо сейчас — с какого времени
-    sessions: dict = field(default_factory=dict)
     statuses: dict = field(default_factory=dict)   # какие статусы задач в какие группы — видно, почему задачи нет
     task_base: str = ""       # адрес трекера — ячейки «Задача» ссылками (Jira base_url / github web_url)
     owner: str = ""           # owner GitHub — для ссылок по ключу repo#42
+    layout: list[dict] = field(default_factory=list)
+
+    def display_groups(self, boards):
+        titles = group_titles(boards)
+        for group in groups(boards):
+            if self.layout and group == "simple":
+                for section in self.layout:
+                    part = [i for i in self.items if section["name"] in i.sections]
+                    if part:
+                        yield section["name"], part
+            part = [i for i in self.items if i.group == group and not i.sections]
+            if part:
+                yield titles[group], part
 
     def to_dict(self) -> dict:
         return {"items": [i.to_dict() for i in self.items], "synced_at": self.synced_at,
-                "synced_ago": self.synced_ago, "stale": self.stale, "session": self.session,
+                "synced_ago": self.synced_ago, "sync_state": self.sync_state, "stale": self.stale, "session": self.session,
                 "syncing_since": self.syncing_since,
-                "sessions": self.sessions, "statuses": self.statuses,
+                "statuses": self.statuses, "sections": [g["name"] for g in self.layout],
                 "task_base": self.task_base, "owner": self.owner}
 
 
@@ -166,10 +184,10 @@ def _my_status(pr: "PR", login: str) -> str:
 
 
 def _taken_index(store: "Store") -> tuple[dict[str, "Job"], dict[tuple, "Job"]]:
-    """Активные работы по ключу задачи и по PR (project, repo, id)."""
+    """Активные и приостановленные работы по ключу задачи и по PR."""
     by_key: dict[str, "Job"] = {}
     by_pr: dict[tuple, "Job"] = {}
-    for job in store.list_jobs(status="active"):
+    for job in store.list_jobs(status="active") + store.list_jobs(status="paused"):
         if job.task_key:
             by_key.setdefault(job.task_key, job)
         for link in job.prs:
@@ -180,14 +198,74 @@ def _taken_index(store: "Store") -> tuple[dict[str, "Job"], dict[tuple, "Job"]]:
 def _taken(job: Optional["Job"]) -> Optional[dict]:
     if job is None:
         return None
-    session = via = ""
-    for rec in job.records:
-        if rec.text.startswith(SESSION_MARK):
-            m = re.match(rf"{SESSION_MARK}\s*«([^»]*)»(?::\s*(.+?)\s+—)?", rec.text)
-            session = m.group(1) if m else ""
-            via = (m.group(2) or "") if m else ""
     return {"job_id": job.id, "since": job.created_at, "ago": fmt_ago(job.created_at),
-            "session": session, "title": job.title, "via_key": via}
+            "session": job.assigned_session, "title": job.title, "via_key": job.assigned_key,
+            "status": job.status}
+
+
+def attachments(row, mine, owner=""):
+    from .models import github_task_from_pr
+    refs = set()
+    if row.pr:
+        refs.add(f"{row.pr['project']}/{row.pr['repo']}#{row.pr['id']}")
+    if row.issue_key and row.group != "review":
+        refs.update(_pr_ref(p) for p in mine if
+                    (github_task_from_pr(p, owner) if "#" in row.issue_key else _issue_key(p)) == row.issue_key
+                    and (not p.state or p.state.upper() == "OPEN"))
+    return sorted(refs)
+
+
+def _expired(last, now=None):
+    try:
+        dt = datetime.fromisoformat(last.replace("Z", "+00:00"))
+        return ((now or datetime.now(timezone.utc)) - dt).total_seconds() > STALE_MINUTES * 60
+    except (AttributeError, TypeError, ValueError):
+        return True
+
+
+def refresh_reason(board, row, refs, prs, pending, *, point=False):
+    if board.syncing_since and not point:
+        return "Идёт синхронизация"
+    if board.sync_state.get("failed"):
+        return "Ошибка синхронизации"
+    if (not point and (board.stale or _expired(board.synced_at))) or any(ref not in prs for ref in refs):
+        return "Снимок устарел"
+    return pending_reason(row.issue_key, refs, prs, pending)
+
+
+def pending_reason(issue_key, refs, prs, pending):
+    for entry in pending:
+        if entry["kind"] == "issue" and issue_key == entry["key"]:
+            return "Задача требует обновления"
+        if entry["kind"] == "pr" and f"{entry['project']}/{entry['repo']}#{entry['id']}".casefold() in {
+            ref.casefold() for ref in refs
+        }:
+            return "PR требует обновления"
+        if entry["kind"] == "branch" and any(
+            ref.rsplit("#", 1)[0].casefold() == entry["remote"].casefold()
+            and entry["branch"] in (prs[ref].source_branch, prs[ref].target_branch) for ref in refs
+        ):
+            return "Ветка требует обновления"
+    return ""
+
+
+def _history(store):
+    index = {}
+    for row in store.conn.execute(
+            "SELECT j.num,j.status,j.task_key,j.lifecycle_token,p.project,p.repo,p.pr_id "
+            "FROM jobs j LEFT JOIN job_prs p ON j.id=p.job_id WHERE j.workspace_id=?",
+            (store.workspace_id,)):
+        number, status, task, token, project, repo, pid = row
+        for key in (task, f"{project}/{repo}#{pid}" if pid else ""):
+            if key:
+                index.setdefault(key, set()).add((number, status, token))
+    return index
+
+
+def launch_owner(task, targets, by_key, by_pr):
+    owners = [by_key.get(task)]
+    owners.extend(by_pr.get((pr.project, pr.repository, pr.id)) for pr in targets)
+    return next((j for j in owners if j and j.status == "active"), None) or next(filter(None, owners), None)
 
 
 BUILD_REQUIRED_SETTING = "todo.build.required"
@@ -222,7 +300,7 @@ def tests_red(pr: "PR") -> bool:
     return bool(pr.autotests and pr.autotests.state == "failed") and pr.build_state != "FAILED"
 
 
-def build_expected(store: "Store", workspace_id: int) -> Callable[["PR"], bool]:
+def build_expected(store: "Store", workspace_id: int, prs=None) -> Callable[["PR"], bool]:
     """Ждём ли зелёную сборку у PR этого репозитория.
 
     Настройка ``todo.build.required``: репозитории через запятую, ``*`` — все, ``-`` — никакие.
@@ -237,7 +315,7 @@ def build_expected(store: "Store", workspace_id: int) -> Callable[["PR"], bool]:
     if raw:
         repos = {r.strip().casefold() for r in raw.split(",") if r.strip()}
         return lambda pr: (pr.repository or "").casefold() in repos
-    with_builds = {(pr.project, pr.repository) for pr in store.latest_prs() if pr.builds}
+    with_builds = {(pr.project, pr.repository) for pr in (store.latest_prs() if prs is None else prs) if pr.builds}
     return lambda pr: (pr.project, pr.repository) in with_builds
 
 
@@ -252,16 +330,22 @@ def approvals_cell(pr: "PR") -> str:
 def build_cell(pr: "PR", expected: bool) -> str:
     """Сборка на head-коммите одним словом — для доски; автотесты от аддона — через «·»."""
     state = pr.build_state
-    if state == "SUCCESSFUL":
+    if pr.ci_unavailable:
+        cell = pr.ci_warning
+    elif state == "SUCCESSFUL":
         cell = "✓ зелёная"
     elif state == "FAILED":
         cell = "✗ красная"
     elif state == "INPROGRESS":
         cell = "⏳ идёт"
+    elif pr.queue_unavailable:
+        cell = pr.ci_warning
     elif pr.build_queued:
         cell = "⏳ в очереди"
     else:
         cell = "— нет на последнем коммите" if expected else "— CI не сообщает"
+    if state and pr.queue_unavailable and not pr.ci_unavailable:
+        cell += " · " + pr.ci_warning
     if pr.autotests and pr.autotests.state != "unknown":
         cell += " · " + pr.autotests.summary()
     return cell
@@ -269,12 +353,16 @@ def build_cell(pr: "PR", expected: bool) -> str:
 
 def build(store: "Store", workspace_id: int, login: str, *, session: str = "",
           now: Optional[datetime] = None, remember: bool = True) -> Board:
-    """Собрать доску из кеша и запомнить её номера за сессией.
+    """Номера живут только в выдаче. При взятии сверяем ключ и ревизию действия."""
+    from . import syncstate
 
-    remember=False — только собрать: так делает take, чтобы номера по-прежнему значили то,
-    что сессии последний раз показали, а не нумерацию на момент взятия.
-    """
-    from .daemon import LAST_PASS_META
+    from .service import _environment
+    env = _environment(store, store.get_workspace(workspace_id))
+    owner = env.get("owner", "")
+    layout = board_groups.read(store, workspace_id)
+    health = syncstate.read(store, workspace_id)
+    last = health.get("success", "")
+    mine_unavailable = bool({"configuration", "sync", "prs:mine"} & set(health.get("failed", [])))
 
     todo_st = _statuses(store, workspace_id, TODO_STATUSES_SETTING, DEFAULT_TODO_STATUSES)
     demo_st = _statuses(store, workspace_id, DEMO_STATUSES_SETTING, DEFAULT_DEMO_STATUSES)
@@ -283,12 +371,16 @@ def build(store: "Store", workspace_id: int, login: str, *, session: str = "",
     by_key, by_pr = _taken_index(store)
     items: list[Item] = []
     covered: set[str] = set()
-    expects_build = build_expected(store, workspace_id)
+    all_prs = store.latest_prs()
+    mine = store.latest_prs("mine")
+    review_prs = store.latest_prs("review")
+    store.attach_ci_history(mine + review_prs)
+    expects_build = build_expected(store, workspace_id, all_prs)
     review_key = (store.workspace_settings(workspace_id).get(AI_REVIEW_KEY_SETTING) or "").strip().casefold()
-    ai_review_repos = ({(pr.project, pr.repository) for pr in store.latest_prs()
+    ai_review_repos = ({(pr.project, pr.repository) for pr in all_prs
                         if any(b.key.casefold() == review_key for b in pr.builds)} if review_key else set())
 
-    for pr in store.latest_prs("mine"):
+    for pr in mine:
         if pr.state and pr.state.upper() != "OPEN":
             continue
         key = _issue_key(pr)
@@ -316,16 +408,17 @@ def build(store: "Store", workspace_id: int, login: str, *, session: str = "",
             tech.append(BUILD_RED)
         elif tests_red(pr):
             tech.append(TESTS_RED)
-        elif (not ai_blocked and not pr.build_state and not pr.tests_pending and expects_build(pr)
+        elif (not mine_unavailable and not pr.ci_unavailable and not pr.queue_unavailable and not ai_blocked
+              and not pr.build_state and not pr.tests_pending and expects_build(pr)
               and not (issue and (issue.status or "").casefold() in demo_st)):
             # сродни конфликту: без сборки на последнем коммите PR дальше не двигают; в очереди
             # CI — ждём («➡️ Двигать дальше» скажет «дождаться»), не в очереди — запустить
             tech.append(NO_BUILD)
-        if not review and not tech and not ai_blocked:
+        if not review and not tech and not ai_blocked and not pr.ci_warning:
             continue
         if review:
             group = "fixes"
-        elif tech:
+        elif tech or (pr.ci_warning and not ai_blocked):
             group = "build" if tech == [NO_BUILD] else "simple"
         else:
             group = "ai_review_wait"
@@ -347,11 +440,11 @@ def build(store: "Store", workspace_id: int, login: str, *, session: str = "",
         if key:
             covered.add(key)
 
-    open_pr_keys = {_issue_key(pr) for pr in store.latest_prs("mine")
+    open_pr_keys = {_issue_key(pr) for pr in mine
                     if not pr.state or pr.state.upper() == "OPEN"}
     # одна задача — несколько моих открытых PR: правки в разных ветках, пометить на доске
     prs_by_key: dict[str, list[str]] = {}
-    for pr in store.latest_prs("mine"):
+    for pr in mine:
         if (not pr.state or pr.state.upper() == "OPEN") and _issue_key(pr):
             prs_by_key.setdefault(_issue_key(pr), []).append(f"{pr.repository}#{pr.id}")
     for item in items:
@@ -368,7 +461,7 @@ def build(store: "Store", workspace_id: int, login: str, *, session: str = "",
                               priority=issue.priority, problems=[f"QA: {issue.status}"], issue_key=key,
                               taken=_taken(by_key.get(key))))
         elif status in demo_st:
-            demo_prs = [pr for pr in store.latest_prs("mine")
+            demo_prs = [pr for pr in mine
                         if _issue_key(pr) == key and (not pr.state or pr.state.upper() == "OPEN")]
             pr0 = demo_prs[0] if demo_prs else None
             items.append(Item(n=0, group="demo", key=key, title=issue.summary, status=issue.status,
@@ -387,7 +480,7 @@ def build(store: "Store", workspace_id: int, login: str, *, session: str = "",
                               priority=issue.priority, issue_key=key, taken=_taken(by_key.get(key)),
                               problems=[f"статус «{issue.status or '—'}» не из настроек доски ({TODO_STATUSES_SETTING})"]))
 
-    for pr in store.latest_prs("review"):
+    for pr in review_prs:
         if pr.state and pr.state.upper() != "OPEN":
             continue
         if _my_status(pr, login) in ("APPROVED", "NEEDS_WORK"):
@@ -401,7 +494,8 @@ def build(store: "Store", workspace_id: int, login: str, *, session: str = "",
     boards = _addon_boards()
     for board in boards:
         try:
-            entries = board["items"](store, workspace_id, login) or []
+            from ..addon_api import WorkspaceState
+            entries = board["items"](WorkspaceState(store), workspace_id, login) or []
         except Exception:  # noqa: BLE001 — аддон не должен ронять доску
             entries = []
         for e in entries:
@@ -409,12 +503,51 @@ def build(store: "Store", workspace_id: int, login: str, *, session: str = "",
             if e.get("job_id"):
                 job = store.get_job(int(e["job_id"]))
                 info = _taken(job) if job else None
-                taken = info if info and info["session"] else None
+                taken = info if job and job.status == "active" else None
             items.append(Item(n=0, group=board["group"], key=str(e["key"]), title=str(e.get("title") or ""),
-                              problems=list(e.get("problems") or []), taken=taken))
+                              problems=list(e.get("problems") or []), taken=taken, revision=e.get("revision", "")))
 
     listed = {i.key for i in items}
-    _extra_groups(store, workspace_id, login, items, listed, issues, qa_st, boards)
+    _extra_groups(store, login, items, listed, issues, qa_st, boards, by_key, by_pr,
+                  mine, review_prs, all_prs, expects_build, demo_st)
+    if mine_unavailable:
+        items = [item for item in items if item.group != "move"]
+
+    if layout:
+        listed = {i.key for i in items}
+        statuses = {i.key: i.status for i in store.latest_issues()}
+        sources = {rule["source"] for section in layout for rule in section["rules"]}
+        if "prs" in sources:
+            for pr in mine:
+                if _pr_ref(pr) in listed or (pr.state and pr.state.upper() != "OPEN"):
+                    continue
+                key = _issue_key(pr)
+                issue = issues.get(key)
+                items.append(Item(0, "prs", _pr_ref(pr), pr.title, issue_key=key,
+                                  status=issue.status if issue else "", priority=issue.priority if issue else "",
+                                  pr={"id": pr.id, "project": pr.project, "repo": pr.repository, "title": pr.title}))
+        if "tasks" in sources:
+            for key, issue in issues.items():
+                if key not in listed:
+                    items.append(Item(0, "tasks", key, issue.summary, status=issue.status,
+                                      priority=issue.priority, issue_key=key))
+        visible = []
+        for item in items:
+            if item.group in GROUPS and item.group not in ("reply", "close"):
+                if not item.status:
+                    item.status = statuses.get(item.issue_key) or ""
+                item.sections = board_groups.sections(layout, item)
+                if not item.sections:
+                    continue
+            visible.append(item)
+        items = visible
+
+    history = _history(store)
+    linked = {_pr_ref(pr): pr for pr in all_prs}
+    for item in items:
+        if item.group in GROUPS and item.group != "close":
+            targets = (linked[r] for r in attachments(item, mine, owner) if r in linked)
+            item.taken = _taken(launch_owner(item.issue_key, targets, by_key, by_pr))
 
     # Группы — в фиксированном порядке; внутри: свободное выше взятого, в работе выше не начатого,
     # дальше от важного приоритета к неважному.
@@ -422,6 +555,10 @@ def build(store: "Store", workspace_id: int, login: str, *, session: str = "",
     items.sort(key=lambda i: (order.index(i.group) if i.group in order else len(order), i.taken is not None,
                               0 if (i.status or "").casefold() in IN_WORK_STATUSES else 1,
                               _prio(i.priority), i.key))
+    if layout:
+        positions = {g["name"]: n for n, g in enumerate(layout)}
+        items.sort(key=lambda i: (positions[i.sections[0]], i.taken is not None) if i.sections else
+                   (-1 if is_addon_group(i.group) else len(layout), False))
     for n, item in enumerate(items, 1):
         item.n = n
     by_item_key = {i.key: i.n for i in items}
@@ -429,33 +566,42 @@ def build(store: "Store", workspace_id: int, login: str, *, session: str = "",
         via = (item.taken or {}).get("via_key", "")
         if via and via != item.key and via in by_item_key:
             item.taken["via"] = by_item_key[via]      # взято другим пунктом той же задачи
-    _mark_fresh(store, items, last_pass=store.get_meta(LAST_PASS_META) or "")
-    pr_urls = {(pr.project, pr.repository, pr.id): pr.url
-               for scope in ("mine", "review") for pr in store.latest_prs(scope) if pr.url}
+    _mark_fresh(store, items, last_pass=last, prune=remember)
+    refs = {(pr.project, pr.repository, pr.id): pr for scope in (mine, review_prs) for pr in scope}
     for item in items:
+        head = ""
+        pr = None
         if item.pr:
-            item.pr["url"] = pr_urls.get((item.pr["project"], item.pr["repo"], item.pr["id"]), "")
-    if remember:
-        store.set_workspace_meta(_shown_meta(session),
-                                 json.dumps([{"n": i.n, "key": i.key, "group": i.group, "issue_key": i.issue_key}
-                                             for i in items]))
-    last = store.get_meta(LAST_PASS_META) or ""
-    stale = True
-    if last:
-        try:
-            dt = datetime.fromisoformat(last.replace("Z", "+00:00"))
-            stale = ((now or datetime.now(timezone.utc)) - dt).total_seconds() > STALE_MINUTES * 60
-        except ValueError:
-            pass
+            pr = refs.get((item.pr["project"], item.pr["repo"], item.pr["id"]))
+            item.pr["url"] = pr.url if pr else ""
+            head = pr.latest_commit if pr else ""
+        action = [workspace_id, session, item.key, item.group, item.issue_key, item.status,
+                  item.title, item.problems, head, item.revision]
+        if item.sections:
+            action.append(item.sections)
+        if item.group in GROUPS and item.group != "close":
+            targets = attachments(item, mine, owner)
+            if item.group == "review" and pr:
+                action.append(_my_status(pr, login))
+            action.append(last)
+            issue = issues.get(item.issue_key)
+            if issue:
+                action.append((issue.assignee, issue.status, issue.summary))
+            action.append([(ref, linked[ref].source_branch, linked[ref].target_branch,
+                            linked[ref].latest_commit) for ref in targets if ref in linked])
+            action.append(sorted({cycle for key in [item.issue_key, *targets]
+                                  for cycle in history.get(key, ())}))
+        item.revision = hashlib.sha256(json.dumps(action, ensure_ascii=False).encode()).hexdigest()
+        # Возраст наблюдения меняется при каждом показе и не меняет ревизию действия.
+        if pr and pr.ci_warning:
+            item.problems.append(pr.ci_warning)
+    stale = _expired(last, now)
     from .daemon import pass_in_progress
 
-    running = pass_in_progress(store)
-    from .service import _environment
-
-    env = _environment(store, store.get_workspace(workspace_id))
-    return Board(items=items, synced_at=last, synced_ago=fmt_ago(last) if last else "ещё не было",
-                 stale=stale, session=session, syncing_since=running or "",
-                 sessions=sessions(store), task_base=env.get("web_base", ""), owner=env.get("owner", ""),
+    running = pass_in_progress(store) or store.pending_board_sync(last)
+    return Board(items=items, layout=layout, synced_at=last, synced_ago=fmt_ago(last) if last else "ещё не было",
+                 sync_state=health, stale=stale or bool(health.get("failed")), session=session, syncing_since=running or "",
+                 task_base=env.get("web_base", ""), owner=env.get("owner", ""),
                  statuses={"todo": sorted(todo_st), "demo": sorted(demo_st), "qa_failed": sorted(qa_st),
                            "skipped": "сделано / на ревью / на тестах: " + ", ".join(DONE_STATUSES)
                            + ", resolution, *review*, *test*, *qa*",
@@ -465,7 +611,7 @@ def build(store: "Store", workspace_id: int, login: str, *, session: str = "",
 DONE_STATUSES = ("done", "closed", "resolved", "закрыта", "решена")
 
 
-def _mark_fresh(store: "Store", items: list, *, last_pass: str) -> None:
+def _mark_fresh(store: "Store", items: list, *, last_pass: str, prune: bool = True) -> None:
     """Пункт, дотянутый jwu после последнего синка, — пометка «обновлено jwu ЧЧ:ММ»."""
     try:
         fresh = json.loads(store.get_workspace_meta(FRESH_META) or "{}")
@@ -474,7 +620,7 @@ def _mark_fresh(store: "Store", items: list, *, last_pass: str) -> None:
     if not fresh:
         return
     keep = {ref: ts for ref, ts in fresh.items() if not last_pass or ts > last_pass}
-    if keep != fresh:
+    if prune and keep != fresh:
         store.set_workspace_meta(FRESH_META, json.dumps(keep))   # синк прошёл позже — пометка не нужна
     for item in items:
         ts = keep.get(item.key) or keep.get(item.issue_key)
@@ -492,22 +638,20 @@ def _finished(issue: "Issue") -> bool:
             or any(m in status.upper() for m in AFTER_WORK_MARKERS))
 
 
-def _extra_groups(store: "Store", workspace_id: int, login: str, items: list, listed: set,
-                  issues: dict, qa_st: set, boards: list[dict]) -> None:
+def _extra_groups(store: "Store", login: str, items: list, listed: set, issues: dict, qa_st: set,
+                  boards: list[dict], by_key, by_pr, mine, review, snapshots, expects_build, demo_st) -> None:
     """То, что раньше давал дневной анализ: двигать дальше, ответить, закрыть работу."""
     from .store import is_testing_status
 
-    by_key, by_pr = _taken_index(store)
-    mine_prs = [pr for pr in store.latest_prs("mine") if not pr.state or pr.state.upper() == "OPEN"]
-    expects_build = build_expected(store, workspace_id)
-    demo_st = _statuses(store, workspace_id, DEMO_STATUSES_SETTING, DEFAULT_DEMO_STATUSES)
+    mine_prs = [pr for pr in mine if not pr.state or pr.state.upper() == "OPEN"]
 
     # ➡️ апрувы собраны, блокеров нет — задачу перевести дальше / мержить
     for pr in mine_prs:
         ref = _pr_ref(pr)
         if ref in listed or not pr.reviewers or not all(r.approved for r in pr.reviewers):
             continue
-        if pr.conflicted is not False or pr.build_state == "FAILED" or tests_red(pr) or pr.tasks_open:
+        if (pr.ci_unavailable or pr.queue_unavailable or pr.conflicted is not False
+                or pr.build_state == "FAILED" or tests_red(pr) or pr.tasks_open):
             continue
         expected = expects_build(pr)
         if expected and not pr.build_state and not pr.tests_pending:
@@ -557,8 +701,8 @@ def _extra_groups(store: "Store", workspace_id: int, login: str, items: list, li
                           issue_key=task_key, problems=[said], taken=_taken(by_key.get(task_key))))
 
     # 🧹 работа открыта, а задача закрыта или ушла от меня
-    all_prs = {(pr.project, pr.repository, pr.id): pr for pr in store.latest_prs()}
-    in_review = {(pr.project, pr.repository, pr.id) for pr in store.latest_prs("review")}
+    all_prs = {(pr.project, pr.repository, pr.id): pr for pr in snapshots}
+    in_review = {(pr.project, pr.repository, pr.id) for pr in review}
     hidden = [b["hide_job"] for b in boards if callable(b.get("hide_job"))]
     for job in store.list_jobs(status="active"):
         if any(hide(job) for hide in hidden):
@@ -596,14 +740,19 @@ def _review_prs(job: "Job", all_prs: dict, login: str) -> list[tuple]:
 
 
 def _review_gone(refs: list[tuple], all_prs: dict, in_review: set) -> str:
+    reasons = []
     for ref in refs:
         pr = all_prs.get(ref)
         label = f"PR #{ref[2]}"
-        if pr is not None and pr.state and pr.state.upper() != "OPEN":
-            return f"{label} {'смержен' if pr.state.upper() == 'MERGED' else 'закрыт'} — ревью больше не нужно"
-        if pr is not None and ref not in in_review:
-            return f"{label} больше не ждёт моего ревью (сняли с ревьюеров или закрыт)"
-    return ""
+        if pr is None:
+            return ""
+        if pr.state and pr.state.upper() != "OPEN":
+            reasons.append(f"{label} {'смержен' if pr.state.upper() == 'MERGED' else 'закрыт'} — ревью больше не нужно")
+        elif ref not in in_review:
+            reasons.append(f"{label} больше не ждёт моего ревью (сняли с ревьюеров или закрыт)")
+        else:
+            return ""
+    return "; ".join(reasons)
 
 
 # --------------------------------------------------------------------------- #
@@ -670,89 +819,6 @@ def refresh_dirty(store: "Store", svc) -> dict:
 
 
 # --------------------------------------------------------------------------- #
-# Имя сессии
-# --------------------------------------------------------------------------- #
-
-_ADJ = ("Shiny", "Brave", "Quiet", "Swift", "Lucky", "Sunny", "Calm", "Bold", "Clever", "Happy",
-        "Mighty", "Silent", "Rapid", "Gentle", "Wild", "Bright", "Cosmic", "Frosty", "Golden", "Witty")
-_NOUN = ("Gold", "Fox", "Otter", "Falcon", "Maple", "Comet", "Pebble", "Tiger", "Harbor", "Lotus",
-         "Raven", "Cedar", "Badger", "Meteor", "Willow", "Panda", "Orbit", "Lynx", "Coral", "Ember")
-
-
-def random_session_name(taken: Iterable[str] = ()) -> str:
-    """Имя сессии вроде «Shiny-Gold»: не спрашиваем — придумываем, чтобы не мешать."""
-    import random
-
-    used = set(taken)
-    for _ in range(50):
-        name = f"{random.choice(_ADJ)}-{random.choice(_NOUN)}"
-        if name not in used:
-            return name
-    return f"{random.choice(_ADJ)}-{random.choice(_NOUN)}-{random.randint(10, 99)}"
-
-
-def active_session_names(store: "Store") -> set[str]:
-    names = set()
-    for job in store.list_jobs(status="active"):
-        info = _taken(job)
-        if info and info["session"]:
-            names.add(info["session"])
-    return names
-
-
-# --------------------------------------------------------------------------- #
-# Живые сессии
-# --------------------------------------------------------------------------- #
-
-SESSION_META = "session:"       # session:<имя> → {"pid", "cwd", "seen"} — общий meta БД
-SESSION_ALIVE_MIN = 10
-
-
-def heartbeat(store: "Store", name: str, *, pid: int, cwd: str) -> None:
-    store.set_meta(SESSION_META + name, json.dumps(
-        {"pid": pid, "cwd": cwd, "seen": datetime.now(timezone.utc).isoformat(timespec="seconds")}))
-
-
-def _pid_alive(pid: int) -> bool:
-    import os
-
-    try:
-        os.kill(int(pid), 0)
-    except (OSError, ValueError, TypeError):
-        return False
-    return True
-
-
-def sessions(store: "Store") -> dict[str, dict]:
-    """Сессии, которые отмечались: жива ли (процесс есть и отмечалась ≤ 10 мин назад)."""
-    out: dict[str, dict] = {}
-    for key, raw in store.meta_items(SESSION_META).items():
-        try:
-            info = json.loads(raw)
-        except ValueError:
-            continue
-        seen = info.get("seen", "")
-        age_min = _days_since(seen) * 1440 if seen else 1e9
-        info["alive"] = age_min <= SESSION_ALIVE_MIN and _pid_alive(info.get("pid", 0))
-        info["seen_ago"] = fmt_ago(seen) if seen else "давно"
-        out[key[len(SESSION_META):]] = info
-    return out
-
-
-def release(store: "Store", session: str) -> list[int]:
-    """Освободить работы молчащей сессии: в паузу с записью — их задачи снова свободны."""
-    released = []
-    for job in store.list_jobs(status="active"):
-        info = _taken(job)
-        if info and info["session"] == session:
-            store.set_job_status(job.id, "paused")
-            store.add_job_record(job.id, f"Освобождено: сессия «{session}» не отвечает — задача снова свободна", kind="note")
-            released.append(job.id)
-    store.delete_meta(SESSION_META + session)
-    return released
-
-
-# --------------------------------------------------------------------------- #
 # Обновить кеш
 # --------------------------------------------------------------------------- #
 
@@ -768,34 +834,42 @@ def refresh(store: "Store", *, timeout: float = REFRESH_TIMEOUT, sleep=None) -> 
     """
     import time
 
-    from . import daemon
+    from . import daemon, syncstate
 
     sleep = sleep or time.sleep
-    before = store.get_meta(daemon.LAST_PASS_META) or ""
+    ws_id = store.workspace_id
+    previous = syncstate.read(store, ws_id).get("daemon", {})
+    before = previous.get("id")
     # синк уже идёт (его запустила другая сессия или расписание) — не будим, просто ждём его
     running = daemon.pass_in_progress(store)
+    if running and previous.get("started") == running:
+        return syncstate.response(previous["failed"], "daemon (уже шёл)", waited_s=0)
     pid = daemon.SingleInstance().holder_pid() if running else daemon.kick(store, silent=True)
     if pid is not None:
         waited = 0.0
         while waited < timeout:
-            sleep(2)
-            waited += 2
-            if (store.get_meta(daemon.LAST_PASS_META) or "") != before:
-                return {"ok": True, "how": "daemon" if not running else "daemon (уже шёл)",
-                        "waited_s": int(waited)}
+            interval = min(2, timeout - waited)
+            sleep(interval)
+            waited += interval
+            outcome = syncstate.read(store, ws_id).get("daemon", {})
+            if outcome.get("id") != before:
+                return syncstate.response(outcome["failed"], "daemon" if not running else "daemon (уже шёл)",
+                                          waited_s=int(waited))
         return {"ok": False, "how": "daemon", "waited_s": int(waited),
                 "error": "демон не закончил проход за отведённое время — показываю, что есть"}
     ws = store.get_workspace(store.workspace_id)
-    svc = daemon._default_factory(ws)
-    svc.defer_notifications = True
+    svc = None
     try:
-        svc.sync()
+        svc = daemon._default_factory(ws)
+        svc.defer_notifications = True
+        result = svc.sync()
     except Exception as exc:  # noqa: BLE001
+        syncstate.record(store, ws_id, failed=["sync" if svc else "configuration"])
         return {"ok": False, "how": "sync", "error": str(exc)}
     finally:
-        svc.close()
-    store.set_meta(daemon.LAST_PASS_META, datetime.now(timezone.utc).isoformat(timespec="seconds"))
-    return {"ok": True, "how": "sync"}
+        if svc is not None:
+            svc.close()
+    return syncstate.response(result.failed_sections, "sync")
 
 
 # --------------------------------------------------------------------------- #
@@ -805,8 +879,14 @@ def refresh(store: "Store", *, timeout: float = REFRESH_TIMEOUT, sleep=None) -> 
 
 def _goal(item: Item) -> str:
     pr = f" PR #{item.pr['id']}" if item.pr else ""
+    if item.group == "prs":
+        return f"Разобрать{pr}"
+    if item.group == "tasks":
+        return "Разобрать задачу"
     if item.group == "simple":
         what = " и ".join(p for p in item.problems if p in ("конфликт", BUILD_RED, TESTS_RED, NO_BUILD))
+        if not what:
+            return f"Проверить доступность CI{pr}"
         return (f"{what.capitalize()}{pr}".replace("Сборка красная", "Красная сборка").replace("сборка красная", "красная сборка")
                 .replace("Нет сборки на последнем коммите", "Нет сборки").replace("нет сборки на последнем коммите", "нет сборки"))
     if item.group == "fixes":
@@ -828,70 +908,129 @@ def _goal(item: Item) -> str:
     return "Сделать задачу"
 
 
-def _shown_meta(session: str) -> str:
-    return f"todo:board:{session or '-'}"
+def validate_selection(numbers, keys, revisions, group: str) -> None:
+    """Validate the caller's original selection before refreshing or invoking any addon."""
+    if (not keys or (numbers and len(numbers) != len(keys)) or len(keys) != len(revisions)
+          or not all(k.strip() for k in keys) or not all(r.strip() for r in revisions)):
+        raise ValueError("Для каждой строки нужны точный ключ и revision из одного показа доски")
+
+
+def selection_version(store: "Store") -> tuple[int, int]:
+    return store.conn.execute("PRAGMA data_version").fetchone()[0], store.conn.total_changes
+
+
+def _refresh_selection(store, board, rows):
+    """Fetch only validated board identities, before acquiring the take lock."""
+    from .service import Service
+    ws = store.get_workspace(store.workspace_id)
+    if not ws or ws.archived or ws.provider not in ("jira", "github"):
+        return False
+    mine = store.latest_prs("mine")
+    prs = {_pr_ref(p): p for p in store.latest_prs()}
+    pending = dirty(store)
+    targets = {}
+    for row in rows:
+        refs = attachments(row, mine, board.owner)
+        if refresh_reason(board, row, refs, prs, pending, point=True):
+            return False
+        if row.issue_key and (ws.jira_enabled or not row.pr):
+            targets[row.issue_key] = dict(kind="issue", key=row.issue_key)
+        for ref in refs:
+            pr = prs[ref]
+            targets[ref] = dict(kind="pr", project=pr.project, repo=pr.repository, id=pr.id)
+    if not targets:
+        return False
+    try:
+        with Service.for_workspace(ws, db_path=store.path) as svc:
+            svc.defer_notifications = True
+            result = svc.refresh_points(list(targets.values()))
+    except Exception:
+        return False
+    return (not result["failed"] and set(result["refreshed"]) == set(targets)
+            and store.get_workspace(store.workspace_id) == ws)
 
 
 def take(store: "Store", workspace_id: int, login: str, *, numbers: Iterable[int] = (),
-         group: str = "", session: str = "", shown_by: str = "",
-         keys: Iterable[str] = ()) -> dict:
-    """Взять пункты в работу сессией ``session``: по номерам последней показанной доски или всю группу.
-
-    Номера разрешаются по доске, которую последний раз показали сессии ``shown_by`` (по
-    умолчанию — самой ``session``); оркестратор берёт для воркера по своей доске. Доску take
-    не перезаписывает: несколько взятий подряд по одному показу берут ровно показанное.
-    ``keys`` — ожидаемые ключи по тем же номерам (по порядку): разошлось — отказ, а не
-    взятие соседнего пункта.
+         group: str = "", session: str = "", shown_by: str | None = None,
+         keys: Iterable[str] = (), revisions: Iterable[str] = (), manual: bool = False,
+         expected_version: tuple[int, int] | None = None) -> dict:
+    """Взять только перечисленные ключи. Ревизия включает действие и контекст показа.
+    Старый параметр numbers нужен лишь для подписи результата, не для выбора объекта.
 
     Атомарно: под BEGIN IMMEDIATE проверяем, что по задаче/PR нет активной работы, и
     заводим её. Уже взятое другой сессией — в ``skipped`` с тем, кем и когда.
     """
-    board = build(store, workspace_id, login, session=session, remember=False)
-    shown = json.loads(store.get_workspace_meta(_shown_meta(shown_by or session)) or "[]")
-    wanted_keys: list[str] = []
+    if store.workspace_id != workspace_id:
+        raise ValueError("Воркспейс доски не совпадает с текущим")
+    conn = store.conn
+
     numbers = [int(n) for n in numbers]
     expected = [str(k).strip() for k in keys]
-    if expected and len(expected) != len(numbers):
-        raise ValueError(f"keys: нужно столько же ключей, сколько номеров ({len(numbers)})")
+    revisions = list(revisions)
+    validate_selection(numbers, expected, revisions, group)
+    observed = selection_version(store) if expected_version is None else expected_version
+    board = build(store, workspace_id, login, session=session if shown_by is None else shown_by, remember=False)
+    wanted_keys: list[str] = []
     skipped: list[dict] = []
     asked_n: dict[str, int] = {}      # ключ → номер, которым его попросили (в ответе — он, а не новый)
-    shown_builds: set[str] = set()
-    if numbers:
-        by_n = {row["n"]: row for row in shown}
-        for idx, n in enumerate(numbers):
-            row = by_n.get(n)
-            if row is None:
-                skipped.append({"n": n, "reason": "нет такого номера в показанном списке"})
-                continue
-            want = expected[idx] if expected else ""
-            if want and want not in (row["key"], row.get("issue_key", "")):
-                skipped.append({"n": n, "key": row["key"], "reason":
-                                f"№{n} на показанной доске — {row['key']}, а не {want}: покажи доску заново"})
-                continue
-            wanted_keys.append(row["key"])
-            asked_n.setdefault(row["key"], n)
-            if row.get("group") == "build":
-                shown_builds.add(row["key"])
-    if group:
-        wanted_keys += [i.key for i in board.items if i.group == group and i.taken is None]
     items = {i.key: i for i in board.items}
+    if len(items) != len(board.items):
+        raise ValueError("Неоднозначные ключи на доске; проверьте список")
+    for idx, (key, revision) in enumerate(zip(expected, revisions)):
+        current = items.get(key)
+        if not current or current.revision != revision or (group and current.group != group):
+            reason = AI_REVIEW_FAILED if current and AI_REVIEW_FAILED in current.problems else "пункт или действие изменились"
+            skipped.append({"key": key, "reason": f"{reason}: покажи доску заново"})
+            continue
+        wanted_keys.append(key)
+        if numbers:
+            asked_n.setdefault(key, numbers[idx])
     taken: list[dict] = []
+    point_keys = {k for k in wanted_keys if board.syncing_since and not items[k].taken
+                  and items[k].group in GROUPS and items[k].group not in ("close", "ai_review_wait")}
+    if point_keys:
+        if not _refresh_selection(store, board, [items[k] for k in sorted(point_keys)]):
+            skipped.extend({"key": k, "reason": "Не удалось обновить выбранный пункт и связанные PR",
+                            "action": "refresh"} for k in sorted(point_keys))
+            wanted_keys = [k for k in wanted_keys if k not in point_keys]
     # Пункты групп аддонов берёт сам аддон: работа у них заводится только сейчас
-    takers = {b["group"]: b["take"] for b in _addon_boards() if callable(b.get("take"))}
+    from ..addon_api import WorkspaceState
+    addons = _addon_boards()
+    atomic = {b["group"]: b["take_locked"] for b in addons if callable(b.get("take_locked"))}
+    takers = {b["group"]: b["take"] for b in addons if callable(b.get("take")) and b["group"] not in atomic}
     for key in [k for k in dict.fromkeys(wanted_keys) if items.get(k) and items[k].group in takers]:
         item = items[key]
         if item.taken:
             skipped.append({"key": key, "n": asked_n.get(key, item.n), "reason": f"уже взято сессией «{item.taken['session']}», {item.taken['ago']}"})
             continue
-        job_id = takers[item.group](store, key, session)
+        job_id = takers[item.group](WorkspaceState(store, write=True), key, session)
         taken.append({"n": asked_n.get(key, item.n), "key": key, "group": item.group, "job_id": job_id,
                       "goal": item.title, "issue_key": "", "pr": None})
     wanted_keys = [k for k in wanted_keys if not (items.get(k) and items[k].group in takers)]
-    conn = store.conn
     conn.execute("BEGIN IMMEDIATE")
     try:
+        if point_keys.intersection(wanted_keys):
+            # Other workspaces also advance data_version. Recheck the actual selection under the lock.
+            board = build(store, workspace_id, login, session=session if shown_by is None else shown_by, remember=False)
+            fresh = {i.key: i for i in board.items}
+            if not conn.in_transaction:
+                raise ValueError("Проверка доски прервана")
+            for k in set(wanted_keys):
+                if len(fresh) != len(board.items) or k not in fresh or fresh[k].revision != items[k].revision:
+                    skipped.append({"key": k, "reason": "Пункт изменился при обновлении: покажи доску заново"})
+                    wanted_keys = [key for key in wanted_keys if key != k]
+            items = fresh
+        elif observed != selection_version(store):
+            skipped.extend({"key": key, "reason": "данные менялись при взятии: покажи доску заново"}
+                           for key in dict.fromkeys(wanted_keys))
+            conn.rollback()
+            return {"taken": taken, "skipped": skipped}
         by_key, by_pr = _taken_index(store)
+        mine = store.latest_prs("mine")
+        prs = {_pr_ref(p): p for p in store.latest_prs()}
+        pending = dirty(store)
         claimed: set[str] = set()
+        review_jobs = {}
         for key in dict.fromkeys(wanted_keys):
             item = items.get(key)
             if item is None:
@@ -900,45 +1039,64 @@ def take(store: "Store", workspace_id: int, login: str, *, numbers: Iterable[int
             if item.group == "ai_review_wait":
                 skipped.append({"key": key, "n": asked_n.get(key, item.n), "reason": "ожидает нейроревью"})
                 continue
-            if key in shown_builds and AI_REVIEW_FAILED in item.problems:
-                skipped.append({"key": key, "n": asked_n[key], "reason": f"{AI_REVIEW_FAILED}: покажи доску заново"})
+            if item.group in atomic:
+                result = atomic[item.group](WorkspaceState(store, write=True), key, session)
+                if result["created"]:
+                    taken.append({"n": asked_n.get(key, item.n), "key": key, "group": item.group,
+                                  "job_id": result["job_id"], "goal": item.title, "issue_key": "", "pr": None})
+                else:
+                    skipped.append({"key": key, "job_id": result["job_id"], "reason": "уже взято"})
                 continue
             if item.group == "close":
                 skipped.append({"key": key, "n": asked_n.get(key, item.n), "reason": f"это закрытие работы {key}: «закрой работу {key}» (jwu-close-job)"})
                 continue
-            job = (by_pr.get((item.pr["project"], item.pr["repo"], item.pr["id"])) if item.pr else None) \
-                or (by_key.get(item.issue_key) if item.issue_key else None)
-            if item.issue_key and item.issue_key in claimed:
+            refs = attachments(item, mine, board.owner)
+            if key in point_keys and item.group == "review" and (key not in prs or not _my_status(prs[key], login)):
+                skipped.append({"key": key, "reason": "Не подтверждено назначение на ревью"})
+                continue
+            job = launch_owner(item.issue_key, (prs[r] for r in refs if r in prs), by_key, by_pr)
+            sibling = review_jobs.get(item.issue_key) if item.group == "review" else None
+            if claimed.intersection(refs) or (item.issue_key in claimed and sibling is None):
                 skipped.append({"key": key, "n": asked_n.get(key, item.n), "reason": "та же задача уже взята этим запуском"})
                 continue
             if job is not None:
+                if job.status == "paused":
+                    skipped.append({"key": key, "job_id": job.id, "action": "continue",
+                                    "reason": f"на паузе: продолжить работу №{job.id}"})
+                    continue
                 info = _taken(job)
                 skipped.append({"key": key, "n": asked_n.get(key, item.n), "reason": "уже взято"
                                 + (f" сессией «{info['session']}»" if info["session"] else "")
                                 + f", {info['ago']}", "job_id": job.id})
                 continue
-            cur = conn.execute(
-                "INSERT INTO jobs (task_key, title, status, created_at, updated_at, workspace_id)"
-                " VALUES (?, ?, 'active', ?, ?, ?)",
-                (item.issue_key, _goal(item), _iso(), _iso(), store.workspace_id))
-            uid = job_id = int(cur.lastrowid)       # связи — по внутреннему id, наружу — номер
-            if item.pr:
+            reason = refresh_reason(board, item, refs, prs, pending, point=key in point_keys)
+            if reason:
+                skipped.append({"key": key, "reason": f"{reason}. Обновить доску", "action": "refresh"})
+                continue
+            notes = (", ".join(item.problems),) if item.problems else ()
+            if sibling is not None:
+                assigned = sibling
+            elif manual:
+                assigned = store._insert_job(item.issue_key, _goal(item))
+                for note in notes:
+                    store._insert_job_record(assigned.id, note)
+            else:
+                assigned = store.create_assigned_job(item.key, session, _goal(item),
+                                                     task_key=item.issue_key, notes=notes)
+                if item.group == "review" and item.issue_key:
+                    review_jobs[item.issue_key] = assigned
+            job_id = assigned.uid
+            for ref in refs:
+                pr = prs[ref]
                 conn.execute("INSERT OR IGNORE INTO job_prs (job_id, pr_id, project, repo) VALUES (?, ?, ?, ?)",
-                             (job_id, item.pr["id"], item.pr["project"], item.pr["repo"]))
-            if item.group != "review" and item.issue_key:
-                # все мои открытые PR по этой задаче — в работу: правки в нескольких ветках
-                for pr in store.latest_prs("mine"):
-                    if (not pr.state or pr.state.upper() == "OPEN") and _issue_key(pr) == item.issue_key:
-                        conn.execute("INSERT OR IGNORE INTO job_prs (job_id, pr_id, project, repo)"
-                                     " VALUES (?, ?, ?, ?)", (job_id, pr.id, pr.project, pr.repository))
-            conn.execute(
-                "INSERT INTO job_records (job_id, kind, text, ts) VALUES (?, 'note', ?, ?)",
-                (job_id, f"{SESSION_MARK} «{session or 'без имени'}»: {item.key} — {', '.join(item.problems)}", _iso()))
+                             (job_id, pr.id, pr.project, pr.repository))
+            claimed.update(refs)
             if item.issue_key:
                 claimed.add(item.issue_key)
-            job_id = conn.execute("SELECT num FROM jobs WHERE id = ?", (uid,)).fetchone()[0] or uid
+            job_id = assigned.id
             taken.append({"n": asked_n.get(key, item.n), "key": key, "group": item.group, "job_id": job_id,
-                          "goal": _goal(item), "issue_key": item.issue_key, "pr": item.pr})
+                          "goal": _goal(item), "issue_key": item.issue_key, "pr": item.pr, "prs": refs,
+                          "primary": key if key in refs else "", "related": [ref for ref in refs if ref != key]})
         conn.commit()
     except Exception:
         conn.rollback()
@@ -979,18 +1137,16 @@ def _cell(text: str, limit: int = 0) -> str:
 def _taken_cell(item: Item) -> str:
     if not item.taken:
         return "свободно"
+    if item.taken.get("status") == "paused":
+        return f"на паузе · продолжить №{item.taken['job_id']}"
     who = f"«{item.taken['session']}»" if item.taken["session"] else f"работа #{item.taken['job_id']}"
     via = f" (через №{item.taken['via']})" if item.taken.get("via") else ""
     cell = f"⏳ {who}{via}, {item.taken['ago']}"
-    state = _SESSIONS_SEEN.get(item.taken["session"]) if item.taken["session"] else None
-    if state is not None and not state.get("alive"):
-        cell += f" 💤 сессия молчит ({state.get('seen_ago', '')})"
-    elif _days_since(item.taken["since"]) >= STALE_JOB_DAYS:
+    if _days_since(item.taken["since"]) >= STALE_JOB_DAYS:
         cell += " ⚠️ давно"
     return _cell(cell)
 
 
-_SESSIONS_SEEN: dict = {}
 
 
 def _prio_cell(item: Item) -> str:
@@ -1072,46 +1228,42 @@ def _row(group: str, i: Item) -> list[str]:
     if group == "demo":
         return [str(i.n), key, _title(i), _prio_cell(i), _cell(i.status), _cell("; ".join(i.problems)) or "—", _taken_cell(i)]
     author = next((p[len("автор "):] for p in i.problems if p.startswith("автор ")), "")
-    return [str(i.n), pr, key, _title(i), _cell(author), _taken_cell(i)]
+    title = _title(i) + (f" · {problems}" if problems else "")
+    return [str(i.n), pr, key, title, _cell(author), _taken_cell(i)]
 
 
 def render_md(board: Board, *, disk: str = "") -> str:
     """Готовая сводка таблицами — агент показывает её как есть, ничего не перерисовывая."""
     head = ([f"**Сессия:** {board.session}"] if board.session else []) + [f"**Синк:** {board.synced_ago}"]
+    if board.sync_state.get("failed"):
+        labels = {"tasks:mine": "задачи", "prs:mine": "мои PR", "prs:review": "ревью",
+                  "ci": "CI", "mentions": "упоминания", "configuration": "подключение", "sync": "синхронизация"}
+        stale = []
+        for key in board.sync_state["failed"]:
+            success = board.sync_state.get("sections", {}).get(key, {}).get("success")
+            stale.append(labels.get(key, key) + (f" (данные {fmt_ago(success)})" if success else ""))
+        head.append("⚠️ Не обновились: " + ", ".join(stale))
     if board.syncing_since:
-        head.append(f"⏳ идёт обновление (начато {fmt_ago(board.syncing_since)}) — можно подождать")
+        head.append(f"⏳ идёт обновление (начато {fmt_ago(board.syncing_since)}) — при взятии выбранный пункт проверяется отдельно")
     elif board.stale:
         head.append("⚠️ данные старые")
     if disk:
         head.append(disk.replace("Диск:", "**Диск:**", 1))
-    _SESSIONS_SEEN.clear()
-    _SESSIONS_SEEN.update(board.sessions)
     _LINKS.update(base=board.task_base, owner=board.owner)
     lines = [" · ".join(head)]
-    # В строке «Сессии» — только живые: молчащие видны там, где важны, — в ячейке «взято»
-    # у их работ (💤), и тогда же подсказка, как эти работы освободить.
-    alive = [name for name, info in board.sessions.items() if info.get("alive")]
-    if alive:
-        lines.append("**Сессии:** " + " · ".join(
-            f"🟢 {name}" + (" (эта)" if name == board.session else "") for name in alive))
-    if any(i.taken and i.taken.get("session") and not board.sessions.get(i.taken["session"], {}).get("alive", True)
-           for i in board.items):
-        lines.append("Работы молчащей сессии (💤) можно освободить: «освободи <имя>».")
     lines.append("")
     free = sum(1 for i in board.items if not i.taken)
     lines.append(f"Всего {len(board.items)}, свободно {free}. Взять: «делай 1 и 3» или «бери все конфликты и падения».")
     boards = _addon_boards()
-    titles = group_titles(boards)
     columns = {b["group"]: tuple(b.get("columns") or ADDON_COLUMNS) for b in boards}
-    for group in groups(boards):
-        part = [i for i in board.items if i.group == group]
-        if not part:
-            continue
-        cols = _COLUMNS.get(group) or columns.get(group, ADDON_COLUMNS)
-        lines += ["", f"### {titles[group]} · {len(part)}", "",
+    for title, part in board.display_groups(boards):
+        group = part[0].group
+        mixed = group in ("prs", "tasks") or any(i.group != group for i in part)
+        cols = _COLUMNS["fixes"] if mixed else _COLUMNS.get(group) or columns.get(group, ADDON_COLUMNS)
+        lines += ["", f"### {title} · {len(part)}", "",
                   "| " + " | ".join(cols) + " |",
                   "|" + "|".join(":-:" if c == "№" else "---" for c in cols) + "|"]
-        lines += ["| " + " | ".join(_row(group, i)) + " |" for i in part]
+        lines += ["| " + " | ".join(_row("fixes" if mixed else group, i)) + " |" for i in part]
     if not board.items:
         lines += ["", "Делать нечего: конфликтов, красных сборок, правок и несделанных задач нет."]
     return "\n".join(lines)

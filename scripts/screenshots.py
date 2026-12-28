@@ -1,4 +1,4 @@
-"""Скрины дашборда для README — на выдуманном контуре ACME, без живых данных.
+"""Необязательные снимки терминального Dashboard на демоданных ACME.
 
     python scripts/screenshots.py          # → docs/img/*.svg
 

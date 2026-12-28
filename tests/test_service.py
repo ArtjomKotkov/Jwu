@@ -518,7 +518,100 @@ def test_collect_mentions_rescans_changed_issue(tmp_path):
 
 
 @respx.mock
+def test_jira_cli_mcp_same_preview_and_support_destination(tmp_path, monkeypatch):
+    import asyncio
+    from typer.testing import CliRunner
+    from jwu import mcp_server
+    from jwu.cli import main as cli
+
+    meta = jira_createmeta_raw(project="SUP", required_extra={"customfield_1": "Account Manager"})
+    for item in meta["projects"][0]["issuetypes"]:
+        item["fields"]["customfield_1"]["schema"] = {"type": "user"}
+    base = f"{SUPPORT_URL}/rest/api/2/issue"
+    respx.get(base + "/createmeta/SUP/issuetypes").respond(404)
+    respx.get(base + "/createmeta").respond(200, json=meta)
+    post = respx.post(base).respond(201, json={"key": "SUP-5"})
+    monkeypatch.setattr(cli, "_service_with_jira", lambda: _service_with_support(tmp_path))
+    with _service_with_support(tmp_path) as svc:
+        monkeypatch.setattr(mcp_server, "_full_svc", lambda ws: svc)
+        monkeypatch.setattr(svc, "find_similar_issues", lambda *a: [])
+        info = asyncio.run(mcp_server.jwu_issue_create_meta("SUP", workspace="work", issuetype="Bug"))
+        assert info["issue_types"][0]["custom_fields"]["customfield_1"]["required"]
+        values = {"customfield_1": "alice"}
+        preview = asyncio.run(mcp_server.jwu_issue_create("SUP", "example", issuetype="Bug",
+                                                        workspace="work", custom_fields=values))
+        cmd = ["issue", "create", "-p", "SUP", "-s", "example", "-t", "Bug", "--json", "--no-dupe-check",
+               "--custom-fields", json.dumps(values)]
+        cli_preview = json.loads(CliRunner().invoke(cli.app, [*cmd, "--dry-run"]).stdout)
+        assert cli_preview["fields"] == preview["fields"]
+        assert cli_preview["check"]["plan_id"] == preview["check"]["plan_id"]
+        assert CliRunner().invoke(cli.app, [*cmd, "--yes", "--expected-plan", "old"]).exit_code == 1
+        assert not post.called
+        assert CliRunner().invoke(cli.app, [*cmd, "--yes", "--expected-plan", preview["check"]["plan_id"]]).exit_code == 0
+        assert post.call_count == 1 and json.loads(post.calls.last.request.content)["fields"] == preview["fields"]
+
+
+@respx.mock
+@pytest.mark.parametrize("case", ["ok", "missing", "bad", "changed", "incomplete", "timeout"])
+def test_create_issue_paged_custom_fields(tmp_path, case):
+    from jwu.core.jira import JiraError
+
+    path = f"{JIRA}/rest/api/2/issue/createmeta/PROJ/issuetypes"
+    respx.get(path).respond(200, json={"startAt": 0, "total": 1, "values": [{"id": "5", "name": "Bug"}]})
+    specs = [
+        {"fieldId": "summary", "required": True},
+        {"fieldId": "customfield_1", "name": "Account Manager", "required": True, "schema": {"type": "user"}},
+        {"fieldId": "customfield_2", "name": "Epic Link", "required": True,
+         "schema": {"type": "string", "custom": "demo:gh-epic-link"}},
+        {"fieldId": "customfield_3", "name": "Branch", "required": True, "schema": {"type": "option"},
+         "allowedValues": [{"value": "demo", "id": "10"}]},
+    ]
+
+    def page(request):
+        start = int(request.url.params["startAt"])
+        values = [] if case == "incomplete" and start else specs[start:start+2]
+        return httpx.Response(200, json={"startAt": start, "total": len(specs), "values": values})
+
+    respx.get(path + "/5").mock(side_effect=page)
+    post = respx.post(f"{JIRA}/rest/api/2/issue").respond(201, json={"key": "PROJ-3"})
+    values = {"customfield_1": "alice", "customfield_2": "PROJ-1", "customfield_3": "demo"}
+    with _service(tmp_path) as svc:
+        def create(custom, **kw):
+            return svc.create_issue("PROJ", "test", issuetype="Bug", custom_fields=custom, check_duplicates=False, **kw)
+
+        if case == "incomplete":
+            with pytest.raises(JiraError):
+                create(values)
+        elif case == "missing":
+            for key in values:
+                assert not create({k: v for k, v in values.items() if k != key})["check"]["ok"]
+            assert len(create({})["check"]["problems"]) == 3
+        elif case == "bad":
+            for key in ("customfield_3", "summary", "customfield_99"):
+                assert not create({**values, key: "unknown"})["check"]["ok"]
+        else:
+            preview = create(values)
+            assert preview["check"]["ok"] and not post.called
+            assert preview["fields"]["customfield_1"] == {"name": "alice"}
+            assert preview["fields"]["customfield_2"] == "PROJ-1"
+            assert preview["fields"]["customfield_3"] == {"id": "10"}
+            args = dict(dry_run=False, expected_plan=preview["check"]["plan_id"])
+            if case == "changed":
+                specs[-1]["allowedValues"][0]["id"] = "11"
+                assert not create(values, **args)["ok"]
+            elif case == "timeout":
+                post.mock(side_effect=httpx.ReadTimeout("timeout"))
+                with pytest.raises(JiraError):
+                    create(values, **args)
+            else:
+                assert create(values, **args)["ok"]
+                assert json.loads(post.calls.last.request.content)["fields"] == preview["fields"]
+    assert post.call_count == int(case in ("ok", "timeout"))
+
+
+@respx.mock
 def test_create_issue_dry_run_does_not_post(tmp_path):
+    respx.get(f"{JIRA}/rest/api/2/issue/createmeta/PROJ/issuetypes").respond(404)
     """dry_run отдаёт готовый payload и проверку, но наружу ничего не пишет."""
     respx.get(f"{JIRA}/rest/api/2/issue/createmeta").mock(
         return_value=httpx.Response(200, json=jira_createmeta_raw()))
@@ -537,13 +630,16 @@ def test_create_issue_dry_run_does_not_post(tmp_path):
 
 @respx.mock
 def test_create_issue_posts_and_returns_key(tmp_path):
+    respx.get(f"{JIRA}/rest/api/2/issue/createmeta/PROJ/issuetypes").respond(404)
     respx.get(f"{JIRA}/rest/api/2/issue/createmeta").mock(
         return_value=httpx.Response(200, json=jira_createmeta_raw()))
     respx.post(f"{JIRA}/rest/api/2/issue").mock(
         return_value=httpx.Response(201, json={"id": "1", "key": "PROJ-777"}))
     svc = _service(tmp_path)
     try:
-        res = svc.create_issue("PROJ", "Падает экспорт", issuetype="Bug")
+        preview = svc.create_issue("PROJ", "Падает экспорт", issuetype="Bug", check_duplicates=False)
+        res = svc.create_issue("PROJ", "Падает экспорт", issuetype="Bug", dry_run=False,
+                               expected_plan=preview["check"]["plan_id"])
     finally:
         svc.close()
     assert res["ok"] is True
@@ -553,13 +649,14 @@ def test_create_issue_posts_and_returns_key(tmp_path):
 
 @respx.mock
 def test_create_issue_stops_before_post_when_required_field_missing(tmp_path):
+    respx.get(f"{JIRA}/rest/api/2/issue/createmeta/PROJ/issuetypes").respond(404)
     """Обязательное поле проекта не заполнено — POST не делаем вовсе."""
     respx.get(f"{JIRA}/rest/api/2/issue/createmeta").mock(return_value=httpx.Response(
         200, json=jira_createmeta_raw(required_extra={"customfield_10500": "Отдел"})))
     post = respx.post(f"{JIRA}/rest/api/2/issue")
     svc = _service(tmp_path)
     try:
-        res = svc.create_issue("PROJ", "тема")
+        res = svc.create_issue("PROJ", "тема", dry_run=False)
     finally:
         svc.close()
     assert res["ok"] is False and not post.called
@@ -568,6 +665,7 @@ def test_create_issue_stops_before_post_when_required_field_missing(tmp_path):
 
 @respx.mock
 def test_create_issue_in_support_project_goes_to_support_instance(tmp_path):
+    respx.get(f"{SUPPORT_URL}/rest/api/2/issue/createmeta/SUP/issuetypes").respond(404)
     """Инстанс выбирается по префиксу ключа проекта — как и для карточки задачи."""
     respx.get(f"{SUPPORT_URL}/rest/api/2/issue/createmeta").mock(
         return_value=httpx.Response(200, json=jira_createmeta_raw(project="SUP")))
@@ -576,7 +674,8 @@ def test_create_issue_in_support_project_goes_to_support_instance(tmp_path):
     jira_post = respx.post(f"{JIRA}/rest/api/2/issue")
     svc = _service_with_support(tmp_path)
     try:
-        res = svc.create_issue("SUP", "обращение клиента")
+        preview = svc.create_issue("SUP", "обращение клиента", check_duplicates=False)
+        res = svc.create_issue("SUP", "обращение клиента", dry_run=False, expected_plan=preview["check"]["plan_id"])
     finally:
         svc.close()
     assert res["issue"]["key"] == "SUP-42"
@@ -585,6 +684,7 @@ def test_create_issue_in_support_project_goes_to_support_instance(tmp_path):
 
 @respx.mock
 def test_create_issue_propagates_jira_error(tmp_path):
+    respx.get(f"{JIRA}/rest/api/2/issue/createmeta/PROJ/issuetypes").respond(404)
     respx.get(f"{JIRA}/rest/api/2/issue/createmeta").mock(
         return_value=httpx.Response(200, json=jira_createmeta_raw()))
     respx.post(f"{JIRA}/rest/api/2/issue").mock(return_value=httpx.Response(
@@ -594,7 +694,8 @@ def test_create_issue_propagates_jira_error(tmp_path):
     svc = _service(tmp_path)
     try:
         with pytest.raises(JiraError) as exc:
-            svc.create_issue("PROJ", "тема")
+            preview = svc.create_issue("PROJ", "тема", check_duplicates=False)
+            svc.create_issue("PROJ", "тема", dry_run=False, expected_plan=preview["check"]["plan_id"])
     finally:
         svc.close()
     assert "summary: Summary слишком длинный" in str(exc.value)
@@ -831,6 +932,7 @@ def test_find_similar_issues_gives_up_quietly(tmp_path):
 @respx.mock
 def test_create_issue_preview_carries_similar_issues(tmp_path):
     """Похожие задачи приходят вместе с превью — до создания, а не после."""
+    respx.get(f"{JIRA}/rest/api/2/issue/createmeta/PROJ/issuetypes").respond(404)
     respx.get(f"{JIRA}/rest/api/2/issue/createmeta").mock(
         return_value=httpx.Response(200, json=jira_createmeta_raw()))
     respx.get(f"{JIRA}/rest/api/2/search").mock(return_value=httpx.Response(
@@ -849,6 +951,7 @@ def test_create_issue_preview_carries_similar_issues(tmp_path):
 
 @respx.mock
 def test_create_issue_sends_issuetype_by_id(tmp_path):
+    respx.get(f"{JIRA}/rest/api/2/issue/createmeta/PROJ/issuetypes").respond(404)
     """Регресс: по имени этот инстанс тип не находит («issue type selected is invalid»)."""
     respx.get(f"{JIRA}/rest/api/2/issue/createmeta").mock(
         return_value=httpx.Response(200, json=jira_createmeta_raw()))
@@ -858,7 +961,8 @@ def test_create_issue_sends_issuetype_by_id(tmp_path):
     try:
         preview = svc.create_issue("PROJ", "тема", issuetype="Task", priority="Major",
                                    dry_run=True, check_duplicates=False)
-        result = svc.create_issue("PROJ", "тема", issuetype="Task", priority="Major")
+        result = svc.create_issue("PROJ", "тема", issuetype="Task", priority="Major",
+                                  dry_run=False, expected_plan=preview["check"]["plan_id"])
     finally:
         svc.close()
     sent = json.loads(route.calls.last.request.content)["fields"]
@@ -870,6 +974,7 @@ def test_create_issue_sends_issuetype_by_id(tmp_path):
 
 @respx.mock
 def test_create_issue_with_unknown_type_never_posts(tmp_path):
+    respx.get(f"{JIRA}/rest/api/2/issue/createmeta/PROJ/issuetypes").respond(404)
     respx.get(f"{JIRA}/rest/api/2/issue/createmeta").mock(
         return_value=httpx.Response(200, json=jira_createmeta_raw()))
     post = respx.post(f"{JIRA}/rest/api/2/issue")
@@ -880,6 +985,52 @@ def test_create_issue_with_unknown_type_never_posts(tmp_path):
         svc.close()
     assert res["ok"] is False and not post.called
     assert "Task, Bug" in res["check"]["problems"][0]
+
+
+@respx.mock
+def test_partial_sync_records_sections_and_recovers(tmp_path, monkeypatch):
+    from jwu.core import syncstate
+    from jwu.core.models import PR
+
+    with _service(tmp_path) as svc:
+        monkeypatch.setattr(svc, "tasks", lambda view: [])
+        monkeypatch.setattr(svc, "collect_mentions", lambda **kw: [])
+        monkeypatch.setattr(svc, "_me_names", lambda: ())
+        monkeypatch.setattr(svc, "_notify_after_sync", lambda result: None)
+        monkeypatch.setattr(svc, "_fill_merge_status", lambda pr: None)
+        monkeypatch.setattr(svc, "_fill_tasks", lambda pr: None)
+        monkeypatch.setattr(svc, "_autotests", lambda pr: None)
+        monkeypatch.setattr(svc, "_sync_review_rounds", lambda *args: None)
+        monkeypatch.setattr(svc, "_snapshot_pr_tasks", lambda *args: None)
+        mode = "ok"
+
+        def prs(view):
+            if mode == "list" and view == "mine":
+                raise TimeoutError()
+            return [PR(project="P", repository="r", id=1, title="demo", latest_commit="abc")] if view == "mine" else []
+
+        def statuses(*a, **kw):
+            if mode == "ci":
+                raise TimeoutError()
+            return []
+
+        monkeypatch.setattr(svc.pr_client, "dashboard_prs", prs)
+        monkeypatch.setattr(svc.pr_client, "build_statuses", statuses)
+        assert not svc.sync().failed_sections
+        previous = svc.store.last_sync_at("prs:mine")
+        full = svc.store.last_sync_at()
+        mode = "list"
+        assert "prs:mine" in svc.sync().failed_sections
+        assert svc.store.last_sync_at("prs:mine") == previous and svc.store.last_sync_at() == full
+        assert svc.store.latest_prs("mine")[0].id == 1
+        mode = "ci"
+        assert svc.sync().failed_sections == ["ci"]
+        assert svc.store.latest_prs("mine")[0].ci_unavailable
+        assert svc.store.last_sync_at() == full
+        mode = "ok"
+        assert not svc.sync().failed_sections
+        assert not svc.store.latest_prs("mine")[0].ci_unavailable
+        assert not syncstate.read(svc.store, svc.store.workspace_id)["failed"]
 
 
 @respx.mock

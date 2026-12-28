@@ -129,6 +129,7 @@ def test_archive_mentions_respects_seen(tmp_path):
 
 def test_cli_mentions_list_read_archive(monkeypatch, tmp_path):
     db = tmp_path / "s.db"
+    monkeypatch.setenv("JWU_DB_PATH", str(db))
     store = _scoped(db)
     _seed_mentions(store)
     store.close()

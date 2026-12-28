@@ -30,6 +30,25 @@ def fresh_server(tmp_path, monkeypatch):
         srv._base_store.close()
 
 
+def test_client_menu_and_explicit_approvals():
+    instructions = srv.mcp.instructions
+    assert "OpenCode — question" in instructions and "AskUserQuestion" not in instructions
+    assert "Если меню недоступно" in instructions
+    assert "явное подтверждение перед записью наружу, коммитом или пушем" in instructions
+    assert "Согласие на коммит не разрешает пуш" in instructions
+
+
+def test_plan_tools_describe_scoped_build_progress():
+    docs = {tool.name: tool.description for tool in asyncio.run(srv.mcp.list_tools())}
+    assert "перезапусти MCP-сервер jwu" in docs["jwu_version"]
+    assert "Claude Code" not in docs["jwu_auth_refresh"]
+    assert "scope_digest" in docs["jwu_plan"]
+    assert "jwu_plan_progress" in docs["jwu_plan_step"]
+    progress = docs["jwu_plan_progress"]
+    assert "Build" in progress and "scope_digest" in progress and "expected_scope" in progress
+    assert "не закрывай шаг" in progress and "согласуй отдельно" in progress
+
+
 def _run(coro):
     return asyncio.run(coro)
 

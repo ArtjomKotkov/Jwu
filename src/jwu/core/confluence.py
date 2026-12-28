@@ -120,11 +120,12 @@ class ConfluenceClient:
 
     def _page(self, raw: dict, *, with_body: bool) -> dict:
         ancestors = raw.get("ancestors") or []
+        version = (raw.get("version") or {}).get("number")
         out = {
             "id": str(raw.get("id", "")),
             "title": raw.get("title", ""),
             "space": ((raw.get("space") or {}).get("key", "")),
-            "version": int(((raw.get("version") or {}).get("number")) or 0),
+            "version": version if type(version) is int and version > 0 else 0,
             "updated_by": (((raw.get("version") or {}).get("by") or {}).get("displayName", "")),
             "parent_id": str(ancestors[-1]["id"]) if ancestors else "",
             "path": [a.get("title", "") for a in ancestors],

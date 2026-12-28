@@ -21,6 +21,9 @@ import re
 from dataclasses import dataclass, field
 from datetime import datetime, time, timezone
 from typing import TYPE_CHECKING, Optional
+from uuid import uuid4
+
+from .notify import delivery_route
 
 if TYPE_CHECKING:
     from .store import Store
@@ -30,6 +33,7 @@ KINDS_OFF_SETTING = "notify.kinds_off"
 QUIET_SETTING = "notify.quiet"
 QUIET_DAYS_SETTING = "notify.quiet_days"
 HELD_META = "notify:held"          # [{"ts", "text"}] — накопленное за тихие часы (meta воркспейса)
+UNKNOWN_PREFIX = "notify:unknown:"  # отдельная сводка на каждую попытку без подтверждения
 AWAIT_META = "notify:await"        # ждём текстом диапазоны тишины: {"scope", "at"} (общая meta)
 AWAIT_MINUTES = 10
 HELD_MAX = 200
@@ -234,16 +238,35 @@ def held(store: "Store") -> list[dict]:
         return []
 
 
+def unknown_count(store: "Store") -> int:
+    """Сводки без подтверждения, включая отправляемые сейчас. Тексты не читаем."""
+    pattern = store.workspace_meta_key(UNKNOWN_PREFIX) + "*"
+    return store.conn.execute("SELECT COUNT(*) FROM meta WHERE key GLOB ?", (pattern,)).fetchone()[0]
+
+
 def deliver(store: "Store", sender, text: str, *, prefs: Optional[Prefs] = None,
             now: Optional[datetime] = None) -> str:
     """Отправить или, в тихие часы, отложить. → «sent» | «held»."""
     prefs = prefs or load(store)
     if prefs.is_quiet(now):
-        items = held(store)
-        items.append({"ts": (now or datetime.now()).strftime("%d.%m %H:%M"), "text": text})
-        store.set_workspace_meta(HELD_META, json.dumps(items[-HELD_MAX:], ensure_ascii=False))
+        with store.job_write():
+            items = held(store)
+            route = delivery_route(store.workspace_id, sender)
+            if sum(item.get("route") == route for item in items) >= HELD_MAX:
+                raise PrefsError("Очередь тихих часов переполнена, уведомление не добавлено")
+            items.append({"ts": (now or datetime.now()).strftime("%d.%m %H:%M"), "text": text,
+                          "route": route})
+            store.write_workspace_meta_locked(HELD_META, json.dumps(items, ensure_ascii=False))
         return "held"
-    flush(store, sender, prefs=prefs, now=now)      # сначала накопленное — порядок событий
+    route = delivery_route(store.workspace_id, sender)
+    try:
+        flush(store, sender, prefs=prefs, now=now)
+    except Exception as exc:
+        if getattr(exc, "delivery_unknown", False):
+            raise PrefsError("Исход отправки сводки неизвестен, новое уведомление не отправлялось") from exc
+        raise
+    if route != delivery_route(store.workspace_id, sender):
+        raise PrefsError("Получатель изменился при отправке сводки")
     sender.send(text)
     return "sent"
 
@@ -251,16 +274,36 @@ def deliver(store: "Store", sender, text: str, *, prefs: Optional[Prefs] = None,
 def flush(store: "Store", sender, *, prefs: Optional[Prefs] = None, now: Optional[datetime] = None) -> int:
     """Тишина кончилась — накопленное одной сводкой. → сколько было отложено."""
     prefs = prefs or load(store)
-    items = held(store)
-    if not items or prefs.is_quiet(now):
+    if prefs.is_quiet(now):
         return 0
+    # Забираем сводку до сети: после падения процесса исход отправки неизвестен.
+    with store.job_write():
+        route = delivery_route(store.workspace_id, sender)
+        pending = held(store)
+        items = [item for item in pending if route and item.get("route") == route]
+        if not items:
+            return 0
+        body = "\n\n".join(f"<i>{i['ts']}</i>\n{i['text']}" for i in items)
+        key = UNKNOWN_PREFIX + uuid4().hex
+        full_key = store.workspace_meta_key(key)
+        store.write_workspace_meta_locked(key, json.dumps(items, ensure_ascii=False))
+        keep = [item for item in pending if item.get("route") != route]
+        store.write_workspace_meta_locked(HELD_META, json.dumps(keep, ensure_ascii=False))
     n = len(items)
     word = "уведомление" if n % 10 == 1 and n % 100 != 11 else (
         "уведомления" if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14 else "уведомлений")
     head = f"🌙 <b>Пока было тихо</b> — {n} {word}"
-    body = "\n\n".join(f"<i>{i['ts']}</i>\n{i['text']}" for i in items)
-    sender.send(head + "\n\n" + body, silent=True)
-    store.set_workspace_meta(HELD_META, "[]")
+    try:
+        sender.send(head + "\n\n" + body, silent=True)
+    except Exception as exc:
+        if not getattr(exc, "delivery_unknown", False):
+            # Лимит действует при приёме: уже принятые сообщения сохраняем все.
+            with store.job_write():
+                items.extend(held(store))
+                store.write_workspace_meta_locked(HELD_META, json.dumps(items, ensure_ascii=False))
+                store.conn.execute("DELETE FROM meta WHERE key = ?", (full_key,))
+        raise
+    store.delete_meta(full_key)
     return n
 
 
@@ -295,7 +338,7 @@ def home(store: "Store") -> tuple[str, dict]:
     lines = ["🔔 <b>Уведомления</b>", "", f"🌐 <b>Общие</b> — 🌙 не беспокоить: {g.label()}"]
     rows = [[_btn("🌐 Общие: не беспокоить", "g", "quiet")]]
     for w in store.list_workspaces():
-        if w.archived:
+        if w.archived or w.id != store.workspace_id:
             continue
         lines.append(f"🗂 <b>{w.name or w.slug}</b> — {_summary(store, w)}")
         rows.append([_btn(f"🗂 {w.name or w.slug}", w.id, "show")])
@@ -373,7 +416,7 @@ def _get_quiet(store: "Store", scope: str) -> Quiet:
     return load_global(store) if scope == "g" else load(store, int(scope)).quiet
 
 
-def handle_callback(store: "Store", data: str) -> tuple[str, dict]:
+def handle_callback(store: "Store", data: str, *, sender=None) -> tuple[str, dict]:
     parts = data[len(CALLBACK_PREFIX):].split(":")
     if parts == ["home"] or parts == ["list"]:
         return home(store)
@@ -381,7 +424,7 @@ def handle_callback(store: "Store", data: str) -> tuple[str, dict]:
         return "Кнопка устарела.", {}
     scope, action, arg = parts[0], parts[1], ":".join(parts[2:])
     if scope != "g":
-        if not scope.isdigit() or store.get_workspace(int(scope)) is None:
+        if scope != str(store.workspace_id) or store.get_workspace(int(scope)) is None:
             return "Кнопка устарела.", {}
     try:
         if action == "show" and scope != "g":
@@ -421,7 +464,8 @@ def handle_callback(store: "Store", data: str) -> tuple[str, dict]:
             p.own_quiet = False
             save(store, p, int(scope))
         elif action == "qt":
-            store.set_meta(AWAIT_META, json.dumps({"scope": scope, "at": datetime.now(timezone.utc).isoformat()}))
+            store.set_workspace_meta(f"{AWAIT_META}:{delivery_route(store.workspace_id, sender)}",
+                                     json.dumps({"scope": scope, "at": datetime.now(timezone.utc).isoformat()}))
             return ("✏️ Пришли часы тишины одним сообщением, например:\n<code>10-16, 22-08</code>\n"
                     "или <code>22:30-07:45</code>. «off» — выключить. Жду 10 минут.",
                     {"inline_keyboard": [[_btn("Отмена", scope, "quiet")]]})
@@ -430,26 +474,27 @@ def handle_callback(store: "Store", data: str) -> tuple[str, dict]:
         return f"⚠️ {exc}", {"inline_keyboard": [[_btn("← назад", scope, "quiet")]]}
 
 
-def take_text_input(store: "Store", text: str) -> Optional[tuple[str, dict]]:
+def take_text_input(store: "Store", text: str, *, sender=None) -> Optional[tuple[str, dict]]:
     """Сообщение боту, пока ждём часы тишины текстом → применить и вернуть меню; не ждём — None."""
-    raw = store.get_meta(AWAIT_META) or ""
+    key = f"{AWAIT_META}:{delivery_route(store.workspace_id, sender)}"
+    raw = store.get_workspace_meta(key) or ""
     if not raw or text.startswith("/"):
         return None
     try:
         pending = json.loads(raw)
         age = (datetime.now(timezone.utc) - datetime.fromisoformat(pending["at"])).total_seconds() / 60
     except (ValueError, KeyError, TypeError):
-        store.set_meta(AWAIT_META, "")
+        store.set_workspace_meta(key, "")
         return None
     if age > AWAIT_MINUTES:
-        store.set_meta(AWAIT_META, "")
+        store.set_workspace_meta(key, "")
         return None
     scope = str(pending.get("scope", "g"))
     try:
         ranges = parse_ranges(text)
     except PrefsError as exc:
         return f"⚠️ {exc}. Попробуй ещё раз или нажми «Отмена».", {"inline_keyboard": [[_btn("Отмена", scope, "quiet")]]}
-    store.set_meta(AWAIT_META, "")
+    store.set_workspace_meta(key, "")
     q = _get_quiet(store, scope)
     q.ranges = ranges
     _set_quiet(store, scope, q)

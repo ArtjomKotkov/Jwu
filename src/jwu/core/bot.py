@@ -20,7 +20,7 @@ from __future__ import annotations
 import html
 from typing import TYPE_CHECKING, Callable, Optional
 
-from . import notify
+from . import local_ops, notify, syncstate
 from .dates import fmt_ago
 
 if TYPE_CHECKING:
@@ -43,24 +43,44 @@ HELP = (
 )
 
 
+def _addon_context(store, ws, cfg=None):
+    from ..addon_api import _bot_context
+    return _bot_context(store, ws, cfg)
+
+
+def _freshness(state, section=None):
+    part = state.get("sections", {}).get(section, {}) if section else state
+    success = part.get("success")
+    attempt = state.get("attempt")
+    failed = state.get("failed", [])
+    line = "Последний успешный синк: " + (fmt_ago(success) if success else "ещё не было")
+    if failed:
+        line += "\n⚠️ Не обновились: " + html.escape(", ".join(failed))
+        if attempt:
+            line += " · попытка " + fmt_ago(attempt)
+    return line
+
+
 def _cmd_status(store: "Store", ws: "Workspace") -> str:
     from . import addons
-    from .daemon import LAST_PASS_META, LAST_PASS_SUMMARY_META, SingleInstance, pass_in_progress
+    from .daemon import SingleInstance, pass_in_progress
 
     pid = SingleInstance().holder_pid()
     running = pass_in_progress(store)
-    last = store.get_meta(LAST_PASS_META)
-    summary = (store.get_meta(LAST_PASS_SUMMARY_META) or "").removeprefix("синк: ")
+    health = syncstate.read(store, ws.id)
     lines = [
         f"ℹ️ <b>{html.escape(ws.slug)}</b>",
         "",
         f"{'🟢 демон работает' if pid else '🔴 демон не запущен'}"
         + (f" · ⏳ синк идёт (начат {fmt_ago(running)})" if running else ""),
-        f"🔄 синк: {fmt_ago(last, fallback='ещё не было') if last else 'ещё не было'}"
-        + (f" · {html.escape(summary)}" if summary else ""),
+        "🔄 " + _freshness(health),
     ]
+    from . import notifyprefs
+    unknown = notifyprefs.unknown_count(store)
+    if unknown:
+        lines.append(f"Сводок тихих часов без подтверждения: {unknown}. Проверьте чат.")
     for addon in addons.active():
-        lines += [str(x) for x in addon.call("status_lines", {"store": store, "workspace": ws}, default=[]) or []]
+        lines += [str(x) for x in addon.call("status_lines", _addon_context(store, ws), default=[]) or []]
     return "\n".join(lines)
 
 
@@ -84,17 +104,17 @@ _STATUS_BLOCKS = [
 def _cmd_tasks(store: "Store", ws: "Workspace", links: Optional[notify.Links]) -> str:
     """Мои задачи по смыслу статуса (что делать — сверху), внутри — по приоритету."""
     from . import todo
-    from .daemon import LAST_PASS_META
 
     qa = todo._statuses(store, ws.id, todo.QA_STATUSES_SETTING, todo.DEFAULT_QA_STATUSES)
     work = set(todo.IN_WORK_STATUSES)
-    issues = store.latest_issues("mine")
-    prs_mine, prs_review = store.latest_prs("mine"), store.latest_prs("review")
-    last = store.get_meta(LAST_PASS_META)
+    issues = local_ops.issues(store, "mine")
+    prs_mine, prs_review = local_ops.prs(store, "mine"), local_ops.prs(store, "review")
+    health = syncstate.read(store, ws.id)
     lines = [f"📋 <b>Мои задачи · {html.escape(ws.slug)}</b> · {len(issues)}",
-             f"синк: {fmt_ago(last, fallback='ещё не было') if last else 'ещё не было'}"]
+             _freshness(health, "tasks:mine")]
     if not issues:
-        lines += ["", "Моих задач нет."]
+        reliable = health.get("sections", {}).get("tasks:mine", {}).get("ok") and not health.get("failed")
+        lines += ["", "Моих задач нет." if reliable else "Нет подтверждённых данных о задачах."]
     blocks: dict[str, list] = {title: [] for title, _ in _STATUS_BLOCKS}
     for issue in issues:
         s = (issue.status or "").casefold()
@@ -132,17 +152,13 @@ def render_board(board, slug: str, links: Optional[notify.Links]) -> str:
     from . import todo
 
     lines = [f"🗂 <b>Что делать · {html.escape(slug)}</b> · {datetime.now().strftime('%d.%m')}"]
-    titles = todo.group_titles()
-    for group in todo.groups():
-        part = [i for i in board.items if i.group == group]
-        if not part:
-            continue
+    for title, part in board.display_groups(todo._addon_boards()):
         free = [i for i in part if not i.taken]
-        lines += ["", f"<b>{titles[group]}</b> — {len(part)}, свободно {len(free)}"]
+        lines += ["", f"<b>{html.escape(title)}</b> — {len(part)}, свободно {len(free)}"]
         for i in free[:BOARD_TOP]:
             prio = todo.PRIORITY_ICON.get(todo._prio(i.priority), "") if i.priority else ""
             key = i.issue_key or i.key
-            if todo.is_addon_group(group):
+            if todo.is_addon_group(i.group):
                 lines.append(f"🔹 {html.escape(key)} — {html.escape(notify._short(i.title, 70))}")
                 continue
             what = ", ".join(p for p in i.problems if not p.startswith("автор ")) or i.status
@@ -178,9 +194,9 @@ def _cmd_today(store: "Store", ws: "Workspace", links: Optional[notify.Links]) -
         except ValueError:
             return None
 
-    issues = {i.key: i for i in store.latest_issues()}
+    issues = {i.key: i for i in local_ops.issues(store)}
     tasks: dict[str, dict] = {}
-    for job in store.list_jobs():
+    for job in local_ops.jobs(store):
         recs = [(local(r.ts), r) for r in job.records]
         recs = [(dt, r) for dt, r in recs if dt and dt.date() == today]
         if not recs:
@@ -202,7 +218,7 @@ def _cmd_today(store: "Store", ws: "Workspace", links: Optional[notify.Links]) -
         if issue is not None:
             title, status = issue.summary, issue.status
         elif job.feature_id:
-            feature = store.get_feature(job.feature_id)
+            feature = local_ops.feature(store, job.feature_id)
             title = feature.title if feature else job.title
             status = feature.status if feature else ""
         else:
@@ -251,7 +267,7 @@ def _mention_lines(m, links: Optional[notify.Links], count: int) -> list[str]:
 
 def mentions_view(store: "Store", links: Optional[notify.Links]) -> tuple[str, dict]:
     """Экран «📣 Упоминания»: непрочитанные по источникам — где и от кого; кнопки «прочитано»."""
-    items = store.unseen_mentions()
+    items = local_ops.mentions(store)
     if not items:
         return "📣 Непрочитанных упоминаний нет.", {"inline_keyboard": [BACK_TO_MENU]}
     lines = [f"📣 <b>Упоминания</b> · {len(items)} непрочитанных"]
@@ -278,9 +294,9 @@ def mentions_view(store: "Store", links: Optional[notify.Links]) -> tuple[str, d
 
 def mark_seen(store: "Store", source: str = "") -> int:
     """Пометить прочитанными непрочитанные: все или одного источника. → сколько."""
-    items = [m for m in store.unseen_mentions()
+    items = [m for m in local_ops.mentions(store)
              if not source or (m.source if m.from_chat else TRACKER) == source]
-    store.mark_mentions_seen([m.id for m in items])
+    local_ops.mark_seen(store, [m.id for m in items])
     return len(items)
 
 
@@ -288,41 +304,34 @@ def _cmd_mentions(store: "Store", links: Optional[notify.Links]) -> str:
     return mentions_view(store, links)[0]
 
 
-SYNC_REQUEST_META = "daemon:sync_requested"   # {slug: когда попросили /sync} — общий meta БД
+SYNC_REQUEST_META = syncstate.SYNC_REQUEST_META
 
 
-def request_sync(store: "Store", slug: str) -> None:
+def request_sync(store: "Store", slug: str, *, chat_id="", role="main", sender=None) -> None:
     """Запомнить, что из чата контура попросили /sync: итог отправит демон после прохода.
 
     В БД, а не в памяти цикла: /sync забирают два пути (опрос бота между проходами и хук
     после синка), и итог должен прийти, каким бы путём команда ни пришла.
     """
-    import json
-    from datetime import datetime, timezone
-
-    try:
-        pending = json.loads(store.get_meta(SYNC_REQUEST_META) or "{}")
-    except ValueError:
-        pending = {}
-    pending.setdefault(slug, datetime.now(timezone.utc).isoformat(timespec="seconds"))
-    store.set_meta(SYNC_REQUEST_META, json.dumps(pending))
+    notify.enqueue_sync_report(store, slug, chat_id, role, sender)
 
 
 def handle_command(text: str, *, store: "Store", ws: "Workspace", login: str,
-                   links: Optional[notify.Links], on_sync: Optional[Callable[[], bool]]) -> str:
+                   links: Optional[notify.Links], on_sync: Optional[Callable[[], bool]], sender=None) -> str:
     """Ответ на команду (HTML). Неизвестная команда → подсказка."""
     cmd = text.split()[0].lower().split("@")[0]
     if cmd == "/sync":
         if on_sync is None:
             return "Демон не запущен — синк запустить некому. Руками: <code>jwu sync</code>."
-        request_sync(store, ws.slug)
+        request_sync(store, ws.slug, sender=sender, chat_id=getattr(sender, "chat_id", ""),
+                     role=getattr(getattr(sender, "first", sender), "role", "main"))
         from .daemon import pass_in_progress
 
         running = pass_in_progress(store)
         if running:
             on_sync()
-            return f"⏳ Синк уже идёт (начат {fmt_ago(running)}) — итог пришлю."
-        return "🔄 Синк запущен — по окончании пришлю итог." if on_sync() else "🔄 Синк уже идёт — итог пришлю."
+            return f"⏳ Синк уже идёт (начат {fmt_ago(running)}) — пришлю итог следующего прохода."
+        return "🔄 Синк запущен — по окончании пришлю итог." if on_sync() else "🔄 Синк уже идёт — пришлю итог следующего прохода."
     if cmd == "/status":
         return _cmd_status(store, ws)
     if cmd == "/mentions":
@@ -332,8 +341,8 @@ def handle_command(text: str, *, store: "Store", ws: "Workspace", login: str,
     if cmd == "/today":
         return _cmd_today(store, ws, links)
     if cmd == "/seen":
-        n = len(store.unseen_mentions())
-        store.mark_mentions_seen(None)
+        n = len(local_ops.mentions(store))
+        local_ops.mark_seen(store, None)
         return f"✅ Помечено прочитанными: {n}." if n else "✅ Непрочитанных и не было."
     if cmd in ("/help", "/start"):
         return help_text()
@@ -380,7 +389,7 @@ def _is_backup(sender) -> bool:
 
 
 def main_menu(sender=None, store: Optional["Store"] = None) -> tuple[str, dict]:
-    unseen = len(store.unseen_mentions()) if store is not None else 0
+    unseen = len(local_ops.mentions(store)) if store is not None else 0
     rows = [[_menu_btn(f"{label} · {unseen}" if action == "mentions" and unseen else label, action)
              for label, action in row] for row in MENU_ROWS]
     rows += [[_menu_btn(label, action)] for label, action in _addon_buttons()]
@@ -420,7 +429,7 @@ def handle_menu(action: str, *, store: "Store", ws: "Workspace", cfg: "Config", 
         _, name, sub = action.split(":", 2)
         for addon in addons.active():
             if addon.name == name:
-                res = addon.call("menu_action", {"store": store, "workspace": ws, "cfg": cfg}, sub)
+                res = addon.call("menu_action", _addon_context(store, ws, cfg), sub)
                 if res:
                     text, markup = res
                     return text, {"inline_keyboard": list((markup or {}).get("inline_keyboard") or []) + [BACK_TO_MENU]}
@@ -443,7 +452,7 @@ def handle_menu(action: str, *, store: "Store", ws: "Workspace", cfg: "Config", 
                             notify.links_from_config(cfg))
         return text, {"inline_keyboard": [BACK_TO_MENU]}
     reply = handle_command(f"/{action}", store=store, ws=ws, login=login,
-                           links=notify.links_from_config(cfg), on_sync=on_sync)
+                           links=notify.links_from_config(cfg), on_sync=on_sync, sender=sender)
     if len(reply) > notify.MAX_MESSAGE:
         reply = reply[:notify.MAX_MESSAGE].rsplit("\n", 1)[0] + "\n…"
     return reply, {"inline_keyboard": [BACK_TO_MENU]}
@@ -455,9 +464,15 @@ def handle_callback(upd: dict, *, store: "Store", cfg: "Config",
     """Нажатие inline-кнопки из нашего чата → перерисовать меню на месте."""
     cq = upd.get("callback_query") or {}
     msg = cq.get("message") or {}
-    if str((msg.get("chat") or {}).get("id", "")) != str(sender.chat_id):
+    if not notify.private_chat(msg, sender.chat_id):
         return None
     data = str(cq.get("data") or "")
+    if data.startswith("git:"):
+        chat, actor = msg.get("chat") or {}, cq.get("from") or {}
+        if (chat.get("type") != "private" or actor.get("is_bot") is not False
+                or not isinstance(actor.get("id"), int) or actor["id"] <= 0
+                or actor["id"] != chat.get("id")):
+            return None
     try:
         sender.answer_callback(str(cq.get("id", "")), "⏳ принято")
     except notify.NotifyError:
@@ -475,7 +490,7 @@ def handle_callback(upd: dict, *, store: "Store", cfg: "Config",
         return _handle_callback_action(data, mid, store=store, cfg=cfg, sender=sender, ws=ws,
                                        login=login, on_sync=on_sync)
     except Exception as exc:  # noqa: BLE001 — ответ должен быть всегда, даже ошибкой
-        text = f"⚠️ Не получилось: {html.escape(str(exc) or type(exc).__name__)}"
+        text = f"⚠️ Не получилось: {type(exc).__name__}. Проверьте результат перед повтором."
         try:
             if mid:
                 sender.edit(int(mid), text, markup={"inline_keyboard": [BACK_TO_MENU]})
@@ -496,12 +511,12 @@ def _handle_callback_action(data: str, mid, *, store, cfg, sender, ws, login, on
     elif data.startswith("np:"):
         from . import notifyprefs
 
-        text, markup = notifyprefs.handle_callback(store, data)
+        text, markup = notifyprefs.handle_callback(store, data, sender=sender)
         markup = {"inline_keyboard": list((markup or {}).get("inline_keyboard") or []) + [BACK_TO_MENU]}
     elif data.startswith("git:"):
         from . import gitgrant
 
-        text, markup = gitgrant.handle_callback(store, data)
+        text, markup = gitgrant.handle_callback(store, data, owner_chat=str(sender.chat_id), sender=sender)
     elif data.startswith("upd:"):
         from . import update
 
@@ -525,7 +540,7 @@ def _addon_callback(data: str, *, store, ws, cfg) -> Optional[tuple[str, dict]]:
 
     for addon in addons.active():
         if any(data.startswith(p) for p in addon.call("callback_prefixes", default=[]) or []):
-            res = addon.call("bot_callback", {"store": store, "workspace": ws, "cfg": cfg}, data)
+            res = addon.call("bot_callback", _addon_context(store, ws, cfg), data)
             if res:
                 return res[0], res[1] or {}
             return "Аддон не ответил.", {"inline_keyboard": [BACK_TO_MENU]}
@@ -549,7 +564,7 @@ def _addon_command(cmd: str, text: str, *, store, ws, cfg) -> Optional[tuple[str
     for addon in addons.active():
         mine = {"/" + str(c).lstrip("/").lower() for c, _ in addon.call("bot_commands", default=[]) or []}
         if cmd in mine:
-            res = addon.call("bot_command", {"store": store, "workspace": ws, "cfg": cfg}, cmd, text)
+            res = addon.call("bot_command", _addon_context(store, ws, cfg), cmd, text)
             if isinstance(res, tuple):
                 return res[0], res[1] or {}
             return (res or "Аддон не ответил."), {}
@@ -561,7 +576,7 @@ def _addon_text(store: "Store", ws: "Workspace", cfg: "Config", text: str) -> Op
     from . import addons
 
     for addon in addons.active():
-        reply = addon.call("bot_text", {"store": store, "workspace": ws, "cfg": cfg}, text)
+        reply = addon.call("bot_text", _addon_context(store, ws, cfg), text)
         if reply:
             return reply
     return None
@@ -570,13 +585,15 @@ def _addon_text(store: "Store", ws: "Workspace", cfg: "Config", text: str) -> Op
 def show_menu(store: "Store", sender, *, pressed: Optional[int],
               text: str = "") -> dict:
     """Одно меню на чат: старое и нажатие «📋 Меню» удаляются, новое — внизу, без цитаты."""
-    for mid in (pressed, store.get_workspace_meta(notify.MENU_META)):
+    route = notify.message_route(local_ops.workspace_id(store), sender)
+    menu_key = f"{notify.MENU_META}:{route}"
+    for mid in (pressed, route and local_ops.notification_state(store, menu_key)):
         if mid:
             sender.delete(int(mid))
     body, markup = main_menu(sender, store)
     ids = sender.send(body, markup=markup)
-    if ids and ids[-1]:
-        store.set_workspace_meta(notify.MENU_META, str(ids[-1]))
+    if route and ids and ids[-1] and getattr(sender, "sent_by_first", True):
+        local_ops.save_notification_state(store, menu_key, str(ids[-1]))
     return {"kind": "command", "text": text, "reply": body}
 
 
@@ -592,7 +609,7 @@ def handle_update(upd: dict, *, store: "Store", ws: "Workspace", cfg: "Config",
         return _handle_update(upd, store=store, ws=ws, cfg=cfg, sender=sender, login=login,
                               on_sync=on_sync)
     except Exception as exc:  # noqa: BLE001
-        text = f"⚠️ Не получилось: {html.escape(str(exc) or type(exc).__name__)}"
+        text = f"⚠️ Не получилось: {type(exc).__name__}. Проверьте результат перед повтором."
         try:
             sender.send(text)
         except notify.NotifyError:
@@ -607,7 +624,7 @@ def _handle_update(upd: dict, *, store: "Store", ws: "Workspace", cfg: "Config",
         return handle_callback(upd, store=store, cfg=cfg, sender=sender, ws=ws,
                                login=login, on_sync=on_sync)
     msg = upd.get("message") or {}
-    if str((msg.get("chat") or {}).get("id", "")) != str(sender.chat_id):
+    if not notify.private_chat(msg, sender.chat_id):
         return None
     links = notify.links_from_config(cfg)
     text = " ".join((msg.get("text") or "").split())
@@ -624,12 +641,12 @@ def _handle_update(upd: dict, *, store: "Store", ws: "Workspace", cfg: "Config",
         reply, markup = mentions_view(store, links)
         item = {"kind": "command", "text": text, "reply": reply}
     elif text.startswith("/"):
-        reply = handle_command(text, store=store, ws=ws, login=login, links=links, on_sync=on_sync)
+        reply = handle_command(text, store=store, ws=ws, login=login, links=links, on_sync=on_sync, sender=sender)
         item = {"kind": "command", "text": text, "reply": reply}
     else:
         from . import notifyprefs
 
-        awaited = notifyprefs.take_text_input(store, text)   # ждём часы тишины текстом
+        awaited = notifyprefs.take_text_input(store, text, sender=sender)
         if awaited is not None:
             sender.send(awaited[0], markup=awaited[1])
             return {"kind": "settings", "text": text, "reply": awaited[0]}
@@ -644,7 +661,7 @@ def _handle_update(upd: dict, *, store: "Store", ws: "Workspace", cfg: "Config",
             item = {"kind": "ignored", "text": text}
         else:
             key, note_text = parsed
-            note = store.add_note(key, note_text, author="telegram", kind="context")
+            note = local_ops.add_note(store, key, note_text, author="telegram", kind="context")
             reply = f"📝 записал в {notify._key_html(key, links)}: <i>{html.escape(notify._short(note_text, 120))}</i>"
             item = {"kind": "note", "key": key, "note_id": note.id, "text": note_text}
     # Ответом (с цитатой) — только к заметкам: видно, к чему «записал». Команды — просто сообщением.
@@ -668,14 +685,14 @@ def process_updates(
     а в списке — ``{"kind": "dispatched"}``. Без него — обработать здесь же, по порядку.
     Смещение сдвигается и для пропущенных сообщений, чтобы чужие не крутились вечно.
     """
-    store.use_workspace(ws.id)
+    local_ops.select_workspace(store, ws.id)
     meta = getattr(sender, "offset_meta", notify.OFFSET_META)   # у резервного бота своё смещение
-    offset = int(store.get_workspace_meta(meta) or 0)
+    offset = int(local_ops.notification_state(store, meta) or 0)
     updates = sender.get_updates(offset + 1 if offset else None, timeout=long_poll)
     last = max([offset] + [int(u.get("update_id", 0) or 0) for u in updates])
     if dispatch is not None:
         if last != offset:
-            store.set_workspace_meta(meta, str(last))
+            local_ops.save_notification_state(store, meta, str(last))
         for upd in updates:
             dispatch(upd)
         return [{"kind": "dispatched", "text": ""} for _ in updates]
@@ -685,5 +702,5 @@ def process_updates(
         if item:
             handled.append(item)
     if last != offset:
-        store.set_workspace_meta(meta, str(last))
+        local_ops.save_notification_state(store, meta, str(last))
     return handled

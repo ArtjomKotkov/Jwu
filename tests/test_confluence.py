@@ -163,7 +163,8 @@ def test_update_bumps_version_and_keeps_body_when_only_title(tmp_path):
     try:
         preview = svc.confluence_update("100", title="WhatsApp (Business)")
         assert preview["dry_run"] and preview["version"] == 3 and not preview["body_changed"] and put.call_count == 0
-        res = svc.confluence_update("100", title="WhatsApp (Business)", message="уточнил", dry_run=False)
+        res = svc.confluence_update("100", title="WhatsApp (Business)", message="уточнил", dry_run=False,
+                                    expected_version=preview["version"])
         assert json.loads(put.calls.last.request.content) == {
             "id": "100", "type": "page", "title": "WhatsApp (Business)",
             "version": {"number": 4, "message": "уточнил"},
@@ -181,11 +182,39 @@ def test_wiki_body_converted_before_write(tmp_path):
     put = respx.put(f"{API}/content/100").mock(return_value=httpx.Response(200, json={"id": "100", "version": {"number": 4}}))
     svc = _svc(tmp_path)
     try:
-        svc.confluence_update("100", body="h2. Шаги", fmt="wiki", dry_run=False)
+        svc.confluence_update("100", body="h2. Шаги", fmt="wiki", dry_run=False, expected_version=3)
         assert json.loads(conv.calls.last.request.content) == {"value": "h2. Шаги", "representation": "wiki"}
         assert json.loads(put.calls.last.request.content)["body"]["storage"]["value"] == "<h2>Шаги</h2>"
     finally:
         svc.close()
+
+
+@respx.mock
+def test_update_requires_exact_preview_version(tmp_path):
+    _login_ok()
+    page = respx.get(f"{API}/content/100").respond(200, json=_page(version=1))
+    put = respx.put(f"{API}/content/100")
+    with _svc(tmp_path) as svc:
+        preview = svc.confluence_update("100", body="text")
+        for invalid in (None, True, 1.0, "1", 0):
+            with pytest.raises(ValueError, match="expected_version"):
+                svc.confluence_update("100", body="text", dry_run=False, expected_version=invalid)
+        page.respond(200, json=_page(version=2))
+        with pytest.raises(ValueError, match="версия"):
+            svc.confluence_update("100", body="text", fmt="wiki", dry_run=False,
+                                  expected_version=preview["version"])
+        assert not put.called
+
+
+@respx.mock
+def test_version_conflict_does_not_retry(tmp_path):
+    _login_ok()
+    respx.get(f"{API}/content/100").respond(200, json=_page())
+    put = respx.put(f"{API}/content/100").respond(409)
+    with _svc(tmp_path) as svc:
+        with pytest.raises(ConfluenceError, match="409"):
+            svc.confluence_update("100", body="text", dry_run=False, expected_version=3)
+        assert put.call_count == 1
 
 
 def test_not_configured(tmp_path):

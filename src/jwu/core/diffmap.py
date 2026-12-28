@@ -12,10 +12,13 @@
 
 from __future__ import annotations
 
+import codecs
 import re
 from dataclasses import dataclass, field
+from fnmatch import fnmatchcase
 
 _HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+_UPSTREAM_NOTE = re.compile(r"^\\ \.\.\. .*обрезан.*Bitbucket", re.M)
 
 ADDED, REMOVED, CONTEXT = "ADDED", "REMOVED", "CONTEXT"
 LINE_TYPES = (ADDED, REMOVED, CONTEXT)
@@ -153,25 +156,101 @@ def locate(diff: str, path: str, line: int, *, side: str | None = None,
     return ln.kind, (FROM if ln.kind == REMOVED else TO)
 
 
+def _unquote(path: str) -> str:
+    # Git quotes tabs, quotes and UTF-8 bytes (octal) in core.quotePath mode.
+    if path.startswith('"') and path.endswith('"'):
+        return codecs.escape_decode(path[1:-1].encode())[0].decode("utf-8", "replace")
+    return path
+
+
+def _paths(block: str) -> tuple[str, str]:
+    header = block.partition("\n")[0].removeprefix("diff --git ").rstrip("\r")
+    match = re.fullmatch(r'("(?:\\.|[^"\\])*"|a/.*?) ("b/.*"|b/.*)', header)
+    if not match:
+        raise ValueError("Не удалось разобрать пути в заголовке diff --git")
+    old, new = (_strip_prefix(_unquote(p)) for p in match.groups())
+    # Unquoted paths with spaces may themselves contain " b/".
+    mid = len(header) // 2
+    if header[mid:mid + 3] == " b/" and header[2:mid] == header[mid + 3:]:
+        old = new = header[2:mid]
+    for line in block.partition("\n@@")[0].split("\n")[1:]:
+        for prefix in ("rename from ", "rename to ", "copy from ", "copy to ", "--- ", "+++ "):
+            if not line.startswith(prefix):
+                continue
+            path = _unquote(line[len(prefix):].rstrip("\r\t"))
+            if path == "/dev/null":
+                continue
+            if prefix in ("--- ", "+++ "):
+                path = _strip_prefix(path)
+            if prefix in ("rename from ", "copy from ", "--- "):
+                old = path
+            else:
+                new = path
+    return old, new
+
+
+def view(text: str, *, include: list[str] | None = None, exclude: list[str] | None = None,
+         exact: str | None = None, numbered_lines: bool = False, max_chars: int | None = None,
+         upstream_known: bool = False) -> dict:
+    """Select whole files before limiting output. Globs match repository-relative paths."""
+    files, skipped, chunks = [], [], []
+    upstream = bool(_UPSTREAM_NOTE.search(text))
+    prefix, *blocks = re.split(r"(?=^diff --git )", text, flags=re.M)
+    if prefix and not (include or exclude or exact):
+        chunks.append(prefix)
+    for block in blocks:
+        paths = _paths(block)
+        if exact and exact not in paths:
+            continue
+        if ((include and not any(fnmatchcase(p, g) for g in include for p in paths))
+                or any(fnmatchcase(p, g) for g in exclude or () for p in paths)):
+            skipped.append(paths[1])
+            continue
+        files.append(paths[1])
+        chunks.append(_numbered_block(block, *paths) if numbered_lines else block)
+    result = "".join(chunks)
+    truncated = max_chars is not None and len(result) > max_chars
+    if truncated:
+        cut = result[:max_chars]
+        cut = cut[:cut.rfind("\n") + 1]
+        result = (cut + f"\\ ... (обрезано jwu: показано {len(cut)} из {len(result)} символов; "
+                  "возьми по файлам через path)\n")
+    if upstream and not _UPSTREAM_NOTE.search(result):
+        result += "\\ ... (дифф обрезан Bitbucket)\n"
+    return {"files": files, "skipped": skipped, "diff": result, "truncated_jwu": truncated,
+            "truncated_upstream": upstream if upstream_known or upstream else None}
+
+
 def numbered(diff: str) -> str:
     """Дифф с номерами строк слева: «старая новая │ ±текст» — для ревью и точных file:line.
 
     Номер справа — строка новой версии файла: ровно его передают в inline-коммент.
     """
-    out: list[str] = []
-    for fd in parse(diff).values():
-        out.append(f"=== {fd.path}" + (f" (было {fd.old_path})" if fd.old_path and fd.old_path != fd.path else ""))
-        prev_new = prev_old = None
-        for ln in fd.lines:
-            # разрыв между хунками — отдельной строкой, чтобы не читать их как соседние
-            if (prev_new is not None and ln.new is not None and ln.new != prev_new + 1
-                    and ln.kind != REMOVED) or (prev_old is not None and ln.old is not None
-                                               and ln.old != prev_old + 1 and ln.kind == REMOVED):
+    return view(diff, numbered_lines=True)["diff"]
+
+
+def _numbered_block(block: str, old_path: str, path: str) -> str:
+    """Render markers in place; a truncated segment invalidates offsets until the next @@."""
+    out = [f"=== {path}" + (f" (было {old_path})" if old_path != path else "")]
+    old = new = None
+    in_hunk = False
+    for line in block.split("\n"):
+        match = _HUNK_RE.match(line)
+        if match:
+            if in_hunk:
                 out.append("        ⋮")
-            sign = {ADDED: "+", REMOVED: "-"}.get(ln.kind, " ")
-            old = "" if ln.old is None else str(ln.old)
-            new = "" if ln.new is None else str(ln.new)
-            out.append(f"{old:>5} {new:>5} │{sign}{ln.text}")
-            prev_new = ln.new if ln.new is not None else prev_new
-            prev_old = ln.old if ln.old is not None else prev_old
-    return "\n".join(out) + ("\n" if out else "")
+            old, new = int(match[1]), int(match[3])
+            in_hunk = True
+        elif line.startswith(("Binary files ", "GIT binary patch", "\\ ")):
+            out.append(line)
+            if _UPSTREAM_NOTE.match(line):
+                old = new = None
+        elif in_hunk and line.startswith((" ", "+", "-")):
+            left = "" if line[0] == "+" or old is None else str(old)
+            right = "" if line[0] == "-" or new is None else str(new)
+            out.append(f"{left:>5} {right:>5} │{line}")
+            if old is not None and left:
+                old += 1
+            if new is not None and right:
+                new += 1
+    return "\n".join(out) + "\n"

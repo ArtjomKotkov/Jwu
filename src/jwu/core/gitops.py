@@ -19,6 +19,7 @@ import signal
 import sqlite3
 import stat
 import subprocess
+import tempfile
 import time
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, field, replace
@@ -27,7 +28,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Optional
 
 from . import gitpolicy as gp
-from . import linked_worktree, resource_paths
+from . import job_access, linked_worktree, resource_paths
 from .store import JobWorktreeConflict
 
 if TYPE_CHECKING:
@@ -68,6 +69,34 @@ class Ctx:
     job_id: Optional[int] = None
     runner: Runner = _run
     notify: Optional[Notify] = None
+    server: str = ""
+    origin_target: str = ""
+    removal_attempt: str | None = None
+
+    def require_write(self, *, creating: bool = False, removing_job_worktree: bool = False) -> None:
+        """Recheck before admission and each write. SQLite cannot fence an already running Git."""
+        try:
+            current = _job_of(self.store, self.root, strict=True, removal_attempt=self.removal_attempt)
+            # jobspace authorizes creation from the main checkout, with the destination job on ctx.
+            if creating and current is None:
+                current = self.job_id
+            if current != self.job_id:
+                raise GitOpError("Регистрация рабочей копии изменилась — повторите осмотр")
+            if current is not None:
+                if removing_job_worktree:
+                    job_access.require_worktree_removal(self.store, current)
+                else:
+                    job_access.require_write(self.store, current)
+        except ValueError as exc:
+            raise GitOpError(str(exc)) from exc
+
+    def run_write(self, *args: str) -> tuple[int, str]:
+        self.require_write()
+        return self.runner(["git", "-C", self.root, *args])
+
+    def write(self, *args: str, check: bool = True) -> str:
+        self.require_write()
+        return self.git(*args, check=check)
 
     def git(self, *args: str, check: bool = True) -> str:
         code, out = self.runner(["git", "-C", self.root, *args])
@@ -107,41 +136,80 @@ class Blocked(Exception):
         return {**out, **self.extra}
 
 
-def _job_of(store: "Store", root: str) -> Optional[int]:
+def _job_of(store: "Store", root: str, *, strict: bool = False,
+            removal_attempt: str | None = None) -> Optional[int]:
     """Номер работы (в текущем воркспейсе), чья рабочая копия — ``root``."""
     try:
         rows = store.conn.execute(
-            "SELECT j.num AS num, r.ref AS ref, r.id AS id FROM job_resources r JOIN jobs j ON j.id = r.job_id"
-            " WHERE r.kind = 'worktree' AND r.removed_at = '' AND r.workspace_id = ?",
-            (store.workspace_id,)).fetchall()
+            "SELECT j.num, r.ref, r.id, r.workspace_id FROM job_resources r"
+            " LEFT JOIN jobs j ON j.id = r.job_id AND j.workspace_id = r.workspace_id"
+            " WHERE r.kind = 'worktree' AND r.removed_at = '' AND (? OR r.workspace_id = ?)",
+            (strict, store.workspace_id)).fetchall()
         real = Path(root).resolve()
-        matches = [r for r in rows if r["num"] is not None and Path(r["ref"]).resolve() == real]
-        if len(matches) != 1:
+        matches = [r for r in rows if Path(r["ref"]).resolve() == real]
+        if not matches:
+            if strict:
+                # A parent repository can contain other worktrees. Only check
+                # reservations covering this checkout, not its descendants.
+                for row in store.conn.execute(
+                    "SELECT ref, NULL AS attempt FROM job_worktree_reservations "
+                    "UNION ALL SELECT ref, attempt FROM worktree_removals"):
+                    if removal_attempt and row["attempt"] == removal_attempt:
+                        continue
+                    reserved = resource_paths.canonical(row["ref"])
+                    if len(reserved.parts) <= len(real.parts) and resource_paths.overlaps(real, reserved):
+                        raise GitOpError("Рабочая копия под бронью")
             return None
         row = matches[0]
+        if len(matches) != 1 or row["num"] is None or row["workspace_id"] != store.workspace_id:
+            raise GitOpError("Не подтверждена регистрация рабочей копии в этом workspace")
         store.check_worktree_path(real, resource_id=row["id"])
         return int(row["num"])
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        if strict:
+            raise GitOpError("Не удалось проверить регистрацию рабочей копии") from exc
         return None
 
 
 def context(store: "Store", path: str, *, runner: Runner = _run, notify: Optional[Notify] = None,
-            register_policy: bool = True) -> Ctx:
+            register_policy: bool = False, require_workspace: bool = False) -> Ctx:
     if not path or not Path(path).exists():
         raise GitOpError(f"Папки {path or '(пусто)'} нет")
     info = gp.repo_of(path, runner)
     if not info:
         raise GitOpError(f"{path}: не git-репозиторий")
+    job_id = _job_of(store, info["root"])
+    if require_workspace and job_id is not None:
+        registered = registered_component(store, Path(path).resolve())
+        if not registered or registered[0] != store.workspace_id:
+            raise GitOpError("Не подтверждена точная регистрация копии в workspace")
+    elif job_id is None and (require_workspace or store.all_workspace_paths()):
+        from .git_command import workspace_id_for_path
+
+        try:
+            if workspace_id_for_path(store, Path(path).resolve()) != store.workspace_id:
+                raise GitOpError("Репозиторий принадлежит другому workspace")
+        except ValueError as exc:
+            raise GitOpError(str(exc)) from exc
     policy = gp.ensure(store) if register_policy else gp.load(store)
     if register_policy and info["remote"] and not policy.repo(info["remote"]):
         # незнакомый репозиторий — завести с наследованием всего: дальше его можно уточнять
         policy.repos.append(gp.Repo(remote=info["remote"], name=info["remote"].split("/")[-1],
                                     target=info.get("target", "")))
         policy = gp.save(store, policy)
-    job_id = _job_of(store, info["root"])
+    server = _policy_server(policy, runner, info["root"], info["remote"])
     return Ctx(store=store, path=path, root=info["root"], remote=info["remote"], branch=info["branch"],
                head=info["head"], where="job" if job_id else gp.where_of(store, info["root"]), policy=policy,
-               job_id=job_id, runner=runner, notify=notify)
+               job_id=job_id, runner=runner, notify=notify, server=server, origin_target=info.get("target", ""))
+
+
+def _policy_server(policy, runner, root, remote):
+    if not any(repo.remote.startswith("@") for repo in policy.repos):
+        return ""
+    code, urls = runner(["git", "-C", root, "remote", "get-url", "--all", "origin"])
+    if code or len(urls.splitlines()) != 1 or gp.remote_slug(urls.strip()) != remote:
+        raise GitOpError("Не подтверждён сервер origin для Git-политики")
+    return gp.remote_server(urls.strip())
 
 
 def _record(ctx: Ctx, text: str) -> None:
@@ -152,23 +220,19 @@ def _record(ctx: Ctx, text: str) -> None:
             pass
 
 
-NOTIFIED = "grant:notified"
-
-
-def _notified(ctx: Ctx, grant_id: int) -> bool:
-    """Запрос допуска уже ушёл в бот (отметка в журнале политики)."""
-    row = ctx.store.conn.execute(
-        "SELECT 1 FROM git_audit WHERE workspace_id = ? AND decision = ? AND detail = ?",
-        (ctx.store.workspace_id, NOTIFIED, f"запрос #{grant_id}")).fetchone()
-    return row is not None
+NOTIFIED = gp.NOTIFIED
 
 
 def gate(ctx: Ctx, op: str, *, branch: str = "", user_approved: bool = False, detail: str = "",
-         record_block: bool = True) -> gp.Decision:
+         record_block: bool = True, server: str = "", call: str = "", read_only: bool = False,
+         removing_job_worktree: bool = False) -> gp.Decision:
     """Решение политики + журнал. Не пустили — :class:`Blocked` (git не трогаем)."""
+    if not read_only:
+        ctx.require_write(creating=op == "worktree_create",
+                          removing_job_worktree=op == "worktree" and removing_job_worktree)
     branch = branch or ctx.branch
-    d = gp.decide(ctx.policy, op, remote=ctx.remote, branch=branch, where=ctx.where)
-    what = f"{gp.OP_TITLES[op]} в {ctx.remote or ctx.root}:{branch}"
+    d = gp.decide(ctx.policy, op, remote=ctx.remote, branch=branch, where=ctx.where, server=server or ctx.server)
+    what = f"{gp.OP_TITLES.get(op, op)} в {ctx.remote or ctx.root}:{branch}"
 
     def block(reason: str, ask: str, retry: str = "", grant_id: Optional[int] = None) -> Blocked:
         gp.audit(ctx.store, op=op, decision=f"blocked:{d.level}", remote=ctx.remote, branch=branch, rule=d.rule,
@@ -186,46 +250,68 @@ def gate(ctx: Ctx, op: str, *, branch: str = "", user_approved: bool = False, de
                     f"Покажи пользователю, что именно будет сделано ({detail or what}), и спроси меню «да / нет».",
                     "после «да» повтори вызов с user_approved=True")
     if d.level == "grant":
-        if gp.consume_grant(ctx.store, remote=ctx.remote, branch=branch, op=op, head=ctx.head, policy=ctx.policy,
-                            detail=detail, job_id=ctx.job_id):
+        grant = gp.consume_grant(ctx.store, remote=ctx.remote, branch=branch, op=op, head=ctx.head, policy=ctx.policy,
+                                 detail=detail, job_id=ctx.job_id)
+        if grant:
             gp.audit(ctx.store, op=op, decision="allow:grant", remote=ctx.remote, branch=branch, rule=d.rule,
-                     detail=detail, job_id=ctx.job_id)
+                     detail=f"{call}:допуск #{grant['id']}" if call else detail, job_id=ctx.job_id)
             return d
         req = gp.request_grant(ctx.store, remote=ctx.remote, branch=branch, op=op, head=ctx.head,
                                detail=detail or what, job_id=ctx.job_id)
-        sent = _notified(ctx, int(req["id"]))
-        failed = dropped = False
-        if not sent and ctx.notify is not None and "telegram" in ctx.policy.grant_via:
-            try:
-                sent = bool(ctx.notify(ctx.store, req))
-            except Exception as exc:  # noqa: BLE001 — бот недоступен: дошлёт демон, остаётся CLI
-                failed = True
-                dropped = gp.notify_failed(ctx.store, req, exc)
-            if sent:
-                gp.audit(ctx.store, op=op, decision=NOTIFIED, remote=ctx.remote, branch=branch,
-                         rule=d.rule, detail=f"запрос #{req['id']}", job_id=ctx.job_id)
-        if dropped:
+        delivery = gp.notify_grant(ctx.store, req, ctx.notify if "telegram" in ctx.policy.grant_via else None,
+                                   rule=d.rule)
+        if delivery == "dropped":
             raise block(f"{what} — нужен допуск, но бот не ответил {gp.NOTIFY_ATTEMPTS} раза: запрос #{req['id']} снят",
                         "Скажи пользователю, что Telegram не отвечает и запрос допуска снят. Повтори вызов позже "
                         "(будет новый запрос) или пусть пользователь даст допуск в терминале после повтора.",
                         "повтори тот же вызов позже — заведётся новый запрос")
         via = []
-        if sent:
+        if delivery in ("sent", "already_sent"):
             via.append("кнопка в Telegram-боте (запрос отправлен)")
-        elif failed:
+        elif delivery == "unknown":
+            via.append("кнопка в Telegram-боте (доставка не подтверждена, автоматического повтора не будет)")
+        elif delivery == "failed":
             via.append("кнопка в Telegram-боте (сразу не ушло — демон jwu попробует ещё, "
                        f"всего {gp.NOTIFY_ATTEMPTS} попытки)")
         if "cli" in ctx.policy.grant_via:
             via.append(f"в своём терминале: `! jwu git grant {req['id']}`")
+        dashboard_reason = gp.dashboard_block(req, ctx.policy)
+        if not dashboard_reason:
+            via.append(f"Dashboard → Git → запрос #{req['id']}")
+        if not via or (len(via) == 1 and delivery in ("unknown", "failed") and "telegram" in ctx.policy.grant_via):
+            raise block(f"{what} — нет подтверждённого канала допуска для запроса #{req['id']}",
+                        f"Сообщи пользователю: {dashboard_reason} Проверьте доступность каналов допуска.",
+                        grant_id=int(req["id"]))
         raise block(f"{what} — нужен допуск пользователя, «да» в чате не хватает ({d.rule})",
                     "Нужен допуск: " + " или ".join(via) + ". Сам выдать допуск ты не можешь и не пытайся. "
-                    f"Скажи это пользователю одной строкой и сразу жди ответа: jwu_git_grant_wait({req['id']}) — "
+                    f"Скажи это пользователю одной строкой и сразу жди ответа: jwu_git_grant_wait({req['id']}, timeout=150) — "
                     "вернётся, как только он ответит (pending — время вызова вышло, вызови ещё раз).",
-                    "granted — повтори тот же вызов; denied, expired, dropped — скажи пользователю и не повторяй",
+                    "granted — повтори тот же вызов; used — сверь результат без повтора; "
+                    "denied, expired, revoked, dropped — скажи пользователю и не повторяй",
                     grant_id=int(req["id"]))
     gp.audit(ctx.store, op=op, decision="allow" if d.level == "allow" else "allow:approved", remote=ctx.remote,
              branch=branch, rule=d.rule, detail=detail, job_id=ctx.job_id)
     return d
+
+
+def gate_all(ctx: Ctx, checks: list[tuple[str, str]], *, user_approved: bool, detail: str,
+             server: str = "") -> None:
+    """Check denials and missing permissions before consuming any one-shot grants."""
+    def priority(check):
+        op, branch = check
+        level = gp.decide(ctx.policy, op, remote=ctx.remote, branch=branch, where=ctx.where, server=server or ctx.server).level
+        if level == "deny":
+            return 0
+        if level == "ask" and not user_approved:
+            return 1
+        if level == "grant" and not gp.available_grant(
+                ctx.store, remote=ctx.remote, branch=branch, op=op, head=ctx.head,
+                policy=ctx.policy, detail=detail, job_id=ctx.job_id):
+            return 2
+        return 3
+
+    for op, branch in sorted(dict.fromkeys(checks), key=priority):
+        gate(ctx, op, branch=branch, user_approved=user_approved, detail=detail, server=server)
 
 
 # --------------------------------------------------------------------------- #
@@ -241,9 +327,9 @@ def backup(ctx: Ctx, op: str) -> str:
     while ctx.ok("rev-parse", "--verify", "--quiet", ref):
         n += 1
         ref = f"{BACKUP_PREFIX}{stamp}-{op}-{n}"
-    target = ctx.git("stash", "create", f"jwu backup before {op}", check=False).strip() or ctx.head
+    target = ctx.write("stash", "create", f"jwu backup before {op}").strip() or ctx.head
     if target:
-        ctx.git("update-ref", ref, target)
+        ctx.write("update-ref", ref, target, "")
     _prune_backups(ctx)
     return ref if target else ""
 
@@ -253,7 +339,7 @@ def _prune_backups(ctx: Ctx) -> None:
     for line in ctx.git("for-each-ref", "--format=%(refname)", BACKUP_PREFIX, check=False).splitlines():
         m = re.search(r"/(\d{8}-\d{6})-", line)
         if m and datetime.strptime(m.group(1), "%Y%m%d-%H%M%S").replace(tzinfo=timezone.utc) < edge:
-            ctx.git("update-ref", "-d", line.strip(), check=False)
+            ctx.write("update-ref", "-d", line.strip(), check=False)
 
 
 def backups(ctx: Ctx) -> list[dict]:
@@ -277,35 +363,45 @@ def _clip(text: str, limit: int = MAX_OUT) -> str:
 
 
 def status(ctx: Ctx) -> dict:
-    porcelain = ctx.git("status", "--porcelain=v1", "--branch", check=False).splitlines()
+    porcelain = ctx.git("--no-optional-locks", "status", "--porcelain=v1", "--branch", "--untracked-files=all").splitlines()
     head_line = porcelain[0] if porcelain and porcelain[0].startswith("##") else ""
     ahead = re.search(r"ahead (\d+)", head_line)
     behind = re.search(r"behind (\d+)", head_line)
     files = [ln for ln in porcelain if not ln.startswith("##")]
     conflicts = [ln[3:] for ln in files if ln[:2] in ("UU", "AA", "DD", "AU", "UA", "UD", "DU")]
     state = ""
-    gitdir = ctx.git("rev-parse", "--git-dir", check=False).strip()
+    gitdir = ctx.git("rev-parse", "--git-dir").strip()
     gd = Path(gitdir if Path(gitdir).is_absolute() else Path(ctx.root) / gitdir)
     if (gd / "rebase-merge").exists() or (gd / "rebase-apply").exists():
         state = "rebase"
     elif (gd / "MERGE_HEAD").exists():
         state = "merge"
+    elif (gd / "CHERRY_PICK_HEAD").exists():
+        state = "cherry-pick"
+    elif (gd / "REVERT_HEAD").exists():
+        state = "revert"
+    elif (gd / "sequencer").exists():
+        state = "sequencer"
     return {"ok": True, "repo": ctx.remote, "root": ctx.root, "where": ctx.where, "job_id": ctx.job_id,
             "branch": ctx.branch, "head": ctx.head[:12], "ahead": int(ahead.group(1)) if ahead else 0,
             "behind": int(behind.group(1)) if behind else 0, "files": files, "conflicts": conflicts,
-            "in_progress": state, "target": gp.target_branch(ctx.policy, ctx.remote),
+            "in_progress": state, "target": gp.target_branch(ctx.policy, ctx.remote) or ctx.origin_target,
             "guard": gp.guard_on(ctx.policy, ctx.remote)}
 
 
 def diff(ctx: Ctx, *, staged: bool = False, ref: str = "", paths: Optional[list[str]] = None,
          stat: bool = False) -> dict:
-    args = ["diff"] + (["--cached"] if staged else []) + (["--stat"] if stat else []) + ([ref] if ref else [])
+    if ref.startswith("-"):
+        raise GitOpError("Нужна ревизия, а не опция Git")
+    args = ["diff", "--no-ext-diff", "--no-textconv"] + (["--cached"] if staged else []) + (["--stat"] if stat else []) + ([ref] if ref else [])
     if paths:
         args += ["--", *paths]
     return {"ok": True, "diff": _clip(ctx.git(*args))}
 
 
 def log(ctx: Ctx, *, n: int = 20, ref: str = "") -> dict:
+    if ref.startswith("-"):
+        raise GitOpError("Нужна ревизия, а не опция Git")
     out = ctx.git("log", f"-{max(1, min(n, 200))}", "--format=%h\t%an\t%ad\t%s", "--date=short", *([ref] if ref else []))
     return {"ok": True, "commits": [dict(zip(("sha", "author", "date", "subject"), ln.split("\t", 3)))
                                     for ln in out.splitlines() if ln.strip()]}
@@ -366,8 +462,8 @@ _REBIND_CHANGED_PATHS = 10_000
 
 
 class _RebindScan:
-    def __init__(self, *, timeout: int = _REBIND_SCAN_SECONDS) -> None:
-        self.deadline = time.monotonic() + timeout
+    def __init__(self, *, timeout: float | None = None) -> None:
+        self.deadline = time.monotonic() + (_REBIND_SCAN_SECONDS if timeout is None else timeout)
         self.git_bytes = _REBIND_GIT_BYTES
         self.file_bytes = _REBIND_FILE_BYTES
 
@@ -714,6 +810,7 @@ def _rebind_pr_source(ctx: Ctx, link: tuple[str, str, int], branch: str, pr_clie
         raise GitOpError("Не удалось подтвердить исходную ветку и репозиторий PR через Bitbucket") from exc
 
 
+@gp.audited_operation
 def rebind_worktree(ctx: Ctx, job_id: int, branch: str, *, dry_run: bool = True,
                     expected_branch: str = "", expected_head: str = "", expected_state: str = "",
                     user_approved: bool = False, pr_id: Optional[int] = None, pr_project: str = "", pr_repo: str = "",
@@ -761,7 +858,9 @@ def rebind_worktree(ctx: Ctx, job_id: int, branch: str, *, dry_run: bool = True,
     if latest != snapshot:
         raise GitOpError("Состояние копии изменилось — повтори превью")
     try:
+        ctx.require_write()
         with _rebind_git_guard(ctx, branch, resource, snapshot):
+            ctx.require_write()
             changed = ctx.store.rebind_job_worktree(
                 job_id, resource, branch, worktrees=[resource], pr_link=link, pr_project=pr_project, pr_repo=pr_repo,
                 note=f"git: перепривязал копию {ctx.root}: {old} → {branch} ({ctx.head})",
@@ -805,8 +904,29 @@ def _check_commit_index(ctx: Ctx, files: Optional[list[str]], *, merge: bool) ->
     return entries
 
 
+def _commit_snapshot(ctx: Ctx, files: Optional[list[str]]) -> tuple:
+    """Bind approval to exact paths, file bytes and the pre-existing index."""
+    scan = _RebindScan()
+    args = ("--no-optional-locks", "--literal-pathspecs", "status", "--porcelain=v1", "-z",
+            "--no-renames", "--untracked-files=all", "--", *(files or []))
+    status = _rebind_git_output(ctx, scan, args)
+    names = files if files is not None else sorted(entry[3:] for entry in status.split("\0") if entry)
+    content = [(name, _rebind_file(ctx.root, name, scan, deleted=True)) for name in names]
+    index = _rebind_git_output(ctx, scan, ("ls-files", "--stage", "-v", "-z"))
+    return content, index, status
+
+
+@gp.audited_operation
 def commit(ctx: Ctx, message: str, *, files: Optional[list[str]] = None,
-           user_approved: bool = False, job_id: Optional[int] = None) -> dict:
+           user_approved: bool = False, job_id: Optional[int] = None, dry_run: bool = False,
+           expected_plan: Optional[str] = None) -> dict:
+    """MCP always supplies expected_plan. None retains the trusted local one-call API."""
+    ctx.require_write()
+    planned = dry_run or expected_plan is not None
+    if planned and not dry_run and (not user_approved or not expected_plan):
+        raise GitOpError("Для коммита нужны согласие и expected_plan из превью")
+    if planned and ctx.job_id != job_id:
+        raise GitOpError("Для коммита копии укажи точный job_id")
     state = _sync_state_path(ctx)
     gd = state.parent
     merging = (gd / "MERGE_HEAD").is_file()
@@ -817,7 +937,7 @@ def commit(ctx: Ctx, message: str, *, files: Optional[list[str]] = None,
         raise GitOpError("Пустое сообщение коммита — его пишет jwu-commit-message")
     if job_id is not None:
         _check_commit_worktree(ctx, job_id)
-        if not user_approved:
+        if not dry_run and not user_approved:
             raise GitOpError("Для коммита работы требуется явное подтверждение пользователя")
         if files is None:
             raise GitOpError("Для коммита работы перечисли точные файлы")
@@ -840,11 +960,51 @@ def commit(ctx: Ctx, message: str, *, files: Optional[list[str]] = None,
                 "diff", "--check", "HEAD", "--", *conflicts)
     submodules = ["--ignore-submodules=none"] if merge else []
     status_options = [*submodules, "--untracked-files=all"] if merge else []
-    changed = ctx.git("--literal-pathspecs", "status", "--porcelain", *status_options,
+    changed = ctx.git("--no-optional-locks", "--literal-pathspecs", "status", "--porcelain", *status_options,
                       "--", *(files or [])).splitlines()
     if not changed and not merge:
+        if expected_plan and not dry_run:
+            raise GitOpError("Состав изменений не совпадает с превью")
         return {"ok": True, "committed": False, "reason": "нечего коммитить"}
-    gate(ctx, "commit", user_approved=user_approved, detail=f"{len(changed)} файлов: {message.splitlines()[0][:80]}")
+    snapshot = _commit_snapshot(ctx, files)
+    def plan_id():
+        generation = ctx.store.resource_generation(job_id) if job_id is not None else None
+        resource = ctx.store.job_worktree(job_id) if job_id is not None else None
+        root = Path(ctx.root).stat()
+        merge_head = (gd / "MERGE_HEAD").read_bytes().hex() if merging else ""
+        values = ["commit-v1", ctx.store.workspace_id, job_id, generation, resource,
+                  ctx.root, root.st_dev, root.st_ino, ctx.branch, ctx.head, ctx.remote, ctx.server,
+                  merge_head, files, message, snapshot, asdict(ctx.policy)]
+        return hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
+
+    digest = plan_id()
+    if not dry_run and planned and digest != expected_plan:
+        raise GitOpError("Файлы, индекс, сообщение или контекст коммита изменились — повтори превью")
+    checks = [("commit", ctx.branch)]
+    add = gp.decide(ctx.policy, "add", remote=ctx.remote, branch=ctx.branch, where=ctx.where, server=ctx.server)
+    if not add.rule.startswith("наследует commit:"):
+        checks.append(("add", ctx.branch))
+    def recheck():
+        ctx.require_write()
+        if (gp.load(ctx.store) != ctx.policy or ctx.git("rev-parse", "HEAD") != ctx.head
+                or _policy_server(ctx.policy, ctx.runner, ctx.root, ctx.remote) != ctx.server
+                or merging != (gd / "MERGE_HEAD").is_file() or plan_id() != digest
+                or ctx.git("symbolic-ref", "--short", "HEAD") != ctx.branch):
+            raise GitOpError("Изменились политика, ветка или HEAD — повтори проверку коммита")
+
+    if planned:
+        recheck()
+    if dry_run:
+        return {"ok": True, "committed": False, "dry_run": True, "plan_id": digest, "path": ctx.root,
+                "repo": ctx.remote, "job_id": job_id, "branch": ctx.branch, "head": ctx.head, "message": message,
+                "files": [name for name, _ in snapshot[0]], "merge": merging,
+                "policy": {op: gp.decide(ctx.policy, op, remote=ctx.remote, branch=ctx.branch,
+                                         where=ctx.where, server=ctx.server).level for op in ("add", "commit")}}
+    gate_all(ctx, checks, user_approved=user_approved,
+             detail=f"{gp.PROXY_GRANT_PREFIX}commit {digest}\n{len(changed)} файлов: {message.splitlines()[0][:80]}")
+    recheck()
+    if _commit_snapshot(ctx, files) != snapshot:
+        raise GitOpError("Индекс или содержимое файлов изменились перед индексированием")
     if files is not None:
         to_add = files
         if merge:
@@ -855,29 +1015,33 @@ def commit(ctx: Ctx, message: str, *, files: Optional[list[str]] = None,
             # A merge may only record ancestry, with nothing new to stage.
             to_add = [name for name in files if name not in deleted] if changed else []
         if to_add:
-            ctx.git("--literal-pathspecs", "add", "--", *to_add)
+            ctx.write("--literal-pathspecs", "add", "--", *to_add)
         _check_commit_index(ctx, files, merge=merge)
     else:
-        ctx.git("add", "-A")
+        ctx.write("add", "-A")
     staged = ctx.git("diff", "--cached", "--name-status", *submodules).splitlines()
+    recheck()
+    if _commit_snapshot(ctx, files)[0] != snapshot[0]:
+        raise GitOpError("Содержимое файлов изменилось во время индексирования")
     if files is not None and not merge:
-        ctx.git("--literal-pathspecs", "commit", "-q", "-m", message, "--only", "--", *files)
+        ctx.write("--literal-pathspecs", "commit", "-q", "-m", message, "--only", "--", *files)
     else:
-        ctx.git("commit", "-q", "-m", message)
+        ctx.write("commit", "-q", "-m", message)
     ctx.refresh()
     _record(ctx, f"коммит {ctx.head[:8]} «{message.splitlines()[0][:80]}» ({len(staged)} файлов)")
     return {"ok": True, "committed": True, "sha": ctx.head[:12], "branch": ctx.branch, "files": staged}
 
 
+@gp.audited_operation
 def switch(ctx: Ctx, branch: str, *, create: bool = False, base: str = "", user_approved: bool = False) -> dict:
     if not branch or branch.startswith("-"):
         raise GitOpError("Нужно имя ветки")
     gate(ctx, "switch", branch=branch, user_approved=user_approved,
          detail=f"{'создать ' if create else ''}{branch}{' от ' + base if base else ''}")
     if create:
-        ctx.git("switch", "-c", branch, *([base] if base else []))
+        ctx.write("switch", "-c", branch, *([base] if base else []))
     else:
-        ctx.git("switch", branch)
+        ctx.write("switch", branch)
     ctx.refresh()
     _record(ctx, f"ветка {branch}{' (новая)' if create else ''}")
     return {"ok": True, "branch": ctx.branch, "head": ctx.head[:12]}
@@ -895,8 +1059,6 @@ def _sync_state_path(ctx: Ctx) -> Path:
 def _sync_index(ctx: Ctx, conflicts: list[str]) -> str:
     # Git itself stages non-conflicting changes. Pin their modes, blobs and paths,
     # not merely their names: an altered auto-merged file is foreign too.
-    import hashlib
-
     diff = ctx.git("diff", "--cached", "--raw", "--no-renames", "--no-abbrev", "-z").split("\0")
     allowed = set(conflicts)
     digest = hashlib.sha256()
@@ -915,15 +1077,14 @@ def _sync_snapshot(ctx: Ctx, mode: str, conflicts: list[str]) -> dict:
 
 
 def _save_sync_step(ctx: Ctx, mode: str, conflicts: list[str]) -> None:
-    import json
-
-    _sync_state_path(ctx).write_text(json.dumps(_sync_snapshot(ctx, mode, conflicts)))
+    path = _sync_state_path(ctx)
+    data = json.dumps(_sync_snapshot(ctx, mode, conflicts))
+    ctx.require_write()
+    path.write_text(data)
 
 
 def _sync_context(ctx: Ctx, mode: str, job_id: Optional[int]) -> Ctx:
     # rebase temporarily detaches HEAD; policy and ownership use its named branch.
-    from dataclasses import replace
-
     bound = ctx
     if mode == "rebase":
         gd = Path(ctx.git("rev-parse", "--absolute-git-dir"))
@@ -937,11 +1098,21 @@ def _sync_context(ctx: Ctx, mode: str, job_id: Optional[int]) -> Ctx:
     return bound
 
 
+def _sync_gate(ctx: Ctx, mode: str, approved: bool, detail: str) -> None:
+    # Preserve legacy sync restrictions without requesting the same permission twice.
+    ops = ("sync", f"git:{mode}")
+    op = max(ops, key=lambda name: gp.LEVELS.index(gp.decide(
+        ctx.policy, name, remote=ctx.remote, branch=ctx.branch, where=ctx.where, server=ctx.server).level))
+    gate(ctx, op, user_approved=approved, detail=detail)
+
+
+@gp.audited_operation
 def sync(ctx: Ctx, *, target: str = "", mode: str = "", user_approved: bool = False,
          job_id: Optional[int] = None) -> dict:
     """Подтянуть целевую ветку в текущую (merge|rebase из политики). Конфликт — не откатываем сами."""
+    ctx.require_write()
     _need_branch(ctx)
-    target = target or gp.target_branch(ctx.policy, ctx.remote)
+    target = target or gp.target_branch(ctx.policy, ctx.remote) or ctx.origin_target
     if job_id is not None:
         _check_commit_worktree(ctx, job_id)
     if not target:
@@ -950,12 +1121,12 @@ def sync(ctx: Ctx, *, target: str = "", mode: str = "", user_approved: bool = Fa
     if mode not in gp.SYNC_MODES:
         raise GitOpError(f"mode: {', '.join(gp.SYNC_MODES)}")
     if status(ctx)["in_progress"] or ctx.git("status", "--porcelain").strip():
-        raise GitOpError("Есть несохранённое — сначала коммит (jwu_git_commit) или stash")
-    gate(ctx, "sync", user_approved=user_approved, detail=f"{mode} origin/{target} → {ctx.branch}")
-    ctx.git("fetch", "origin", target)
+        raise GitOpError("Есть несохранённое — сначала согласуй jwu_git commit или jwu_git stash")
+    _sync_gate(ctx, mode, user_approved, f"{mode} origin/{target} → {ctx.branch}")
+    ctx.write("fetch", "origin", target)
     ref = backup(ctx, "sync")
-    code, out = ctx.runner(["git", "-C", ctx.root, *(["merge", "--no-edit", f"origin/{target}"] if mode == "merge"
-                                                      else ["rebase", f"origin/{target}"])])
+    code, out = ctx.run_write(*(["merge", "--no-edit", f"origin/{target}"] if mode == "merge"
+                                else ["rebase", f"origin/{target}"]))
     ctx.refresh()
     if code != 0:
         conflicts = _sync_conflicts(ctx)
@@ -969,10 +1140,10 @@ def sync(ctx: Ctx, *, target: str = "", mode: str = "", user_approved: bool = Fa
     return {"ok": True, "mode": mode, "target": target, "head": ctx.head[:12], "backup": ref}
 
 
+@gp.audited_operation
 def sync_continue(ctx: Ctx, *, files: Optional[list[str]] = None, job_id: Optional[int] = None,
                   user_approved: bool = False) -> dict:
-    import json
-
+    ctx.require_write()
     st = status(ctx)
     if not st["in_progress"]:
         raise GitOpError("Ни merge, ни rebase не идут")
@@ -1000,53 +1171,48 @@ def sync_continue(ctx: Ctx, *, files: Optional[list[str]] = None, job_id: Option
     paths = [f":(top,exclude,literal){p}" for p in conflicts]
     if not ctx.ok("diff", "--quiet", "--", *paths):
         raise GitOpError("Есть посторонние неиндексированные изменения")
-    gate(bound, "sync", user_approved=user_approved, detail=f"continue {st['in_progress']}: {conflicts!r}")
+    _sync_gate(bound, st["in_progress"], user_approved, f"continue {st['in_progress']}: {conflicts!r}")
     if files:
-        ctx.git("--literal-pathspecs", "add", "--", *files)
+        ctx.write("--literal-pathspecs", "add", "--", *files)
         if _sync_conflicts(ctx) or _sync_index(ctx, approved) != saved["index"]:
             raise GitOpError("Индекс изменился при принятии конфликта")
     if st["in_progress"] == "rebase":
-        code, out = ctx.runner(["git", "-C", ctx.root, "-c", "core.editor=true", "rebase", "--continue"])
+        code, out = ctx.run_write("-c", "core.editor=true", "rebase", "--continue")
     else:
-        code, out = ctx.runner(["git", "-C", ctx.root, "commit", "--no-edit", "-q"])
+        code, out = ctx.run_write("commit", "--no-edit", "-q")
     ctx.refresh()
     if code != 0:
         remaining = _sync_conflicts(ctx)
         if remaining and st["in_progress"] == "rebase" and ctx.git("rev-parse", "REBASE_HEAD") != saved["step"]:
             _save_sync_step(ctx, "rebase", remaining)
         return {"ok": False, "output": out[-1500:], "conflicts": remaining}
+    ctx.require_write()
     state.unlink(missing_ok=True)
     _record(ctx, f"{st['in_progress']} завершён → {ctx.head[:8]}")
     return {"ok": True, "head": ctx.head[:12]}
 
 
+@gp.audited_operation
 def sync_abort(ctx: Ctx, *, job_id: Optional[int] = None, user_approved: bool = False) -> dict:
+    ctx.require_write()
     st = status(ctx)
     if not st["in_progress"]:
         raise GitOpError("Ни merge, ни rebase не идут")
     bound = _sync_context(ctx, st["in_progress"], job_id)
-    gate(bound, "sync", user_approved=user_approved, detail=f"abort {st['in_progress']}")
-    ctx.git(st["in_progress"], "--abort")
-    _sync_state_path(ctx).unlink(missing_ok=True)
+    _sync_gate(bound, st["in_progress"], user_approved, f"abort {st['in_progress']}")
+    ctx.write(st["in_progress"], "--abort")
+    state = _sync_state_path(ctx)
+    ctx.require_write()
+    state.unlink(missing_ok=True)
     ctx.refresh()
     _record(ctx, f"{st['in_progress']} отменён")
     return {"ok": True, "head": ctx.head[:12]}
 
 
-def stash(ctx: Ctx, action: str = "push", *, message: str = "", user_approved: bool = False) -> dict:
-    if action == "list":
-        return {"ok": True, "stashes": ctx.git("stash", "list", check=False).splitlines()}
-    if action not in ("push", "pop", "apply"):
-        raise GitOpError("action: push | pop | apply | list")
-    gate(ctx, "stash", user_approved=user_approved, detail=f"stash {action}")
-    out = ctx.git("stash", action, *(["-u", "-m", message] if action == "push" and message else
-                                     (["-u"] if action == "push" else [])))
-    _record(ctx, f"stash {action}")
-    return {"ok": True, "output": out[-800:]}
-
-
+@gp.audited_operation
 def discard(ctx: Ctx, *, files: Optional[list[str]] = None, untracked: bool = False,
             user_approved: bool = False) -> dict:
+    ctx.require_write()
     dirty = ctx.git("status", "--porcelain", check=False).splitlines()
     if not dirty:
         return {"ok": True, "discarded": False, "reason": "нечего выкидывать"}
@@ -1054,11 +1220,11 @@ def discard(ctx: Ctx, *, files: Optional[list[str]] = None, untracked: bool = Fa
          detail=f"{len(files) if files else len(dirty)} файлов{' + неотслеживаемые' if untracked else ''}")
     ref = backup(ctx, "discard")
     if files:
-        ctx.git("restore", "--staged", "--worktree", "--", *files)
+        ctx.write("restore", "--staged", "--worktree", "--", *files)
     else:
-        ctx.git("reset", "-q", "--hard")
+        ctx.write("reset", "-q", "--hard")
     if untracked:
-        ctx.git("clean", "-fd", *(["--", *files] if files else []))
+        ctx.write("clean", "-fd", *(["--", *files] if files else []))
     _record(ctx, f"выкинул несохранённое (backup {ref})")
     return {"ok": True, "discarded": True, "backup": ref,
             "note": "неотслеживаемые файлы в backup не попадают" if untracked else ""}
@@ -1071,6 +1237,7 @@ def _pushed(ctx: Ctx, since: str) -> int:
     return int(total or 0) - int(local or 0)
 
 
+@gp.audited_operation
 def amend(ctx: Ctx, message: str = "", *, user_approved: bool = False) -> dict:
     _need_branch(ctx)
     has_parent = ctx.ok("rev-parse", "--verify", "--quiet", "HEAD~1")
@@ -1079,13 +1246,14 @@ def amend(ctx: Ctx, message: str = "", *, user_approved: bool = False) -> dict:
         raise GitOpError("Последний коммит уже на origin — его amend потребует force-пуша; сделай новый коммит")
     gate(ctx, "history", user_approved=user_approved, detail="amend последнего коммита")
     ref = backup(ctx, "amend")
-    ctx.git("add", "-A")
-    ctx.git("commit", "-q", "--amend", *(["-m", message] if message else ["--no-edit"]))
+    ctx.write("add", "-A")
+    ctx.write("commit", "-q", "--amend", *(["-m", message] if message else ["--no-edit"]))
     ctx.refresh()
     _record(ctx, f"amend → {ctx.head[:8]} (backup {ref})")
     return {"ok": True, "sha": ctx.head[:12], "backup": ref}
 
 
+@gp.audited_operation
 def reset_to(ctx: Ctx, ref: str, *, keep_changes: bool = True, user_approved: bool = False) -> dict:
     """Откатить ветку на ref (незапушенное): keep_changes — правки остаются в дереве (--soft/--mixed)."""
     _need_branch(ctx)
@@ -1097,55 +1265,122 @@ def reset_to(ctx: Ctx, ref: str, *, keep_changes: bool = True, user_approved: bo
         raise GitOpError("Часть этих коммитов уже на origin — откат потребует force-пуша; сделай revert")
     gate(ctx, "history", user_approved=user_approved, detail=f"reset на {ref}{'' if keep_changes else ' (--hard)'}")
     bref = backup(ctx, "reset")
-    ctx.git("reset", "-q", "--mixed" if keep_changes else "--hard", ref)
+    ctx.write("reset", "-q", "--mixed" if keep_changes else "--hard", ref)
     ctx.refresh()
     _record(ctx, f"reset на {ref} (backup {bref})")
     return {"ok": True, "head": ctx.head[:12], "backup": bref}
 
 
+def _push_address(url: str) -> str:
+    # Bind the full transport URL without copying credentials into messages or the database.
+    return f"server={gp.remote_server(url) or 'local'} url_sha256={hashlib.sha256(url.encode()).hexdigest()}"
+
+
+def _push_origin(ctx: Ctx) -> str:
+    urls = ctx.git("remote", "get-url", "--push", "--all", "origin").splitlines()
+    if len(urls) != 1 or urls[0] != ctx.git("remote", "get-url", "origin") or gp.remote_slug(urls[0]) != ctx.remote:
+        raise GitOpError("Для нестандартного назначения используй jwu_git push после сверки адресата")
+    return urls[0]
+
+
+def _push_result(ctx: Ctx, result: dict, *, upstream: bool = False) -> dict:
+    from . import todo
+
+    warnings = list(result.get("warnings", []))
+    if upstream:
+        try:
+            ctx.write("branch", f"--set-upstream-to=refs/remotes/origin/{result['branch']}", "--", result["branch"])
+        except (GitOpError, OSError, subprocess.SubprocessError):
+            warnings.append("Пуш выполнен, проверьте локальную настройку upstream.")
+    try:
+        todo.mark_dirty(ctx.store, branch=(ctx.remote, result["branch"]))
+    except (sqlite3.Error, RuntimeError, ValueError, OSError):
+        warnings.append("Пуш выполнен, обновите доску вручную.")
+    return {**result, "pushed": True, **({"warnings": warnings} if warnings else {})}
+
+
+@gp.audited_operation
 def push(ctx: Ctx, *, force: bool = False, dry_run: bool = False, user_approved: bool = False,
-         expected_branch: str = "") -> dict:
+         expected_branch: str = "", expected_head: str = "", expected_remote_sha: str = "",
+         expected_destination: str = "") -> dict:
     """Пуш текущей ветки в одноимённую на origin. force — только --force-with-lease."""
+    ctx.require_write()  # Even the preview fetches into this repository.
     _need_branch(ctx)
     branch = ctx.branch
     if expected_branch and branch != expected_branch:
         raise GitOpError(f"Копия на ветке {branch}, а ожидалась {expected_branch}; переключать молча не буду")
-    if ctx.git("status", "--porcelain", check=False).strip():
+    url = _push_origin(ctx)
+    head = ctx.head
+    if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head) or ctx.git("rev-parse", "HEAD").strip() != head:
+        raise GitOpError("HEAD изменился — повтори превью")
+    if ctx.git("status", "--porcelain").strip():
         raise GitOpError("Есть незакоммиченное — сначала коммит")
-    code, out = ctx.runner(["git", "-C", ctx.root, "fetch", "origin", branch])
-    remote_exists = code == 0
-    if not remote_exists and "couldn't find remote ref" not in out.lower():
-        raise GitOpError(f"git fetch origin {branch}: {out[-300:]}")
-    diverged = remote_exists and not ctx.ok("merge-base", "--is-ancestor", f"origin/{branch}", "HEAD")
+    ref = f"refs/heads/{branch}"
+    if not ctx.ok("check-ref-format", ref):
+        raise GitOpError("Некорректная ветка")
+    advertised = ctx.git("ls-remote", "--refs", "--", url, ref).splitlines()
+    if advertised and (len(advertised) != 1 or advertised[0].split()[1:] != [ref]
+                       or not re.fullmatch(r"[a-f0-9]{%d}" % len(head), advertised[0].split()[0])):
+        raise GitOpError("Не удалось проверить SHA ветки назначения")
+    old = advertised[0].split()[0] if advertised else ""
+    remote_exists = bool(old)
+    generation = ctx.store.resource_generation(ctx.job_id) if ctx.job_id is not None else None
+    scope = hashlib.sha256(json.dumps([ctx.store.workspace_id, ctx.root, ctx.job_id, generation]).encode()).hexdigest()
+    destination = f"{_push_address(url)} {ref} force={int(force)} scope={scope}"
+    snapshot = dict(expected_head=head, expected_remote_sha=old or "0" * len(head),
+                    expected_destination=destination)
+    if not dry_run and snapshot != dict(expected_head=expected_head, expected_remote_sha=expected_remote_sha,
+                                        expected_destination=expected_destination):
+        raise GitOpError("Нужны точные HEAD, SHA и назначение из актуального превью push (dry_run=True)")
+    if remote_exists and not ctx.ok("cat-file", "-e", old):
+        ctx.write("fetch", "--no-tags", "--no-write-fetch-head", "--", url, ref)
+        ctx.git("cat-file", "-e", old)
+    diverged = remote_exists and not ctx.ok("--no-replace-objects", "merge-base", "--is-ancestor", old, head)
     if diverged and not force:
         raise GitOpError(f"origin/{branch} ушла вперёд или разошлась с копией — сначала jwu_git_sync "
                          f"(или force-пуш, если переписывали свою ветку)")
-    rng = [f"origin/{branch}..HEAD"] if remote_exists else ["HEAD", "--not", "--remotes=origin"]
-    commits = [ln for ln in ctx.git("log", "--format=%h %s", *rng, check=False).splitlines() if ln.strip()]
+    rng = [f"{old}..{head}"] if remote_exists else [head, "--not", "--remotes=origin"]
+    commits = [ln for ln in ctx.git("log", "--format=%h %s", *rng).splitlines() if ln.strip()]
     result = {"ok": True, "repo": ctx.remote, "path": ctx.root, "branch": branch, "new_branch": not remote_exists,
-              "commits": commits, "force": bool(force and diverged), "pushed": False}
-    if not commits and not (force and diverged):
+              "commits": commits, "force": bool(force and diverged), "pushed": False,
+              "head": head, "destination": _push_address(url), **snapshot}
+    if old == head:
         return {**result, "reason": "нечего пушить"}
     if dry_run:
         return result
     op = "force_push" if force and diverged else "push"
-    gate(ctx, op, user_approved=user_approved,
-         detail=f"{len(commits)} коммитов → origin/{branch}: " + "; ".join(c.split(' ', 1)[-1] for c in commits[:3]))
-    cmd = ["push", "-u", "origin", f"HEAD:refs/heads/{branch}"]
-    if op == "force_push":
-        cmd.insert(1, f"--force-with-lease=refs/heads/{branch}")
-    ctx.git(*cmd)
+    gate_all(ctx, [("push", branch), (op, branch)], server=gp.remote_server(url),
+             user_approved=user_approved,
+             detail=f"{gp.PUSH_GRANT_PREFIX}{_push_address(url)}\n{op} {old or 'new'} → {head} "
+                    f"origin/{branch}: {len(commits)} коммитов. " + "; ".join(c.split(' ', 1)[-1] for c in commits[:3]))
+    if (_push_origin(ctx) != url or ctx.git("rev-parse", "HEAD").strip() != head
+            or (ctx.job_id is not None and ctx.store.resource_generation(ctx.job_id) != generation)
+            or ctx.git("symbolic-ref", "HEAD").strip() != f"refs/heads/{branch}"):
+        raise GitOpError("Назначение, ветка или HEAD изменились — повтори превью")
+    out = ctx.write("push", "--porcelain", "--no-follow-tags", "--recurse-submodules=no",
+                    f"--force-with-lease={ref}:{old}", "--", url, f"{head}:{ref}")
+    if any(line.startswith("=\t") for line in out.splitlines()):
+        raise GitOpError("SHA ветки изменился во время пуша — повтори превью")
+    # A URL push need not update the tracking ref. Preserve any concurrent fetch.
+    tracking = f"refs/remotes/origin/{branch}"
+    try:
+        if _push_origin(ctx) != url:
+            raise GitOpError("Назначение изменилось после отправки")
+        if ctx.git("rev-parse", "--verify", tracking, check=False) != head:
+            ctx.write("update-ref", tracking, head, old or "0" * len(head))
+    except (GitOpError, OSError, subprocess.SubprocessError):
+        result["warnings"] = ["Пуш выполнен, проверьте локальную ссылку origin."]
+        return _push_result(ctx, result)
     _record(ctx, f"{'force-' if op == 'force_push' else ''}пуш {branch}: {len(commits)} коммитов")
-    from . import todo
-
-    todo.mark_dirty(ctx.store, branch=(ctx.remote, branch))   # доска дотянет PR ветки, не дожидаясь синка
-    return {**result, "pushed": True}
+    return _push_result(ctx, result, upstream=True)
 
 
+@gp.audited_operation
 def push_pr_source(ctx: Ctx, *, job_id: int, source_repo: str, branch: str, clone_urls: list[str],
                    dry_run: bool, user_approved: bool, expected_head: str,
                    expected_remote_sha: str, expected_destination: str, live_sha: str,
-                   before_send: Optional[Callable[[], None]] = None) -> dict:
+                   before_send: Optional[Callable[[], None]] = None,
+                   on_send: Optional[Callable[[], None]] = None) -> dict:
     """Fast-forward one existing PR ref from an exact reviewed commit (never set upstream)."""
     _need_branch(ctx)
     _check_commit_worktree(ctx, job_id)
@@ -1173,7 +1408,7 @@ def push_pr_source(ctx: Ctx, *, job_id: int, source_repo: str, branch: str, clon
                         or (remote != expected_remote_sha and remote != head)):
         raise GitOpError("Назначение, HEAD или SHA ветки PR не совпадает с превью")
     if not ctx.ok("cat-file", "-e", remote):
-        ctx.git("fetch", "--no-tags", "--no-write-fetch-head", "--", url, ref)
+        ctx.write("fetch", "--no-tags", "--no-write-fetch-head", "--", url, ref)
     contained = ctx.ok("--no-replace-objects", "merge-base", "--is-ancestor", head, remote)
     if not contained and not ctx.ok("--no-replace-objects", "merge-base", "--is-ancestor", remote, head):
         raise GitOpError("Не fast-forward: сначала синхронизируй ветку PR")
@@ -1184,66 +1419,26 @@ def push_pr_source(ctx: Ctx, *, job_id: int, source_repo: str, branch: str, clon
               "force": False, "pushed": False}
     if dry_run or contained:
         return result
-    # Resolve hard denials, missing consent and missing grants before spending any one-shot grant.
-    def priority(name: str) -> int:
-        level = gp.decide(ctx.policy, "push", remote=ctx.remote, branch=name, where=ctx.where).level
-        if level == "deny":
-            return 0
-        if level == "ask" and not user_approved:
-            return 1
-        if level == "grant" and not gp.available_grant(ctx.store, remote=ctx.remote, branch=name, op="push",
-                                                      head=head, policy=ctx.policy):
-            return 2
-        return 3
-
-    for name in sorted(dict.fromkeys((branch, ctx.branch)), key=priority):
-        gate(ctx, "push", branch=name, user_approved=user_approved, detail=f"{head} → {ctx.remote}:{branch} ({remote})")
+    gate_all(ctx, [("push", branch), ("push", ctx.branch)], user_approved=user_approved,
+             detail=f"{gp.PUSH_GRANT_PREFIX}{_push_address(url)}\nPR {head} → {ctx.remote}:{branch} ({remote})",
+             server=gp.remote_server(url))
     if ctx.git("rev-parse", "HEAD").strip() != head or ctx.git("symbolic-ref", "--short", "HEAD").strip() != ctx.branch:
         raise GitOpError("Рабочая копия изменилась после превью")
     # The lease is a compare-and-swap, not permission to rewrite: ancestry was checked on these exact OIDs.
     if before_send is not None:
         before_send()
+    ctx.require_write()
+    if on_send is not None:
+        on_send()
     out = ctx.git("push", "--porcelain", "--no-follow-tags", "--recurse-submodules=no", f"--force-with-lease={ref}:{remote}",
                   "--", url, f"{head}:{ref}")
     if any(line.startswith("=\t") for line in out.splitlines()):
         raise GitOpError("SHA ветки PR изменился во время пуша — повтори превью")
     _record(ctx, f"пуш в исходную ветку PR {ctx.remote}:{branch}: {remote} → {head}")
-    from . import todo
-
-    todo.mark_dirty(ctx.store, branch=(ctx.remote, branch))
-    return {**result, "pushed": True}
+    return _push_result(ctx, result)
 
 
-def delete_branch(ctx: Ctx, branch: str, *, remote: bool = False, user_approved: bool = False) -> dict:
-    if branch == ctx.branch:
-        raise GitOpError("Нельзя удалить текущую ветку — сначала переключись")
-    busy = next((p for p, b in _linked_trees(ctx).items() if b == branch), "")
-    if busy:
-        raise GitOpError(f"Ветка {branch} занята рабочей копией {busy} — убери копию: "
-                         f"jwu_git_worktree_remove(path=«{busy}») (ветку она удалит сама)")
-    gate(ctx, "delete_branch", branch=branch, user_approved=user_approved,
-         detail=f"удалить {branch}{' и на origin' if remote else ''}")
-    ref = f"{BACKUP_PREFIX}{datetime.now(timezone.utc):%Y%m%d-%H%M%S}-delete-{branch.replace('/', '_')}"
-    if ctx.ok("rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"):
-        ctx.git("update-ref", ref, f"refs/heads/{branch}")
-        ctx.git("branch", "-D", branch)
-    if remote:
-        ctx.git("push", "origin", "--delete", branch)
-    _record(ctx, f"удалил ветку {branch}{' (и на origin)' if remote else ''}")
-    return {"ok": True, "deleted": branch, "backup": ref}
-
-
-def tag(ctx: Ctx, name: str, *, message: str = "", push_tag: bool = False, user_approved: bool = False) -> dict:
-    if not name or name.startswith("-"):
-        raise GitOpError("Нужно имя тега")
-    gate(ctx, "tag", user_approved=user_approved, detail=f"тег {name}{' + пуш' if push_tag else ''}")
-    ctx.git("tag", *(["-a", name, "-m", message] if message else [name]))
-    if push_tag:
-        ctx.git("push", "origin", f"refs/tags/{name}")
-    _record(ctx, f"тег {name}{' (запушен)' if push_tag else ''}")
-    return {"ok": True, "tag": name}
-
-
+@gp.audited_operation
 def undo(ctx: Ctx, ref: str = "", *, user_approved: bool = False) -> dict:
     """Вернуть ветку и дерево к backup-ссылке. Без ref — список. Всегда с «да» пользователя."""
     items = backups(ctx)
@@ -1255,93 +1450,27 @@ def undo(ctx: Ctx, ref: str = "", *, user_approved: bool = False) -> dict:
         raise GitOpError(f"Нет такой backup-ссылки: {ref}")
     if "-worktree-" in ref:
         raise GitOpError(f"{ref} — бэкап убранной копии, а не этой ветки: вернуть правки — "
-                         f"`git stash apply {ref}` или патч из ответа jwu_git_worktree_remove (git apply)")
+                         f"`jwu_git stash apply {ref}` или патч из ответа jwu_git_worktree_remove (jwu_git apply)")
     if not user_approved:
         raise Blocked(op="undo", level="ask", rule="откат всегда с «да»", reason="откат меняет ветку и дерево",
                       ask_user=f"Покажи пользователю, к чему откатываемся ({ref}), и спроси «да / нет».",
                       retry="после «да» повтори с user_approved=True")
+    oid = ctx.git("rev-parse", "--verify", f"{ref}^{{commit}}")
+    parents = ctx.git("rev-list", "--parents", "-1", oid).split()[1:]
+    is_stash = len(parents) >= 2 and "jwu backup before" in ctx.git("log", "-1", "--format=%s", oid)
+    base = parents[0] if is_stash else oid
+    gate(ctx, "history", user_approved=user_approved, detail=f"undo {ref} → {oid}")
     before = backup(ctx, "undo")
-    is_stash = "jwu backup before" in ctx.git("log", "-1", "--format=%s", ref, check=False)
-    base = f"{ref}^1" if is_stash else ref
-    ctx.git("reset", "-q", "--hard", base)
+    ctx.write("reset", "-q", "--hard", base)
     if is_stash:
-        ctx.git("stash", "apply", ref, check=False)
+        try:
+            ctx.write("stash", "apply", "--index", oid)
+        except GitOpError as exc:
+            raise GitOpError(f"HEAD изменён, правки восстановлены не полностью. Проверь индекс и файлы. "
+                             f"Прежнее состояние: {before}") from exc
     ctx.refresh()
     _record(ctx, f"откат к {ref} (прежнее состояние — {before})")
     return {"ok": True, "head": ctx.head[:12], "restored": ref, "backup": before}
-
-
-def _squash_base(ctx: Ctx, onto: str) -> str:
-    """База сквоша: onto или точка ответвления от целевой ветки (после её мержей — сдвигается вперёд)."""
-    if onto:
-        if not ctx.ok("rev-parse", "--verify", "--quiet", f"{onto}^{{commit}}"):
-            raise GitOpError(f"Нет такого коммита: {onto}")
-        if not ctx.ok("merge-base", "--is-ancestor", onto, "HEAD"):
-            raise GitOpError(f"{onto} не предок HEAD — сквошить не на что")
-        return ctx.git("rev-parse", f"{onto}^{{commit}}").strip()
-    target = gp.target_branch(ctx.policy, ctx.remote)
-    if not target:
-        raise GitOpError("Не знаю целевую ветку: укажи onto или задай её репозиторию (jwu git repo set --target)")
-    if ctx.branch == target:
-        raise GitOpError(f"{ctx.branch} — сама целевая ветка, её не сквошат")
-    ctx.git("fetch", "origin", target)
-    base = ctx.git("merge-base", "HEAD", f"origin/{target}", check=False).strip()
-    if not base:
-        raise GitOpError(f"У {ctx.branch} нет общей истории с origin/{target} — укажи onto")
-    return base
-
-
-def _backup_branch(ctx: Ctx) -> str:
-    """Видимая копия ветки до сквоша: backup/<ветка>-<время> — в IDE и git branch, удаляется руками."""
-    name = f"backup/{ctx.branch}-{datetime.now():%Y%m%d-%H%M%S}"
-    candidate, n = name, 1
-    while ctx.ok("rev-parse", "--verify", "--quiet", f"refs/heads/{candidate}"):
-        n += 1
-        candidate = f"{name}-{n}"
-    return candidate if ctx.ok("branch", candidate, "HEAD") else ""
-
-
-def squash(ctx: Ctx, message: str = "", *, onto: str = "", dry_run: bool = False,
-           user_approved: bool = False) -> dict:
-    """Склеить коммиты ветки после базы в один. Перед этим — backup-ссылка и видимая ветка backup/…;
-    после — сверка дерева с бэкапом (разошлось — откат и ошибка)."""
-    _need_branch(ctx)
-    if ctx.git("status", "--porcelain", check=False).strip():
-        raise GitOpError("Есть несохранённое — сначала коммит (jwu_git_commit) или stash")
-    base = _squash_base(ctx, onto)
-    commits = [ln for ln in ctx.git("log", "--reverse", "--format=%h %s", f"{base}..HEAD",
-                                    check=False).splitlines() if ln.strip()]
-    result = {"ok": True, "branch": ctx.branch, "base": base[:12], "commits": commits,
-              "files": ctx.git("diff", "--name-status", base, "HEAD", check=False).splitlines(),
-              "pushed": _pushed(ctx, base), "squashed": False}
-    if len(commits) < 2:
-        return {**result, "reason": "сквошить нечего — после базы меньше двух коммитов"}
-    if dry_run:
-        return result
-    if not (message or "").strip():
-        raise GitOpError("Пустое сообщение коммита — его пишет jwu-commit-message")
-    gate(ctx, "history", user_approved=user_approved,
-         detail=f"сквош {len(commits)} коммитов {ctx.branch} на {base[:8]}")
-    old = ctx.head
-    ref = backup(ctx, "squash")
-    keep = _backup_branch(ctx)
-    try:
-        ctx.git("reset", "-q", "--soft", base)
-        ctx.git("commit", "-q", "-m", message)
-        if not ctx.ok("diff", "--quiet", old, "HEAD"):
-            raise GitOpError("после сквоша дерево разошлось с исходным")
-    except GitOpError as exc:
-        ctx.git("reset", "-q", "--hard", old, check=False)
-        ctx.refresh()
-        raise GitOpError(f"Сквош не удался, ветка возвращена на {old[:8]}: {exc}") from exc
-    ctx.refresh()
-    _record(ctx, f"сквош {len(commits)} коммитов → {ctx.head[:8]} «{message.splitlines()[0][:80]}» "
-                 f"(backup {ref}{', ветка ' + keep if keep else ''})")
-    out = {**result, "squashed": True, "sha": ctx.head[:12], "backup": ref, "backup_branch": keep}
-    if result["pushed"]:
-        out["next"] = ("часть коммитов уже на origin — пуш только force: "
-                       "jwu_git_push(force=True) после «да»")
-    return out
 
 
 # --------------------------------------------------------------------------- #
@@ -1352,34 +1481,92 @@ AGENT_TREES = Path(".claude") / "worktrees"     # куда harness Claude Code �
 
 
 def patch_dir() -> Path:
-    from .config import data_dir
+    from .config import data_root
 
-    return data_dir() / "git-backups"
-
-
-def _prune_patches(days: int) -> None:
-    root = patch_dir()
-    edge = datetime.now(timezone.utc).timestamp() - days * 86400
-    for f in root.glob("*/*.patch") if root.is_dir() else []:
-        try:
-            if f.stat().st_mtime < edge:
-                f.unlink()
-        except OSError:
-            pass
+    return data_root() / "git-backups"
 
 
-def _linked_trees(ctx: Ctx) -> dict[str, str]:
-    """Связанные копии репозитория: путь (resolved) → ветка ('' — detached)."""
-    out: dict[str, str] = {}
-    cur = ""
-    for line in ctx.git("worktree", "list", "--porcelain", check=False).splitlines():
-        if line.startswith("worktree "):
-            cur = str(Path(line[9:]).resolve())
-            out[cur] = ""
-        elif line.startswith("branch ") and cur:
-            out[cur] = line[7:].removeprefix("refs/heads/")
-    out.pop(str(Path(ctx.root).resolve()), None)
-    return out
+def _patch_folder(store):
+    return resource_paths.canonical(str(patch_dir() / "v4" / f"w{store.workspace_id}"))
+
+
+def _patch_identity(path, *, directory=None):
+    info = os.stat(path, dir_fd=directory, follow_symlinks=False)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid():
+        return None
+    return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+
+
+def _save_patch(ctx, stamp, text):
+    folder = _patch_folder(ctx.store)
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", stamp):
+        raise GitOpError("Недопустимое имя патча")
+    resource_paths.check_job_removal(ctx.store.conn, -1, str(folder))
+    folder.mkdir(parents=True, mode=0o700, exist_ok=True)
+    info = folder.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+        raise GitOpError("Не подтверждена принадлежность каталога патчей")
+    with tempfile.NamedTemporaryFile(dir=folder, prefix=stamp + "-", suffix=".patch",
+                                     delete=False, mode="w", encoding="utf-8") as out:
+        path = Path(out.name)
+        out.write(text if text.endswith("\n") else text + "\n")
+        out.flush()
+        os.fsync(out.fileno())
+    identity = _patch_identity(path)
+    if not identity:
+        raise GitOpError("Не удалось подтвердить сохранённый патч")
+    ctx.store.set_workspace_meta("git-patch:" + path.name, json.dumps(
+        {"identity": identity, "repo": ctx.remote or Path(ctx.root).name, "head": ctx.head}))
+    return str(path)
+
+
+def patch_cleanup(store, *, preview_token="", user_approved=False):
+    """Only files recorded at creation in this workspace are candidates."""
+    folder = _patch_folder(store)
+    days = gp.load(store).backup_days
+    cutoff = time.time() - days * 86400
+    rows = []
+    if folder.is_dir():
+        for path in sorted(folder.glob("*.patch")):
+            raw = store.get_workspace_meta("git-patch:" + path.name)
+            if not raw:
+                continue
+            meta = json.loads(raw)
+            identity = _patch_identity(path)
+            if not identity or identity != meta["identity"] or identity[3] / 1e9 >= cutoff:
+                continue
+            resource_paths.check_job_removal(store.conn, -1, str(path))
+            rows.append({"path": str(path), "bytes": identity[2], "identity": identity,
+                         "repo": meta["repo"], "head": meta["head"]})
+    token = hashlib.sha256(json.dumps([store.path, store.workspace_id, days, rows],
+                                      sort_keys=True).encode()).hexdigest() if rows else ""
+    result = {"workspace": store.get_workspace(store.workspace_id).slug, "days": days, "patches": rows,
+              "bytes": sum(r["bytes"] for r in rows), "preview_token": token, "removed": []}
+    if not user_approved:
+        return result
+    if not token or token != preview_token:
+        raise ValueError("Список патчей изменился или пуст. Повторите превью.")
+    for row in rows:
+        path = Path(row["path"])
+        key = "git-patch:" + path.name
+        with store.job_write():
+            resource_paths.check_job_removal(store.conn, -1, str(path))
+            if (_patch_folder(store) != path.parent or gp.load(store).backup_days != days
+                    or json.loads(store.get_workspace_meta(key) or "{}") !=
+                    {k: row[k] for k in ("identity", "repo", "head")}):
+                raise ValueError("Патч изменился. Сверьте остаток и повторите превью.")
+            directory = os.open(folder, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY)
+            try:
+                info = os.fstat(directory)
+                if (info.st_uid != os.getuid() or info.st_mode & 0o022
+                        or _patch_identity(path.name, directory=directory) != row["identity"]):
+                    raise ValueError("Патч изменился. Сверьте остаток и повторите превью.")
+                os.unlink(path.name, dir_fd=directory)
+            finally:
+                os.close(directory)
+            store.conn.execute("DELETE FROM meta WHERE key=?", (store.workspace_meta_key(key),))
+        result["removed"].append(str(path))
+    return result
 
 
 CLAUDE_LOCK = re.compile(r"^claude agent\b")      # замок harness: «claude agent agent-<id> (pid … start …)»
@@ -1430,16 +1617,6 @@ def _claude_unlockable(repo: str, path: str, lock: Optional[str]) -> Optional[st
                      "не трогаю; сними замок сам (git worktree unlock), если копия больше не нужна")
 
 
-def release_claude_lock(repo: str, path: str, runner: Runner = _run) -> Optional[str]:
-    """Снять замок Claude Code с копии (см. ``claude_lock``); вернуть его причину или ``None``."""
-    lock = claude_lock(repo, path, runner)
-    if lock is not None:
-        code, out = runner(["git", "-C", repo, "worktree", "unlock", str(path)])
-        if code != 0:
-            raise GitOpError(f"{path}: git worktree unlock: {out.strip()[-300:]}")
-    return lock
-
-
 def allowed_place(store: "Store", repo_root: str, path: Path) -> bool:
     """Копия лежит там, где jwu может её убирать: ``.claude/worktrees/`` репо или каталог работ."""
     from . import jobspace
@@ -1449,15 +1626,6 @@ def allowed_place(store: "Store", repo_root: str, path: Path) -> bool:
     if jobs:
         roots.append(Path(jobs).resolve())
     return any(path != r and str(path).startswith(str(r) + "/") for r in roots)
-
-
-def main_repo_of(path: str, runner: Runner = _run) -> str:
-    """Корень основного репозитория для папки (в т.ч. для связанной копии)."""
-    code, out = runner(["git", "-C", path, "rev-parse", "--path-format=absolute", "--git-common-dir"])
-    if code != 0 or not out.strip():
-        return ""
-    common = Path(out.strip().splitlines()[-1])
-    return str(common.parent if common.name == ".git" else common)
 
 
 def registered_component(store: "Store", path: Path) -> tuple[int, str] | None:
@@ -1488,9 +1656,10 @@ def registered_component(store: "Store", path: Path) -> tuple[int, str] | None:
     return row["workspace_id"], str(repo)
 
 
+@gp.audited_operation
 def worktree_remove(store: "Store", path: str, *, delete_branch: bool = True, user_approved: bool = False,
                     runner: Runner = _run, notify: Optional[Notify] = None, job_id: int | None = None,
-                    resource_id: int | None = None, preview_token: str = "") -> dict:
+                    resource_id: int | None = None, preview_token: str = "", check_paths=None) -> dict:
     """Убрать рабочую копию: бэкап несохранённого → точный worktree remove; ветку сохранить.
 
     Без явного режима работы зарегистрированные копии не удаляются.
@@ -1504,12 +1673,12 @@ def worktree_remove(store: "Store", path: str, *, delete_branch: bool = True, us
     if job_id is not None or resource_id is not None or preview_token:
         if type(job_id) is not int or job_id < 1 or type(resource_id) is not int or resource_id < 1:
             raise GitOpError("Для удаления копии работы укажите её точные job_id, resource_id и абсолютный path")
-        return _remove_job_worktree(store, path, job_id, resource_id, preview_token, user_approved, runner, notify)
+        return _remove_job_worktree(store, path, job_id, resource_id, preview_token, user_approved, runner, notify, check_paths)
     target = Path(path).expanduser().absolute()
     try:
         real_target = target.resolve()
         # Cheap refusal before Git/policy. Admission repeats this under the registry lock.
-        store.check_worktree_path(real_target)
+        store.check_worktree_path(real_target, include_paths=True)
         real = linked_worktree.root_path(target)
         rows = linked_worktree.entries(runner, real)
         main = rows[0].path
@@ -1523,7 +1692,9 @@ def worktree_remove(store: "Store", path: str, *, delete_branch: bool = True, us
             raise GitOpError(f"{path}: убираю только копии в {AGENT_TREES}/ репозитория и в каталоге работ jwu")
         branch = identity.branch
         lock = _claude_unlockable(ctx.root, str(real), identity.entry.lock)
-        gate(ctx, "worktree", user_approved=user_approved, detail=f"убрать копию {real.name}")
+        _check_idle(identity)
+        store.check_worktree_path(identity.admin, include_paths=True)
+        gate(ctx, "worktree", branch=branch, user_approved=user_approved, detail=f"убрать копию {real.name}")
         attempt = store.reserve_worktree_removal(identity.root, identity.main, identity.admin, branch, identity.head)
         try:
             if (linked_worktree.identify(runner, target, source=main, detached=True) != identity
@@ -1540,7 +1711,8 @@ def worktree_remove(store: "Store", path: str, *, delete_branch: bool = True, us
 
         try:
             result = _backup_and_remove(ctx, identity, lock, attempt)
-            _verify_worktree_removed(ctx, identity)
+            linked_worktree.verify_removed(ctx.runner, identity.main, identity.root, identity.admin,
+                                           identity.common, identity.nodes[1])
             if delete_branch and branch:
                 # branch -D cannot compare an expected object ID. update-ref -d
                 # can, but bypasses Git's guard for branches used by worktrees.
@@ -1568,59 +1740,58 @@ _JOB_REMOVAL_GIT = ("--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "
                     "-c", "protocol.allow=never")
 
 
-def _job_removal_snapshot(ctx: Ctx, identity: linked_worktree.Identity) -> tuple[str, list[dict], list[str], bool]:
-    # Share the existing bounded reader and mount probe, not the job-cleanup flow.
-    from .jobremoval import Keep, _Native, _stamp
+def _job_removal_snapshot(ctx: Ctx, identity: linked_worktree.Identity, *, closed=False) -> tuple[str, list[dict], list[str], bool]:
+    from . import checkout_generated
+    from .jobremoval import Keep, _Native, _open_node, _stamp
 
-    scan = _RebindScan()
+    scan = _RebindScan(timeout=60)
     try:
         native = _Native()
     except Keep as exc:
         raise GitOpError(str(exc)) from exc
-    scan.file_bytes = 512 * 1024 * 1024
+    grouped = {}
+    ignored_roots = set()
     stamps = {}
+    metadata = {}
     algorithm = "sha256" if len(identity.head) == 64 else "sha1"
 
     def walk(path: Path, parent: int, name: str, mount, manifest: dict, *, checkout: bool, prefix: str = "") -> None:
         scan.remaining()
-        if len(stamps) >= 50_000 or len(path.parts) > 100:
-            raise GitOpError("Слишком много файлов или уровней каталогов для точного превью")
-        node = os.stat(name, dir_fd=parent, follow_symlinks=False)
-        stamp = stamps[path] = _stamp(node)
+        if len(path.parts) > 100:
+            raise GitOpError("Слишком много уровней каталогов для точного превью")
         if checkout and prefix and name.casefold() == ".git" and prefix != ".git":
             raise GitOpError("Вложенная рабочая копия Git не удаляется")
         if not checkout and (name.endswith(".lock") or name in _REBIND_PENDING):
             raise GitOpError("В копии есть незавершённая операция Git или замок")
-        blob = hashlib.new(algorithm, f"blob {node.st_size}\0".encode())
-        if stat.S_ISLNK(node.st_mode) and checkout and prefix != ".git":
-            mode = "120000"
-            blob.update(os.fsencode(os.readlink(name, dir_fd=parent)))
-        else:
-            directory = stat.S_ISDIR(node.st_mode)
-            if not directory and not stat.S_ISREG(node.st_mode):
-                raise GitOpError("Специальный файл или неподтверждённый путь Git не удаляется")
-            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK |
-                         (os.O_DIRECTORY if directory else 0), dir_fd=parent)
-            try:
-                if native.mount(fd) != mount or _stamp(os.fstat(fd)) != stamp:
-                    raise GitOpError("Путь изменился или найдено отдельное монтирование")
-                if directory:
-                    mode = "directory"
-                    with os.scandir(fd) as children:
-                        for child in children:
-                            rel = f"{prefix}/{child.name}" if prefix else child.name
-                            walk(path / child.name, fd, child.name, mount, manifest, checkout=checkout, prefix=rel)
-                else:
-                    mode = "100755" if node.st_mode & stat.S_IXUSR else "100644"
-                    if node.st_size > scan.file_bytes:
-                        raise GitOpError("Превышен лимит размера файлов для точного превью")
-                    while chunk := os.read(fd, min(1024 * 1024, scan.file_bytes + 1)):
-                        scan.charge_file(len(chunk))
-                        blob.update(chunk)
-                if _stamp(os.fstat(fd)) != stamp:
-                    raise GitOpError("Содержимое изменилось во время проверки")
-            finally:
-                os.close(fd)
+        directory = stat.S_ISDIR(os.stat(name, dir_fd=parent, follow_symlinks=False).st_mode)
+        if directory and checkout and prefix in ignored_roots:
+            info = checkout_generated.snapshot(parent, name, native, mount, scan.deadline)
+            grouped[prefix] = info
+            manifest[prefix] = ("ignored_tree", info[0])
+            return
+        with _open_node(parent, name, native, mount, directory=directory) as (fd, node, provenance):
+            stamps[path] = _stamp(node)
+            if provenance is not None:
+                metadata[str(path)] = provenance
+            blob = hashlib.new(algorithm, f"blob {node.st_size}\0".encode())
+            if directory:
+                mode = "directory"
+                with os.scandir(fd) as children:
+                    for child in children:
+                        rel = f"{prefix}/{child.name}" if prefix else child.name
+                        walk(path / child.name, fd, child.name, mount, manifest, checkout=checkout, prefix=rel)
+            else:
+                mode = "100755" if node.st_mode & stat.S_IXUSR else "100644"
+                left = node.st_size
+                while left:
+                    scan.remaining()
+                    chunk = os.read(fd, min(1024 * 1024, left))
+                    if not chunk:
+                        raise GitOpError("Файл изменился во время проверки")
+                    left -= len(chunk)
+                    blob.update(chunk)
+                if os.read(fd, 1):
+                    raise GitOpError("Файл изменился во время проверки")
         manifest[prefix] = (mode, blob.hexdigest())
 
     def tree(root: Path, *, checkout: bool) -> dict:
@@ -1693,7 +1864,7 @@ def _job_removal_snapshot(ctx: Ctx, identity: linked_worktree.Identity) -> tuple
         return tuple(arg for key in commands for arg in ("-c", f"{key}="))
 
     try:
-        files, admin = tree(identity.root, checkout=True), tree(identity.admin, checkout=False)
+        admin = tree(identity.admin, checkout=False)
         index = {}
         for line in names(git("ls-files", "--stage", "-z")):
             header, _, name = line.partition("\t")
@@ -1701,10 +1872,20 @@ def _job_removal_snapshot(ctx: Ctx, identity: linked_worktree.Identity) -> tuple
             if not match or not name or name in index:
                 raise GitOpError("Индекс содержит конфликт или подмодуль; безопасное удаление не подтверждено")
             index[name] = match.groups()
+        def ignored_dirs():
+            raw = git("ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z")
+            untracked = names(git("ls-files", "--others", "--exclude-standard", "-z"))
+            return checkout_generated.roots(raw, index.keys() | set(untracked))
+        if closed:
+            ignored_roots = ignored_dirs()
+        files = tree(identity.root, checkout=True)
+        if closed and ignored_roots != ignored_dirs():
+            raise GitOpError("Список игнорируемых каталогов изменился")
         overrides = filter_overrides(index)
         staged = set(names(git("diff", "--cached", "--name-only", "--no-renames", "--no-ext-diff", "--no-textconv",
                                "-z", identity.head, "--")))
-        ignored = set(names(git("ls-files", "--others", "--ignored", "--exclude-standard", "-z")))
+        ignored = (set(names(git("ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z")))
+                   if closed else set(names(git("ls-files", "--others", "--ignored", "--exclude-standard", "-z"))))
         status = git(*overrides, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none")
         files.pop("")
         files.pop(".git")
@@ -1729,35 +1910,63 @@ def _job_removal_snapshot(ctx: Ctx, identity: linked_worktree.Identity) -> tuple
             elif name in files and name not in index and (files[name][0] != "directory" or name not in parents):
                 kinds.append("ignored" if name in ignored or name + "/" in ignored else "untracked")
             if kinds:
-                losses.append({"path": name, "types": kinds})
+                entry = {"path": name, "types": kinds}
+                if name in grouped:
+                    entry.update(entries=grouped[name][1], bytes=grouped[name][2])
+                losses.append(entry)
         admin_paths = sorted(name for name, (mode, _) in admin.items() if mode != "directory"
                              and name not in {"HEAD", "commondir", "gitdir", "index"})
-        if len(json.dumps([losses, admin_paths], ensure_ascii=True)) > 32_768:
+        if len(json.dumps([losses, admin_paths], ensure_ascii=True)) > 32_768 and not closed:
             raise GitOpError("Список локальных потерь слишком велик, чтобы показать его целиком")
         if any(_stamp(path.lstat()) != stamp for path, stamp in stamps.items()):
             raise GitOpError("Содержимое изменилось во время проверки")
-        snapshot = json.dumps([asdict(identity), ctx.remote, files, admin, index, losses, status,
+        snapshot = json.dumps([asdict(identity), ctx.remote, files, admin, index, losses, status, metadata,
                                [(str(path), stamp) for path, stamp in sorted(stamps.items())]],
                               default=str, ensure_ascii=True, sort_keys=True)
+        if closed and len(json.dumps(losses, ensure_ascii=True)) > 32_768:
+            # Compact only ignored entries in a closed job. The token still covers every path.
+            other = [v for v in losses if v["types"] != ["ignored"]]
+            if len(json.dumps(other, ensure_ascii=True)) > 32_768:
+                raise GitOpError("Слишком много незаписанных изменений. Сохраните их до уборки.")
+            if len(other) < len(losses):
+                other.append({"types": ["ignored"], "path": "Все игнорируемые файлы и каталоги этой копии",
+                              "entries": sum(v.get("entries", 1) for v in losses if v["types"] == ["ignored"]),
+                              "groups": len(losses) - len(other)})
+            losses = other
         return hashlib.sha256(snapshot.encode("ascii")).hexdigest(), losses, admin_paths, bool(status and losses)
-    except (OSError, Keep) as exc:
+    except Keep as exc:
+        raise GitOpError(str(exc)) from exc
+    except OSError as exc:
         raise GitOpError("Не удалось безопасно прочитать содержимое рабочей копии") from exc
 
 
+def _check_idle(identity: linked_worktree.Identity, *, retired_host="") -> None:
+    from . import jobremoval
+
+    try:
+        if retired_host:
+            jobremoval._assert_idle(identity.root, identity.admin, retired_host=retired_host)
+        else:
+            jobremoval._assert_idle(identity.root, identity.admin)
+    except jobremoval.Keep as exc:
+        raise GitOpError(str(exc)) from exc
+
+
 def _remove_job_worktree(store: "Store", path: str, job_id: int, resource_id: int, preview_token: str,
-                         user_approved: bool, runner: Runner, notify: Optional[Notify]) -> dict:
+                         user_approved: bool, runner: Runner, notify: Optional[Notify], check_paths=None) -> dict:
     from . import jobspace
 
     try:
         root = resource_paths.canonical(path)
         target = store.job_worktree_removal_target(job_id, resource_id, path)
+        job_access.require_worktree_removal(store, job_id)
         meta = target.resource["meta"]
         repo = resource_paths.canonical(meta["repo"])
         jobs_dir = jobspace.jobs_dir(store, store.workspace_id)
         job = store.get_job(job_id)
         if (job is None or job.uid != target.uid or jobs_dir is None
-                or root != jobs_dir.resolve(strict=True) / jobspace.worktree_name(repo, job)
-                or any(a.casefold() == ".openclaw" and b.casefold() == "worktrees"
+                or root != jobs_dir.resolve(strict=True) / jobspace.worktree_name(repo, job, meta)
+                or any(a.startswith(".") and b.casefold() == "worktrees"
                        for a, b in zip(root.parts, root.parts[1:]))):
             raise GitOpError("Путь не принадлежит штатной копии этой работы Jwu")
 
@@ -1776,10 +1985,25 @@ def _remove_job_worktree(store: "Store", path: str, job_id: int, resource_id: in
         if (ctx.root, ctx.branch, ctx.head) != (path, identity.branch, identity.head):
             raise GitOpError("Рабочая копия изменилась — нужно новое превью")
         ctx.job_id, ctx.where = job_id, "job"
-        digest, losses, admin_paths, needs_force = _job_removal_snapshot(ctx, identity)
-        token = hashlib.sha256(json.dumps(["job-worktree-remove-v1", asdict(target), digest], sort_keys=True,
+        def verify_idle():
+            if job.status == "done":
+                from . import compose_purge, jobcleanup
+                for res in store.job_resources(job_id, include_removed=True):
+                    if (res["kind"] == "compose" and res["removed_at"] and res["ref"] == jobspace.compose_project(job.uid)
+                            and res["meta"].get("relation") == "owned" and compose_purge.has_manifest(store, job_id, res["id"])):
+                        try:
+                            if compose_purge.verify_absent(store, job, dict(res, removed_at=""), jobcleanup._run):
+                                return _check_idle(identity, retired_host=res["meta"]["docker"][0])
+                        except jobcleanup._Keep as exc:
+                            raise GitOpError(str(exc)) from exc
+            _check_idle(identity)
+        digest, losses, admin_paths, needs_force = _job_removal_snapshot(ctx, identity, closed=job.status == "done")
+        verify_idle()
+        policy = gp.decide(ctx.policy, "worktree", remote=ctx.remote, branch=ctx.branch, where=ctx.where,
+                           server=ctx.server)
+        token = hashlib.sha256(json.dumps(["job-worktree-remove-v3", asdict(target), digest,
+                                           ctx.remote, ctx.server, policy.level, policy.rule], sort_keys=True,
                                            ensure_ascii=True).encode("ascii")).hexdigest()
-        policy = gp.decide(ctx.policy, "worktree", remote=ctx.remote, branch=ctx.branch, where=ctx.where)
         preview = {"job_id": job_id, "resource_id": resource_id, "path": path, "branch": identity.branch,
                    "head": identity.head, "local_losses": losses, "git_admin_paths": admin_paths,
                    "preview_token": token, "policy": policy.level,
@@ -1790,7 +2014,8 @@ def _remove_job_worktree(store: "Store", path: str, job_id: int, resource_id: in
 
         def check_policy(approved: bool) -> None:
             try:
-                gate(ctx, "worktree", user_approved=approved, detail=detail, record_block=False)
+                gate(ctx, "worktree", user_approved=approved, detail=detail, record_block=False,
+                     removing_job_worktree=True)
             except Blocked as exc:
                 exc.extra.update(preview)
                 if exc.level == "ask":
@@ -1809,18 +2034,29 @@ def _remove_job_worktree(store: "Store", path: str, job_id: int, resource_id: in
             return {"ok": True, "preview_only": True, "confirmation_required": True, **preview}
 
         check_policy(True)
+        ctx.require_write(removing_job_worktree=True)
         attempt = store.reserve_worktree_removal(root, repo, identity.admin, identity.branch, identity.head, job=target)
-    except (JobWorktreeConflict, linked_worktree.WorktreeIdentityError, OSError, resource_paths.PathConflict) as exc:
+    except (JobWorktreeConflict, linked_worktree.WorktreeIdentityError, OSError,
+            resource_paths.PathConflict, ValueError) as exc:
         raise GitOpError(str(exc)) from exc
     except sqlite3.Error as exc:
         raise GitOpError("Не удалось проверить реестр рабочих копий; Git не запускался для удаления") from exc
 
     def unchanged() -> None:
+        fresh = gp.load(store)
         if (gp.repo_of(path, runner).get("remote") != ctx.remote
-                or gp.decide(gp.load(store), "worktree", remote=ctx.remote, branch=ctx.branch, where=ctx.where) != policy
-                or identify() != identity or _job_removal_snapshot(ctx, identity)[0] != digest or identify() != identity):
+                or _policy_server(fresh, runner, path, ctx.remote) != ctx.server
+                or gp.decide(fresh, "worktree", remote=ctx.remote, branch=ctx.branch, where=ctx.where,
+                             server=ctx.server) != policy
+                or identify() != identity or _job_removal_snapshot(ctx, identity, closed=job.status == "done")[0] != digest
+                or identify() != identity):
             raise GitOpError("Состояние копии или политика изменились после превью")
+        verify_idle()
+        if check_paths:
+            check_paths([root, identity.admin])
         store.check_worktree_removal(root, attempt, job=target)
+        # The reservation itself blocks normal path lookup; the target was checked above.
+        job_access.require_worktree_removal(store, job_id)
 
     errors = (GitOpError, OSError, ValueError, sqlite3.Error, subprocess.SubprocessError)
     try:
@@ -1833,11 +2069,11 @@ def _remove_job_worktree(store: "Store", path: str, job_id: int, resource_id: in
         raise GitOpError(f"Удаление не начиналось: {exc}") from exc
 
     try:
-        force = ("--force",) if needs_force else ()
         # The path reservation serializes Jwu, not editors or Git run outside Jwu.
         # No lazy fetch; a timeout or an unverified completion retains the reservation.
         remove = _RebindScan(timeout=60).run if runner is _run else runner
-        code, _ = remove(["git", "-C", str(repo), *_JOB_REMOVAL_GIT, "worktree", "remove", *force, "--", path])
+        code = linked_worktree.remove_registered(remove, repo, root, identity.admin, identity.nodes[1],
+                                                identity.branch, identity.head, force=needs_force)
         if code:
             if code < 0 or code == 124:
                 raise GitOpError("Git был прерван или не подтвердил завершение")
@@ -1845,10 +2081,6 @@ def _remove_job_worktree(store: "Store", path: str, job_id: int, resource_id: in
             unchanged()
             store.finish_worktree_removal(root, attempt)
         else:
-            _verify_worktree_removed(ctx, identity)
-            main = replace(ctx, root=str(repo))
-            if main.git("rev-parse", "--verify", f"refs/heads/{identity.branch}") != identity.head:
-                raise GitOpError("Не удалось подтвердить сохранение ветки")
             store.finish_worktree_removal(root, attempt, removed_job=target)
     except errors as exc:
         raise _job_removal_uncertain(root, attempt) from exc
@@ -1868,23 +2100,6 @@ def _removal_uncertain(path: Path, attempt: str, exc: Exception) -> GitOpError:
                       "Не повторяйте удаление или prune; сверьте путь, запись Git и бэкап вручную.")
 
 
-def _verify_worktree_removed(ctx: Ctx, identity: linked_worktree.Identity) -> None:
-    # Success needs independent proof: Git may have partly removed the tree, or the path
-    # may have been replaced. lstat also sees a dangling symlink at the old path.
-    for path in (identity.root, identity.admin):
-        try:
-            path.lstat()
-        except FileNotFoundError:
-            continue
-        raise GitOpError(f"После удаления остался путь {path}")
-    common = linked_worktree.common_dir(ctx.runner, identity.main)
-    st = common.lstat()
-    rows = linked_worktree.entries(ctx.runner, identity.main)
-    if (common != identity.common or (st.st_dev, st.st_ino) != identity.nodes[1]
-            or rows[0].path != identity.main or any(row.path.resolve() == identity.root for row in rows[1:])):
-        raise GitOpError("Git не подтвердил отсутствие рабочей копии в исходном репозитории")
-
-
 def _worktree_prune(rows: list[linked_worktree.Entry]) -> dict:
     # Git cannot compare an approved set of entries and prune only that exact set.
     # A SQLite lock cannot protect it from Git processes outside Jwu either.
@@ -1897,34 +2112,31 @@ def _backup_and_remove(ctx: Ctx, identity: linked_worktree.Identity, lock: Optio
     real, branch = identity.root, identity.branch
 
     # бэкап: всё несохранённое (вместе с неотслеживаемым) одним патчем + ссылка на состояние
-    wt = replace(ctx, path=str(real), root=str(real), branch=branch, head=identity.head, job_id=None)
-    wt.git("add", "-A")
+    wt = replace(ctx, path=str(real), root=str(real), branch=branch, head=identity.head, job_id=None,
+                 removal_attempt=attempt)
+    wt.write("add", "-A")
     patch_text = wt.git("diff", "--cached", "--binary", "HEAD") if wt.head else ""
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     patch = ""
     if patch_text.strip():
-        folder = patch_dir() / (ctx.remote.replace("/", "_") or Path(ctx.root).name)
-        folder.mkdir(parents=True, exist_ok=True)
-        f = folder / f"{stamp}-{real.name}.patch"
-        f.write_text(patch_text + ("" if patch_text.endswith("\n") else "\n"), encoding="utf-8")
-        patch = str(f)
-    state = wt.git("stash", "create", f"jwu backup before worktree {real.name}").strip() or wt.head
+        patch = _save_patch(wt, stamp, patch_text)
+    state = wt.write("stash", "create", f"jwu backup before worktree {real.name}").strip() or wt.head
     ref = ""
     if state:
         ref = f"{BACKUP_PREFIX}{stamp}-worktree-{real.name}"
         if not ctx.ok("check-ref-format", ref):
             # Git can list a checkout with spaces and other characters illegal in refs.
             ref = f"{BACKUP_PREFIX}{stamp}-worktree-path-{hashlib.sha256(os.fsencode(real)).hexdigest()}"
-        ctx.git("update-ref", ref, state)
+        ctx.write("update-ref", ref, state)
     _prune_backups(ctx)
-    _prune_patches(ctx.policy.backup_days)
 
     if linked_worktree.identify(ctx.runner, real, source=identity.main, detached=True) != identity:
         raise GitOpError("Рабочая копия изменилась во время подготовки бэкапа — удаление не выполнено")
+    _check_idle(identity)
     ctx.store.check_worktree_removal(real, attempt)
     if lock is not None:
-        ctx.git("worktree", "unlock", str(real))
-    ctx.git("worktree", "remove", "--force", str(real))
+        ctx.write("worktree", "unlock", str(real))
+    ctx.write("worktree", "remove", "--force", str(real))
     files = len([ln for ln in patch_text.splitlines() if ln.startswith("diff --git")])
     result = {"ok": True, "removed": str(real), "branch": branch, "branch_deleted": False,
               "backup": {"ref": ref, "patch": patch, "files": files, "keep_days": ctx.policy.backup_days,

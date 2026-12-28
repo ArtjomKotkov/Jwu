@@ -40,6 +40,10 @@ def _commit(path, name):
     git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-m", name, cwd=path)
 
 
+def expected(plan):
+    return {key: plan[key] for key in ("expected_head", "expected_remote_sha", "expected_destination")}
+
+
 def test_push_new_branch_then_nothing(env, monkeypatch):
     store, job, repo, remote = env
     monkeypatch.setattr(jobspace, "require_space", lambda *a, **k: None)
@@ -50,14 +54,14 @@ def test_push_new_branch_then_nothing(env, monkeypatch):
     plan = jobspace.push_worktree(store, job, dry_run=True)
     assert plan["new_branch"] and len(plan["commits"]) == 1 and not plan["pushed"]
     with pytest.raises(gitops.Blocked) as e:             # push по умолчанию — ask
-        jobspace.push_worktree(store, job)
+        jobspace.push_worktree(store, job, **expected(plan))
     assert str(e.value) == e.value.reason and str(e.value)   # не пустая ошибка, если отказ всплывёт
-    res = jobspace.push_worktree(store, job, user_approved=True)
+    res = jobspace.push_worktree(store, job, user_approved=True, **expected(plan))
     assert res["pushed"] and "APP-1-fix" in git("branch", "--list", "APP-1-fix", cwd=remote)
     from jwu.core import todo
 
     assert any(d["kind"] == "branch" and d["branch"] == "APP-1-fix" for d in todo.dirty(store))   # доска дотянет PR
-    assert jobspace.push_worktree(store, job, user_approved=True)["commits"] == []
+    assert jobspace.push_worktree(store, job, dry_run=True)["commits"] == []
     (wt / "c.txt").write_text("dirty")
     with pytest.raises(jobspace.JobSpaceError, match="незакоммиченное"):
         jobspace.push_worktree(store, job, user_approved=True)
@@ -70,20 +74,22 @@ def test_refuses_protected_and_diverged(env, monkeypatch, tmp_path):
     tree = jobspace.add_worktree(store, job, str(repo), branch="APP-1-fix", base="develop", user_approved=True)
     wt = Path(tree["ref"])
     _commit(wt, "b.txt")
-    jobspace.push_worktree(store, job, user_approved=True)
+    plan = jobspace.push_worktree(store, job, dry_run=True)
+    jobspace.push_worktree(store, job, user_approved=True, **expected(plan))
     other = tmp_path / "other"
     git("clone", "-b", "APP-1-fix", str(remote), str(other), cwd=tmp_path)
     _commit(other, "x.txt")
     git("push", "origin", "APP-1-fix", cwd=other)
     _commit(wt, "y.txt")
     with pytest.raises(jobspace.JobSpaceError, match="разошлась"):
-        jobspace.push_worktree(store, job, user_approved=True)
+        jobspace.push_worktree(store, job, dry_run=True)
     git("pull", "--no-rebase", "-q", "origin", "APP-1-fix", cwd=wt)
     pol = gitpolicy.ensure(store)
     pol.rules.insert(0, gitpolicy.Rule(name="наши", key=["APP"], ops={"push": "deny"}))
     gitpolicy.save(store, pol)
+    plan = jobspace.push_worktree(store, job, dry_run=True)
     with pytest.raises(gitops.Blocked) as e:
-        jobspace.push_worktree(store, job, user_approved=True)
+        jobspace.push_worktree(store, job, user_approved=True, **expected(plan))
     assert e.value.level == "deny" and "наши" in e.value.rule
 
 
@@ -115,13 +121,14 @@ def test_mcp_job_push_returns_refusal_not_empty_error(env, monkeypatch):
     monkeypatch.setattr(mcp_server, "_store_only", lambda ws=None: store)
     monkeypatch.setattr(mcp_server, "_stamp", lambda res, ws: res)
     monkeypatch.setattr(mcp_server, "_resolve", lambda ws=None: None)
-    res = asyncio.run(mcp_server.jwu_git_push(job_id=job.id))
+    plan = asyncio.run(mcp_server.jwu_git_push(job_id=job.id, dry_run=True))
+    res = asyncio.run(mcp_server.jwu_git_push(job_id=job.id, **expected(plan)))
     assert res["ok"] is False and res["blocked"] == "ask" and res["reason"]
     plan = asyncio.run(mcp_server.jwu_git_push(job_id=job.id, dry_run=True))
     assert plan["branch"] == "APP-1-mcp" and len(plan["commits"]) == 1 and not plan["pushed"]
-    assert asyncio.run(mcp_server.jwu_git_push(job_id=job.id, user_approved=True))["pushed"]
-    # старое имя — тонкий алиас: тот же ответ
-    res = asyncio.run(mcp_server.jwu_job_push(job.id, dry_run=True))
+    assert asyncio.run(mcp_server.jwu_git_push(job_id=job.id, user_approved=True, **expected(plan)))["pushed"]
+    assert not hasattr(mcp_server, "jwu_job_push")
+    res = asyncio.run(mcp_server.jwu_git_push(job_id=job.id, dry_run=True))
     assert res["branch"] == "APP-1-mcp" and res["commits"] == []
     with pytest.raises(ValueError, match="не найдена"):
         asyncio.run(mcp_server.jwu_git_push(job_id=99999))

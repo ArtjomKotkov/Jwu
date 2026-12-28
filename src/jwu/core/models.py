@@ -221,6 +221,8 @@ class Issue(BaseModel):
     resolution: str = ""
     description: str = ""
     comments: list[Comment] = Field(default_factory=list)
+    # Не меняем форму существующих снимков и полных карточек при успешном чтении.
+    comments_incomplete: dict | None = Field(default=None, exclude=True)
     attachments: list[Attachment] = Field(default_factory=list)
     links: list[IssueLink] = Field(default_factory=list)
     # Метки GitHub (у Jira роль меток играет status) — по ним в Issues и понимают,
@@ -236,6 +238,15 @@ class Issue(BaseModel):
     # затирал реально известные PR и не плодил фантомные new_pr на следующем синке.
     dev_ok: bool = True
 
+    def task_payload(self) -> dict:
+        data = self.model_dump()
+        if self.comments_incomplete is not None:
+            data["comments_incomplete"] = self.comments_incomplete
+        return data
+
+    def brief(self) -> dict:
+        return self.model_dump(include={"key", "summary", "status", "assignee", "priority", "updated"})
+
     @classmethod
     def from_jira(cls, raw: dict) -> "Issue":
         f = raw.get("fields", {}) or {}
@@ -249,6 +260,15 @@ class Issue(BaseModel):
             Comment.from_jira(c)
             for c in _get(f, "comment", "comments", default=[]) or []
         ]
+        # В поиске Jira иногда возвращает только часть обсуждения. Фильтр
+        # mentions должен запросить карточку даже при непустом первом блоке.
+        embedded = f.get("comment") or {}
+        incomplete = None
+        if isinstance(embedded, dict) and ("startAt" in embedded or "total" in embedded or "maxResults" in embedded):
+            total = embedded.get("total")
+            if embedded.get("startAt", 0) != 0 or total != len(comments):
+                incomplete = {"total": total, "received": len(comments),
+                              "next": 0 if embedded.get("startAt") else len(comments)}
         attachments = [Attachment.from_jira(a) for a in f.get("attachment", []) or []]
         description = f.get("description", "") or ""
         link_inline_images(description, comments, attachments)
@@ -265,6 +285,7 @@ class Issue(BaseModel):
             description=description,
             description_images=inline_image_refs(description),
             comments=comments,
+            comments_incomplete=incomplete,
             attachments=attachments,
             links=links,
         )
@@ -595,6 +616,16 @@ class PRComment(BaseModel):
     attachments: list[PRAttachment] = Field(default_factory=list)
 
 
+class BitbucketPRComment(PRComment):
+    thread_id: str
+    parent_id: Optional[str] = None
+    # Нулевые смещения [start, end) в полученных строках diff активности.
+    context_start: int = 0
+    context_end: int = 0
+    context_total: int = 0
+    context_truncated: bool = False
+
+
 AUTOTEST_STATES = ("not_started", "queued", "running", "passed", "failed", "aborted", "unknown")
 
 
@@ -660,6 +691,8 @@ class PR(BaseModel):
     state: str = ""  # OPEN | MERGED | DECLINED
     author: str = ""
     source_branch: str = ""
+    source_project: str = ""
+    source_repository: str = ""
     target_branch: str = ""
     project: str = ""
     repository: str = ""
@@ -678,6 +711,10 @@ class PR(BaseModel):
     my_review_at: Optional[int] = None   # дата (ms) моего апрува/needs-work, из activities
     # статусы CI-сборок по head-коммиту (build-status API); пусто, если не запрашивались:
     builds: list[BuildStatus] = Field(default_factory=list)
+    ci_unavailable: bool = False
+    queue_unavailable: bool = False
+    queue_checked: bool = False  # Jenkins ответил, в том числе пустой очередью
+    ci_history: dict[str, dict] = Field(default_factory=dict)  # только для отображения
     # Сборок на head-коммите нет, но в очереди CI (Jenkins) стоит сборка этой ветки/PR —
     # «подождать», а не «запустить». Ставится при синке; без CI-доступа — False.
     build_queued: bool = False
@@ -691,6 +728,22 @@ class PR(BaseModel):
     attachments: list[PRAttachment] = Field(default_factory=list)
 
     @computed_field  # type: ignore[prop-decorator]
+    @property
+    def ci_warning(self) -> str:
+        parts = []
+        for source, unavailable, label in (
+            ("ci", self.ci_unavailable, "CI недоступен"),
+            ("queue", self.queue_unavailable, "очередь CI недоступна"),
+        ):
+            if not unavailable:
+                continue
+            old = self.ci_history.get(source)
+            if old:
+                age = _span(old["age_seconds"] * 1000)
+                label += f" (ранее: {old['summary']}, {age} назад)"
+            parts.append(label)
+        return " · ".join(parts)
+
     @property
     def build_state(self) -> str:
         """Сводный статус сборок PR: FAILED | INPROGRESS | SUCCESSFUL | "" (сборок нет).
@@ -727,6 +780,8 @@ class PR(BaseModel):
             state=raw.get("state", "") or "",
             author=_get(raw, "author", "user", "displayName", default="") or "",
             source_branch=from_ref.get("displayId", "") or "",
+            source_project=_get(from_ref, "repository", "project", "key", default="") or "",
+            source_repository=_get(from_ref, "repository", "slug", default="") or "",
             target_branch=to_ref.get("displayId", "") or "",
             project=_get(repo, "project", "key", default="") or "",
             repository=repo.get("slug", "") or "",
@@ -765,6 +820,8 @@ class PR(BaseModel):
             state=state,
             author=_get(raw, "user", "login", default="") or "",
             source_branch=_get(raw, "head", "ref", default="") or "",
+            source_project=_get(head_repo, "owner", "login", default="") or "",
+            source_repository=head_repo.get("name", "") or "",
             target_branch=_get(raw, "base", "ref", default="") or "",
             project=_get(repo, "owner", "login", default="") or "",
             repository=repo.get("name", "") or "",
@@ -839,6 +896,13 @@ def gh_ms(value: str) -> int:
         return int(datetime.fromisoformat(iso).timestamp() * 1000)
     except ValueError:
         return 0
+
+
+def github_task_from_pr(pr: PR, default_owner: str) -> str:
+    match = re.match(r"^(?:\w+/)?(\d+)[-_]", pr.source_branch or "") or GITHUB_SHORT_REF_RE.search(pr.title or "")
+    if not match or not pr.repository:
+        return ""
+    return github_key(pr.repository, match.group(1), owner=pr.project, default_owner=default_owner)
 
 
 def github_key(repo: str, number: int | str, *, owner: str = "", default_owner: str = "") -> str:
@@ -1086,9 +1150,10 @@ class Mention(BaseModel):
 
 
 # Типы записей работы (jwu job add --kind) — единый источник для CLI-валидации и рендера.
+JOB_STATUSES = ("active", "done", "paused", "cancelled")
 JOB_RECORD_KINDS = [
     "phase", "note", "decision", "remark", "constraint", "warning",
-    "bug", "bug-resolved", "test-pass", "test-fail", "todo", "review", "summary", "brief",
+    "bug", "bug-resolved", "test-pass", "test-fail", "todo", "blocker", "next", "review", "summary", "brief",
 ]
 
 # kind -> (бейдж, цвет rich) для выделения в выводе (CLI + TUI).
@@ -1102,20 +1167,32 @@ JOB_RECORD_BADGES: dict[str, tuple[str, str]] = {
     "test-pass":    ("🧪 ТЕСТЫ OK", "green"),
     "test-fail":    ("🧪 ТЕСТЫ УПАЛИ", "red"),
     "todo":         ("📌 TODO", "magenta"),
+    "blocker":      ("⛔ БЛОКЕР", "red"),
+    "next":         ("➡ ДАЛЬШЕ", "cyan"),
     "review":       ("🔍 РЕВЬЮ", "blue"),
     "summary":      ("📝 ИТОГ", "green"),
     "brief":        ("📋 ЗАДАНИЕ", "blue"),   # задание воркеру от оркестратора — целиком
 }
 
 
+def validate_suite_id(value: str) -> str:
+    if not isinstance(value, str) or (value and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", value)):
+        raise ValueError("suite_id: до 64 латинских букв, цифр, точек, дефисов или _, начало с буквы или цифры")
+    return value
+
+
 class JobRecord(BaseModel):
     id: int = 0
     job_id: int = 0
+    event_id: str = ""
+    resolves_id: int | None = None
+    supersedes_id: int | None = None
     # phase | note | remark | constraint (запрет) | warning | bug | bug-resolved | …
     # summary — одна строка простыми словами «что сделал» (для сводки дня и трекинга времени)
     kind: str = "note"
     text: str = ""
     status: Optional[str] = None  # опц.: для phase напр. pending | done
+    suite_id: str = ""
     ts: str = ""
     # Где стоял HEAD, когда запись делалась (читается из .git, в git не пишется ничего):
     # по последней записи другая сессия знает, с какой ветки и коммита продолжать.
@@ -1136,6 +1213,9 @@ class Job(BaseModel):
     title: str = ""
     status: str = "active"      # active | done | paused
     lifecycle_token: str = ""   # opaque version of this job's observed status
+    assigned_session: str = Field(default="", exclude=True)
+    assigned_key: str = Field(default="", exclude=True)
+    closing_session: str = Field(default="", exclude=True)
     created_at: str = ""
     updated_at: str = ""
     # Локальная фича как якорь работы (воркспейс без Jira). Взаимоисключимо с task_key.
@@ -1143,6 +1223,16 @@ class Job(BaseModel):
     feature_key: str = ""       # денормализация для рендера (JOIN при чтении)
     records: list[JobRecord] = Field(default_factory=list)
     prs: list[JobPRLink] = Field(default_factory=list)
+
+    @computed_field
+    @property
+    def assignment(self) -> str:
+        """Состояние назначения без идентификатора чата или названия объекта."""
+        if not self.assigned_key:
+            return "manual"
+        if self.status == "done":
+            return "closed"
+        return "assigned" if self.assigned_session else "unassigned"
 
     @computed_field  # type: ignore[prop-decorator]
     @property
@@ -1153,7 +1243,7 @@ class Job(BaseModel):
 
 def job_brief(job: "Job") -> dict:
     """Работа без журнала: кто, что, когда и последняя запись — для списков. Журнал целиком —
-    ``jwu_job_handoff`` (или ``jwu_jobs(full=True)``)."""
+    ``jwu_jobs(job_id=номер, full=True)``."""
     last = job.records[-1] if job.records else None
     summary = next((r for r in reversed(job.records) if r.kind == "summary"), None)
     data = job.model_dump(exclude={"records"})
@@ -1196,8 +1286,12 @@ def job_description_text(job: "Job") -> str:
     if prs:
         lines.append(f"PR: {prs}")
 
+    from .job_summary import visible_records
+
+    visible = visible_records(job.records)
     for title, kinds in _JOB_TEXT_SECTIONS:
-        records = [r for r in job.records if r.kind in kinds]
+        source = job.records if "bug" in kinds else visible
+        records = [r for r in source if r.kind in kinds]
         if not records:
             continue
         lines.extend(["", f"h3. {title}"])

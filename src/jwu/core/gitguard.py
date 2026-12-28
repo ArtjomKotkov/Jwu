@@ -1,4 +1,4 @@
-"""Хук Claude Code ``PreToolUse`` на Bash: пишущий git — только через ``jwu_git_*``.
+"""Хук Claude Code ``PreToolUse`` на Bash: команды Git через ``jwu_git``.
 
 Deny-маски Claude Code (``Bash(git push:*)``) обходятся ``git -C x push``, ``cd x && git push``,
 ``env … git push``, ``sh -c "git push"``. Поэтому команда разбирается целиком: цепочки
@@ -33,14 +33,12 @@ from typing import Optional
 HOOK_COMMAND = "jwu-git-guard"
 HOOK_MATCHER = "Bash"
 
-# Подкоманды git, которые ничего не пишут (или пишут только служебное — fetch обновляет
-# origin/*, но не трогает ветки и дерево). Для части — только «читающие» формы, см. _READ_FORMS.
+# Подкоманды Git без изменения индекса, истории или служебных ссылок.
 READ_SUBCOMMANDS = {
     "status", "diff", "log", "show", "blame", "annotate", "rev-parse", "rev-list", "ls-files", "ls-tree",
-    "ls-remote", "cat-file", "describe", "shortlog", "grep", "fetch", "merge-base", "name-rev",
+    "ls-remote", "cat-file", "describe", "shortlog", "grep", "merge-base", "name-rev",
     "for-each-ref", "show-ref", "help", "version", "var", "check-ignore", "check-attr", "count-objects",
-    "whatchanged", "range-diff", "cherry", "difftool", "show-branch", "verify-commit", "verify-tag",
-    "fsck", "clone", "init", "archive", "--version", "--help",
+    "whatchanged", "range-diff", "cherry", "show-branch", "verify-commit", "verify-tag", "--version", "--help",
 }
 _BRANCH_READ_FLAGS = {"-a", "-r", "--all", "--remotes", "-v", "-vv", "--verbose", "--list", "-l",
                       "--show-current", "--no-color", "--color", "--column", "--no-column", "-i", "--ignore-case"}
@@ -62,9 +60,9 @@ def _branch_read(a: list[str]) -> bool:
 # «Читающие» формы подкоманд, которые умеют и писать.
 _READ_FORMS = {
     "branch": _branch_read,
-    "remote": lambda a: not a or a[0] in ("-v", "--verbose", "show", "get-url"),
-    "config": lambda a: any(x in ("--get", "--get-all", "--get-regexp", "--list", "-l", "--get-urlmatch")
-                            for x in a) or len([x for x in a if not x.startswith("-")]) == 1,
+    "remote": lambda a: not a or a in (["-v"], ["--verbose"]) or a[0] == "get-url",
+    "config": lambda a: a in (["-l"], ["--list"]) or (len(a) == 2 and a[0] in ("--get", "--get-all",
+                         "--get-regexp") and not a[1].startswith("-")),
     "stash": lambda a: bool(a) and a[0] in ("list", "show"),
     "tag": lambda a: not a or a[0] in ("-l", "--list", "-v", "--verify") or a[0].startswith(
         ("--contains", "--points-at", "--sort", "--format", "--list", "--merged", "--no-merged")),
@@ -72,7 +70,8 @@ _READ_FORMS = {
     "reflog": lambda a: not a or a[0] == "show",
     "notes": lambda a: not a or a[0] in ("list", "show"),
     "submodule": lambda a: bool(a) and a[0] in ("status", "summary"),
-    "symbolic-ref": lambda a: len([x for x in a if not x.startswith("-")]) <= 1,
+    "symbolic-ref": lambda a: (len([x for x in a if not x.startswith("-")]) == 1
+                               and all(not x.startswith("-") or x in {"-q", "--quiet", "--short"} for x in a)),
     "sparse-checkout": lambda a: bool(a) and a[0] == "list",
     "bisect": lambda a: bool(a) and a[0] in ("log", "visualize", "view"),
     "lfs": lambda a: bool(a) and a[0] in ("ls-files", "status", "env", "version"),
@@ -250,14 +249,50 @@ def parse_git(argv: list[str], cwd: str) -> Optional[dict]:
     return {"dir": d, "sub": argv[i], "args": argv[i + 1:]}
 
 
-# Пишут только файлы и индекс, как обычная правка, — ни коммитов, ни веток, ни истории:
-# например, перенос диффа копии субагента в основную папку (`git apply --index patch`).
-FILE_ONLY_SUBCOMMANDS = {"apply"}
 
 
-def is_read(sub: str, args: list[str]) -> bool:
-    """Пропустить ли подкоманду: чтение или правка только файлов (``apply``)."""
-    if sub in ("", *READ_SUBCOMMANDS, *FILE_ONLY_SUBCOMMANDS):
+_PROXY_READ = {
+    "status", "diff", "log", "show", "blame", "annotate", "rev-parse", "rev-list", "ls-files", "ls-tree",
+    "cat-file", "describe", "shortlog", "merge-base", "name-rev", "for-each-ref", "show-ref", "check-ignore",
+    "check-attr", "count-objects", "cherry", "show-branch", "branch", "worktree", "stash", "tag", "reflog",
+    "remote", "config", "symbolic-ref", "apply", "ls-remote", "grep",
+}
+
+
+def proxy_read(sub: str, args: list[str]) -> bool:
+    """The native proxy admits only built-in inspection forms, without side outputs."""
+    if sub not in _PROXY_READ or not _read_form(sub, args):
+        return False
+    if sub == "tag":
+        return not args or (args[0] in ("-l", "--list") and all(not a.startswith("-") for a in args[1:]))
+    if sub == "worktree":
+        return all(a in {"--porcelain", "-z", "-v", "--verbose", "--expire=now"} for a in args[1:])
+    if sub == "ls-remote":
+        flags = {"--heads", "--branches", "--tags", "--refs", "--symref", "--exit-code", "--quiet",
+                 "--get-url", "-h", "-t", "-q", "--"}
+        return all(a in flags or not a.startswith("-") for a in args) and next(
+            (a for a in args if a not in flags), "") == "origin"
+    if sub == "grep" and any(a.startswith("-") and not a.startswith("--") and "O" in a for a in args):
+        return False
+    # Git accepts unambiguous abbreviations of long options. Restrict the
+    # option name, including the --name=value spelling, before passing it on.
+    forbidden = ("--output", "--ext-diff", "--textconv", "--filters", "--exec", "--use-mailmap",
+                 "--recurse-submodules", "--show-signature", "--open-files-in-pager", "--batch-command",
+                 "--config-env", "--pathspec-from-file", "--disk-usage", "--progress")
+    for arg in args:
+        if arg.startswith("--") and arg != "--":
+            name = arg.split("=", 1)[0]
+            if any(option.startswith(name) for option in forbidden):
+                return False
+    return True
+
+
+def _read_form(sub: str, args: list[str]) -> bool:
+    """A patch may be inspected, but applying it requires write authority."""
+    if sub == "apply":
+        return "--check" in args[:args.index("--") if "--" in args else len(args)] and all(
+            arg in {"--check", "--", "-R", "--reverse"} or not arg.startswith("-") for arg in args)
+    if sub in ("", *READ_SUBCOMMANDS):
         return True
     form = _READ_FORMS.get(sub)
     try:
@@ -266,19 +301,8 @@ def is_read(sub: str, args: list[str]) -> bool:
         return False
 
 
-# Подсказка, чем заменить пишущую подкоманду.
-_INSTEAD = {
-    "commit": "jwu_git_commit", "add": "jwu_git_commit (files=…)", "push": "jwu_git_push (ветка работы — job_id=…)",
-    "checkout": "jwu_git_switch (ветка) или jwu_git_discard (файлы)", "switch": "jwu_git_switch",
-    "merge": "jwu_git_sync", "rebase": "jwu_git_sync (mode=rebase) / jwu_git_squash / jwu_git_history",
-    "pull": "jwu_git_sync", "reset": "jwu_git_history (reset) или jwu_git_discard", "restore": "jwu_git_discard",
-    "clean": "jwu_git_discard (untracked=True)", "stash": "jwu_git_stash", "branch": "jwu_git_switch / "
-    "jwu_git_branch_delete", "tag": "jwu_git_tag", "cherry-pick": "попроси пользователя",
-    "revert": "попроси пользователя", "am": "попроси пользователя",
-    "worktree": "jwu_job_worktree — создать копию для работы; jwu_git_worktree_remove(path=<копия>) "
-                "— убрать допустимую копию с бэкапом, без удаления ветки; корень репо — только отчёт. "
-                "Копии субагентов harness создаёт сам",
-}
+def is_read(sub: str, args: list[str]) -> bool:
+    return proxy_read(sub, args) if sub in _PROXY_READ else _read_form(sub, args)
 
 
 def _jwu_verdict(argv: list[str]) -> Optional[Verdict]:
@@ -297,7 +321,9 @@ def _jwu_verdict(argv: list[str]) -> Optional[Verdict]:
     if words[:2] == ["ssh", "grant"] or (words[:2] == ["ssh", "policy"] and len(words) > 3):
         return Verdict(False, "Политику SSH и допуски меняет только пользователь в своём терминале.")
     if words[:2] == ["job", "push"]:
-        return Verdict(False, "Пуш работы — через MCP jwu_git_push(job_id=…) (под политикой и с вопросом), не через CLI.")
+        return Verdict(False, "После согласования используйте jwu_git push из проверенной копии работы.")
+    if words[:2] in (["job", "transfer"], ["job", "copy-changes"]):
+        return Verdict(False, "Передачу и перенос выполняет владелец в отдельном терминале.")
     if words[:2] == ["workspace", "setting"] and len(words) > 2 and words[2].startswith(("git.", "push.")):
         return Verdict(False, "Настройки git воркспейса меняет только пользователь.")
     return Verdict(True)
@@ -348,10 +374,12 @@ def check(command: str, cwd: str, store=None, db_paths: Optional[list[str]] = No
         on, remote = _guarded(store, g["dir"])
         if not on:
             continue
-        instead = _INSTEAD.get(g["sub"], "подходящий jwu_git_*, или попроси пользователя")
+        instead = {"worktree": "jwu_job_worktree для создания, jwu_git_worktree_remove для удаления по превью",
+                   "push": "jwu_git_push по превью", "commit": "jwu_git_commit", "add": "jwu_git_commit с files",
+                   "switch": "jwu_git_switch", "clean": "jwu_git_discard", "restore": "jwu_git_discard",
+                   "reset": "jwu_git_history"}.get(g["sub"], "специальную операцию Jwu после проверки цели и потерь")
         return Verdict(False, f"git {g['sub']} напрямую запрещён политикой jwu"
-                              f"{' для ' + remote if remote else ''}: пишущий git — только через MCP jwu "
-                              f"(здесь — {instead}). Чтение (status/diff/log/show…) — можно. "
+                              f"{' для ' + remote if remote else ''}: используй {instead}. "
                               f"Политику смотри jwu_git_policy; менять её может только пользователь.")
     return Verdict(True)
 
@@ -393,7 +421,7 @@ def main() -> None:
         if v.allow and any(parse_git(a, cwd) and not is_read(parse_git(a, cwd)["sub"], parse_git(a, cwd)["args"])
                            for a in segments(command)):
             v = Verdict(False, f"jwu git-guard не смог проверить политику ({exc}) — пишущий git только через "
-                               f"jwu_git_*, или попроси пользователя.")
+                               f"jwu_git, или попроси пользователя.")
     _respond(v)
 
 
@@ -413,11 +441,7 @@ def _is_ours(cmd: str) -> bool:
     return Path(str(cmd).split()[0] if cmd else "").name == HOOK_COMMAND
 
 
-def install(path: Optional[Path] = None, command: Optional[str] = None) -> str:
-    from .statusline import _read_settings, _write_settings, settings_path
-
-    path = path or settings_path()
-    data = _read_settings(path)
+def configure_hook(data, command=None):
     hooks = data.setdefault("hooks", {})
     entries = hooks.setdefault("PreToolUse", [])
     for e in entries:
@@ -425,6 +449,14 @@ def install(path: Optional[Path] = None, command: Optional[str] = None) -> str:
     entries[:] = [e for e in entries if e.get("hooks")]
     entries.append({"matcher": HOOK_MATCHER, "hooks": [{"type": "command", "command": command or hook_command(),
                                                        "timeout": 10}]})
+
+
+def install(path: Optional[Path] = None, command: Optional[str] = None) -> str:
+    from .statusline import _read_settings, _write_settings, settings_path
+
+    path = path or settings_path()
+    data = _read_settings(path)
+    configure_hook(data, command)
     _write_settings(path, data)
     return f"хук git-guard → {path}"
 

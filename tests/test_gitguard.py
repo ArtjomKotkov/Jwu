@@ -29,11 +29,10 @@ def env(tmp_path):
 
 @pytest.mark.parametrize("cmd", [
     "git status", "git diff --stat", "git log -5 --oneline", "git show HEAD", "git branch -a",
-    "git branch --show-current", "git branch --list 'PROJ-*'", "git remote -v", "git fetch origin",
+    "git branch --show-current", "git branch --list 'PROJ-*'", "git remote -v",
     "git config --get user.name", "git stash list", "git tag -l", "git worktree list", "git rev-parse HEAD",
     "ls && git status | head", "echo $(git rev-parse --abbrev-ref HEAD)", "git -C . log",
-    "git apply --index /tmp/x.patch", "git -C .claude/worktrees/agent-1 diff --cached --binary HEAD | git apply --index",
-    "git apply --check p.patch", "git apply -R p.patch",
+    "git apply --check p.patch",
 ])
 def test_reads_allowed(env, cmd):
     store, repo, _, db = env
@@ -42,6 +41,8 @@ def test_reads_allowed(env, cmd):
 
 @pytest.mark.parametrize("cmd, sub", [
     ("git push", "push"), ("git commit -m x", "commit"), ("git add .", "add"),
+    ("git fetch origin", "fetch"), ("git init", "init"), ("git config --unset name", "config"),
+    ("git diff --output=file", "diff"), ("git symbolic-ref --delete refs/heads/X", "symbolic-ref"),
     ("cd /x && git push origin develop", "push"), ("git -C . push", "push"),
     ("env GIT_X=1 git push", "push"), ("FOO=1 git commit -am x", "commit"),
     ("sh -c 'git push --force'", "push"), ('bash -lc "git reset --hard"', "reset"),
@@ -49,7 +50,10 @@ def test_reads_allowed(env, cmd):
     ("git -c user.name=x commit -m y", "commit"), ("git branch new-branch", "branch"), ("git branch -D x", "branch"),
     ("git checkout -- a.txt", "checkout"), ("git clean -fdx", "clean"), ("git stash", "stash"),
     ("git tag v1", "tag"), ("git pull", "pull"), ("timeout 30 git push", "push"), ("nohup git push &", "push"),
-    ("git status; git push", "push"), ("git am p.patch", "am"), ("git apply p.patch && git commit -m x", "commit"), ("git status\ngit push", "push"), ("true || git merge x", "merge"),
+    ("git status; git push", "push"), ("git am p.patch", "am"), ("git apply p.patch && git commit -m x", "apply"), ("git status\ngit push", "push"), ("true || git merge x", "merge"),
+    ("git apply --index /tmp/x.patch", "apply"), ("git apply -R p.patch", "apply"),
+    ("git apply --check --apply p.patch", "apply"), ("git apply -- --check", "apply"),
+    ("git -C .claude/worktrees/agent-1 diff --cached --binary HEAD | git apply --index", "apply"),
     ("git config user.name x", "config"), ("git someunknownalias", "someunknownalias"),
 ])
 def test_writes_blocked_in_workspace(env, cmd, sub):

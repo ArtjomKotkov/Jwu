@@ -25,6 +25,8 @@ import dataclasses
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
+from urllib.parse import SplitResult, urlsplit
+from uuid import uuid4
 
 from .bitbucket import BitbucketClient, client_from_config as _bitbucket_client
 from .config import (
@@ -41,7 +43,7 @@ from .config import (
     support_token,
 )
 from .github import GitHubClient
-from .jenkins import JenkinsClient, JenkinsError, parse_build_url
+from .jenkins import JenkinsClient, JenkinsError, QueueRef, parse_build_url
 from . import diffmap, notify
 from . import thresholds as thresholds_mod
 from .jira import JiraClient, build_create_fields, check_create_fields
@@ -51,11 +53,10 @@ from .models import (
     Attachment,
     Autotests,
     DOWNLOADABLE_ATTACH_KINDS,
-    GITHUB_SHORT_REF_RE,
     BuildReport,
     BuildStatus,
     Delta,
-    github_key,
+    github_task_from_pr,
     Issue,
     job_description_text,
     Job,
@@ -70,6 +71,7 @@ from .models import (
     WorkspaceRule,
 )
 from .store import Store
+from . import attachments
 
 # Маркер «ещё не вычисляли» для лениво создаваемых полей сервиса.
 _UNSET = object()
@@ -152,7 +154,8 @@ def _safe_filename(name: str) -> str:
     """Обезвредить имя файла под запись на диск: убрать пути и спецсимволы."""
     name = (name or "").replace("\\", "/").split("/")[-1].strip()
     name = _UNSAFE_NAME_RE.sub("_", name)
-    return name[:120]
+    name = name[:120].encode("utf-8")[:220].decode("utf-8", "ignore")
+    return "" if name in (".", "..") else name
 
 
 # токены секций в sync_runs.views (для last_sync по вкладке)
@@ -173,6 +176,7 @@ class SyncResult:
     # но уведомить о них надо так же, как о конфликте.
     new_mentions: list[Mention] = field(default_factory=list)
     notified: bool = False  # ушло ли уведомление после этого синка
+    failed_sections: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -183,6 +187,7 @@ class PRDetail:
     # Заметки-контекст: по ключу PR и по ключу его задачи (из ветки/заголовка).
     notes: list[Note] = field(default_factory=list)
     task_key: str = ""
+    pages: dict[str, dict] = field(default_factory=dict)
 
 
 # Дельты, которые в кратком режиме не требуют действия: исчезновение из выборки —
@@ -201,6 +206,8 @@ def _marks_pr(fn):
     @functools.wraps(fn)
     def wrapper(self, project, repo, pr_id, *args, **kwargs):
         result = fn(self, project, repo, pr_id, *args, **kwargs)
+        if isinstance(result, dict) and (result.get("dry_run") or result.get("unchanged")):
+            return result
         if self.store is not None:
             try:
                 from . import todo
@@ -464,6 +471,7 @@ def dashboard_from_memory(store: Store, user: str = "") -> DashboardData:
     mine = store.latest_issues("mine")
     prs_mine = store.latest_prs("mine")
     prs_review = store.latest_prs("review")
+    store.attach_ci_history(prs_mine + prs_review)
     note_keys = [i.key for i in mine] + [pr_note_key(p.project, p.repository, p.id)
                                          for p in prs_mine + prs_review]
     status_notes = {k: v for k, v in store.status_notes(note_keys).items() if v}
@@ -493,6 +501,34 @@ def dashboard_from_memory(store: Store, user: str = "") -> DashboardData:
         task_status=task_status,
         task_assignee=task_assignee,
     )
+
+
+def _save_backlog(store: Store, deltas: list[Delta], mentions: list[Mention], route: str) -> dict:
+    """Под job_write. Поколение отличает даже два одинаковых набора событий."""
+    batch = {"id": uuid4().hex, "route": route, "deltas": [d.model_dump(mode="json") for d in deltas],
+             "mentions": [m.model_dump(mode="json") for m in mentions]}
+    store.write_workspace_meta_locked(Service.NOTIFY_BACKLOG_META,
+                                      json.dumps(batch, ensure_ascii=False) if deltas or mentions else "")
+    return batch
+
+
+def _read_backlog(store: Store, route: str) -> tuple[list[Delta], list[Mention]]:
+    """Under job_write, park other routes and resume only this destination's batches."""
+    key = Service.NOTIFY_BACKLOG_META
+    current = store.get_workspace_meta(key)
+    raw = json.loads(current or "{}")
+    if current and (not route or raw.get("route") != route):
+        store.write_workspace_meta_locked(f"{key}:held:{uuid4().hex}", current)
+        store.write_workspace_meta_locked(key, "")
+        raw = {}
+    if route:
+        for full_key, value in store.meta_items(store.workspace_meta_key(f"{key}:held:")).items():
+            held = json.loads(value)
+            if held.get("route") == route:
+                for field in ("deltas", "mentions"):
+                    raw.setdefault(field, []).extend(held.get(field, []))
+                store.conn.execute("DELETE FROM meta WHERE key = ?", (full_key,))
+    return [Delta(**d) for d in raw.get("deltas", [])], [Mention(**m) for m in raw.get("mentions", [])]
 
 
 class Service:
@@ -585,7 +621,8 @@ class Service:
 
     @classmethod
     def for_workspace(
-        cls, workspace: Workspace, cfg: Config | None = None, *, db_path: str | None = None
+        cls, workspace: Workspace, cfg: Config | None = None, *, db_path: str | None = None,
+        read_only: bool = False,
     ) -> "Service":
         """Сервис в контексте воркспейса: клиенты ровно под его провайдера.
 
@@ -598,7 +635,7 @@ class Service:
         from .config import db_path as default_db_path
         from .workspaces import config_for_workspace
 
-        store = Store(db_path or str(default_db_path()), workspace.id)
+        store = Store(db_path or str(default_db_path()), workspace.id, read_only=read_only)
         cfg = cfg or config_for_workspace(store, workspace)
 
         if workspace.provider == "github":
@@ -630,7 +667,8 @@ class Service:
 
     @classmethod
     def builds_for_workspace(
-        cls, workspace: Workspace, cfg: Config | None = None, *, db_path: str | None = None
+        cls, workspace: Workspace, cfg: Config | None = None, *, db_path: str | None = None,
+        read_only: bool = False,
     ) -> "Service":
         """Хостинг + CI в контексте воркспейса, без логина в трекер (см. for_builds).
 
@@ -641,7 +679,7 @@ class Service:
         from .config import db_path as default_db_path
         from .workspaces import config_for_workspace
 
-        store = Store(db_path or str(default_db_path()), workspace.id)
+        store = Store(db_path or str(default_db_path()), workspace.id, read_only=read_only)
         cfg = cfg or config_for_workspace(store, workspace)
         if workspace.provider == "github":
             return cls(cfg, None, cls._github_client(cfg), store, workspace=workspace)
@@ -787,16 +825,29 @@ class Service:
             }))
         return login, display, email
 
-    def tasks(self, view: str = "mine", *, jql: str | None = None) -> list[Issue]:
+    def tasks(self, view: str = "mine", *, jql: str | None = None,
+              offset: int | None = None, limit: int | None = None) -> list[Issue] | dict:
         """Список задач по именованному вью или произвольному запросу провайдера."""
         client = self._require_tasks()
         views = self._views()
+        mentions = view == "mentions" and jql is None
         if jql is None:
             jql = views.get(view)
             if jql is None:
                 raise ValueError(f"Неизвестный вью: {view!r}. Доступны: {', '.join(views)}")
+        if offset is not None or limit is not None:
+            if not isinstance(client, JiraClient):
+                raise ValueError("Страницы поиска доступны только в Jira, для GitHub режим недоступен")
+            page = client.search_page(jql, offset=0 if offset is None else offset,
+                                      limit=50 if limit is None else limit)
+            issues = page["items"]
+            if mentions:
+                page["pagination"] = "candidates"
+                issues = self._filter_mentions(issues)
+            page["items"] = [i.brief() for i in issues]
+            return page
         issues = client.search(jql)
-        if view == "mentions" and jql is views.get("mentions"):
+        if mentions:
             issues = self._filter_mentions(issues)
         return issues
 
@@ -806,23 +857,30 @@ class Service:
         Поиск обоих провайдеров отдаёт задачи, где я «фигурирую», — а упоминание живёт
         в тексте комментария, поэтому последнее слово всегда за локальной проверкой.
         """
+        strict = isinstance(self.tasks_client, JiraClient)
         username = self._resolve_username()
         if not username or self.tasks_client is None:
+            if strict:
+                raise ValueError("Для фильтра mentions нужен логин Jira")
             return issues  # имени нет — не можем уточнить, отдаём как есть
         marker = self._mention_marker(username)
         kept: list[Issue] = []
         for issue in issues:
             # комментов может не быть в списочном ответе — дотягиваем карточку
-            if not issue.comments:
+            if not issue.comments or issue.comments_incomplete:
                 try:
                     issue = self.tasks_client.issue(issue.key, with_dev=False)
                 except Exception:  # noqa: BLE001
+                    if strict:
+                        raise
                     continue
+            if issue.comments_incomplete:
+                raise ValueError(f"{issue.key}: комментарии прочитаны не полностью, повторите поиск mentions")
             if any(marker in (c.body or "") for c in issue.comments):
                 kept.append(issue)
         return kept
 
-    def collect_mentions(self) -> list[Mention]:
+    def collect_mentions(self, *, failures: set[str] | None = None) -> list[Mention]:
         """Найти НОВЫЕ упоминания меня и записать их в память. Возвращает только новые.
 
         Упоминание — событие, а не задача: запись создаётся один раз и дальше живёт сама
@@ -844,6 +902,8 @@ class Service:
             try:
                 full = self.tasks_client.issue(issue.key, with_dev=False)
             except Exception:  # noqa: BLE001 — нет доступа/сеть: разберём в следующий раз
+                if failures is not None:
+                    failures.add("mentions")
                 continue
             for c in full.comments:
                 if marker in (c.body or ""):
@@ -851,6 +911,10 @@ class Service:
                         task_key=full.key, comment_id=c.id, author=c.author,
                         text=c.body or "", created=c.created, summary=full.summary,
                     ))
+            if full.comments_incomplete:
+                if failures is not None:
+                    failures.add("mentions")
+                continue  # не считать версию просмотренной: повторить в следующий синк
             seen_versions.append((full.key, full.updated or issue.updated))
         self.store.set_mention_scans(seen_versions)
         # задача попала в кандидаты по свежему изменению, а комменты в ней — за всю жизнь:
@@ -862,6 +926,20 @@ class Service:
     def issue(self, key: str) -> Issue:
         self._require_tasks()
         return self._client_for_key(key).issue(key, with_dev=True)
+
+    def task_slice(self, key: str, *, brief: bool, comments_offset: int | None = None,
+                   comments_limit: int | None = None) -> dict:
+        self._require_tasks()
+        client = self._client_for_key(key)
+        if not isinstance(client, JiraClient):
+            raise ValueError("Краткая карточка и страницы комментариев недоступны для GitHub")
+        if brief:
+            if comments_offset is not None or comments_limit is not None:
+                raise ValueError("brief и страница комментариев несовместимы")
+            return client.issue_brief(key)
+        page = client.comments_page(key, offset=0 if comments_offset is None else comments_offset,
+                                    limit=10 if comments_limit is None else comments_limit)
+        return {"key": key, **page, "items": [c.model_dump() for c in page["items"]]}
 
     def add_worklog(
         self,
@@ -881,12 +959,14 @@ class Service:
         )
 
     def worklog_chain(self, items: list[dict], *, start: str, day: str, tz: str = "",
-                      dry_run: bool = True) -> dict:
+                      dry_run: bool = True, reconcile_id: str | None = None) -> dict:
         """Ворклоги цепочкой: каждый начинается, где закончился предыдущий.
 
         ``items`` — [{key, time, comment}] по порядку; ``start`` — «10:00»; ``day`` —
         YYYY-MM-DD; ``tz`` — пояс (пусто — настройка контура ``worklog.timezone``).
         ``dry_run`` — только план + сверка с уже затреканным за день (без записи).
+        ``reconcile_id`` — только ручная сверка одного unknown с указанным ID Jira.
+        После отдельного подтверждения dry_run=False обновляет только локальный журнал.
         Запись идёт по порядку и останавливается на первой ошибке: цепочка не должна
         рваться молча. ВНЕШНЯЯ запись — только после подтверждения пользователя.
         """
@@ -900,29 +980,39 @@ class Service:
             raise timechain.ChainError(
                 "Часовой пояс для трекинга не задан — спроси пользователя и сохрани: "
                 "jwu_worklog_timezone(tz=…) / jwu worklog-tz Europe/Moscow")
-        chain = timechain.plan(items, start=start, day=_date.fromisoformat(day), tz_name=tz_name)
+        local_day = _date.fromisoformat(day)
+        zone = timechain.resolve_tz(tz_name)
+        chain = timechain.plan(items, start=start, day=local_day, tz_name=tz_name)
+        if reconcile_id is not None:
+            timechain.checked_id(reconcile_id)
+            if len(chain) != 1:
+                raise timechain.ChainError("Для сверки укажите ровно один пункт")
         keys = list(dict.fromkeys(i.key for i in chain))
+        failed = None
         try:
-            existing = self.my_worklogs_on(list(dict.fromkeys(keys + self.my_worklog_keys_on(day))), day)
-        except Exception:  # noqa: BLE001 — без сверки план всё равно полезен
+            if self.store is None or self.store.conn.in_transaction:
+                raise timechain.ChainError("Недоступен журнал ворклогов")
+            targets = {key: self._client_for_key(key) for key in keys}
+            clients = [self.tasks_client]
+            if support_enabled(self.cfg):
+                clients.append(self._support_client())
+            end_day = chain[-1].finish.astimezone(zone).date()
+            scopes, existing = timechain.read_day(clients, targets, local_day, end_day)
+        except Exception as exc:  # noqa: BLE001 — план доступен, запись запрещена
             existing = {}
+            failed = {"key": chain[0].key, "from": chain[0].start_local,
+                      "error": f"Сверка ворклогов недоступна ({type(exc).__name__}). Проверьте Jira вручную."}
         result = {
             "timezone": tz_name, "day": day,
             "items": [i.as_dict() for i in chain],
             "total": timechain.fmt_duration(sum(i.seconds for i in chain)),
-            "overlaps": timechain.overlaps(chain, existing),
-            "existing_ends_at": timechain.latest_end(existing, tz_name),
-            "written": [], "failed": None,
+            "overlaps": timechain.overlaps(chain, existing, tz=zone),
+            "existing_ends_at": timechain.latest_end(existing, tz_name, day=local_day),
+            "written": [], "failed": failed, "checks": [],
         }
-        if dry_run:
-            return result
-        for item in chain:
-            try:
-                self.add_worklog(item.key, item.time, comment=item.comment or None, started=item.started)
-            except Exception as exc:  # noqa: BLE001
-                result["failed"] = {"key": item.key, "from": item.start_local, "error": str(exc)}
-                break
-            result["written"].append({"key": item.key, "from": item.start_local, "to": item.end_local})
+        if not failed:
+            timechain.record_chain(self.store, chain, scopes, existing, result, self.add_worklog,
+                                   dry_run=dry_run, reconcile_id=reconcile_id)
         return result
 
     def _workspace_repo_roots(self) -> dict[str, str]:
@@ -1007,6 +1097,13 @@ class Service:
             out.append(item)
         return out
 
+    def issue_create_meta(self, project: str, issuetype: str = "") -> dict:
+        self._require_tasks()
+        client = self._client_for_key(project)
+        if not isinstance(client, JiraClient):
+            raise ValueError("Требуется Jira или Support")
+        return client.create_meta(project, issuetype)
+
     def create_issue(
         self,
         project: str,
@@ -1022,7 +1119,9 @@ class Service:
         parent: str | None = None,
         from_job: int | None = None,
         check_duplicates: bool = True,
-        dry_run: bool = False,
+        dry_run: bool = True,
+        custom_fields: dict | None = None,
+        expected_plan: str = "",
     ) -> dict:
         """Создать задачу в трекере, предварительно сверив поля с createmeta проекта.
 
@@ -1046,16 +1145,23 @@ class Service:
             assignee=assignee, labels=labels, components=components,
             fix_versions=fix_versions, parent=parent,
         )
-        check = check_create_fields(client.create_meta(project), fields)
+        check = check_create_fields(self.issue_create_meta(project, issuetype), fields, custom_fields)
         # Отправляем payload, приведённый по createmeta: тип задачи, приоритет,
         # компоненты и версии уходят идентификаторами, а не именами (по имени этот
         # инстанс их может не разрезолвить). Показываем пользователю тот же payload —
         # dry-run обязан совпадать с тем, что реально уедет.
         fields = check["fields"]
+        plan_id = self._preview_id(client.base_url, fields)
+        check["server"] = client.base_url
+        check["plan_id"] = plan_id
+        check["scope"] = "Проверены только сведения createmeta; дополнительные правила сервера возможны"
+        if not dry_run and expected_plan != plan_id:
+            check["ok"] = False
+            check["problems"].append("Нет подтверждённого превью или изменились сервер/поля Jira")
         if dry_run or not check["ok"]:
             # Похожие задачи ищем только на превью: это подсказка человеку до отправки,
             # а на самом создании лишний запрос ни на что не влияет.
-            similar = self.find_similar_issues(project, summary) if check_duplicates else []
+            similar = self.find_similar_issues(project, summary) if dry_run and check_duplicates else []
             return {"ok": False, "dry_run": dry_run, "fields": fields, "check": check,
                     "similar": similar, "issue": {}}
         return {"ok": True, "dry_run": False, "fields": fields, "check": check,
@@ -1093,6 +1199,23 @@ class Service:
             raise ValueError(f"{key} — задача Support, её комментарии видит КЛИЕНТ. Подтверди явно: "
                              f"CLI — --to-client, MCP — client_facing=True.")
 
+    def _own_entry(self, key: str, entry_id: str, *, worklog: bool = False) -> tuple[JiraClient | GitHubClient, dict]:
+        client = self._support_client() if self._key_is_support(key) else self._require_tasks()
+        if client is None:
+            raise ValueError("Нет клиента целевого инстанса Support")
+        entry = client.get_worklog(key, entry_id) if worklog else client.get_comment(key, entry_id)
+        author = entry.get("author") or {}
+        me = client.myself()
+        # Сравниваем идентификаторы одного инстанса; отображаемое имя не уникально.
+        for field in ("accountId", "key", "name"):
+            value = me.get(field)
+            if value and author.get(field):
+                if isinstance(value, str) and value.strip() and author[field] == value:
+                    return client, entry
+                break
+        what = "Ворклог" if worklog else "Комментарий"
+        raise ValueError(f"{what} {entry_id} — не твой или авторство не подтверждено.")
+
     def issue_comment_update(self, key: str, comment_id: str, text: str, *,
                              client_facing: bool = False) -> dict:
         """Поправить СВОЙ комментарий в задаче. Для Support — только с client_facing."""
@@ -1100,18 +1223,14 @@ class Service:
         if not (text or "").strip():
             raise ValueError("Пустой текст — для удаления есть отдельная команда")
         self._ensure_client_ok(key, client_facing)
-        client = self._client_for_key(key)
-        old = client.get_comment(key, comment_id)
-        self._ensure_mine(((old.get("author") or {}).get("name", "") or ""), f"Комментарий {comment_id}")
+        client, old = self._own_entry(key, comment_id)
         client.update_comment(key, comment_id, text)
         return {"key": key, "id": str(comment_id), "before": old.get("body", "") or "", "after": text}
 
     def issue_comment_delete(self, key: str, comment_id: str, *, client_facing: bool = False) -> dict:
         self._require_tasks()
         self._ensure_client_ok(key, client_facing)
-        client = self._client_for_key(key)
-        old = client.get_comment(key, comment_id)
-        self._ensure_mine(((old.get("author") or {}).get("name", "") or ""), f"Комментарий {comment_id}")
+        client, old = self._own_entry(key, comment_id)
         client.delete_comment(key, comment_id)
         return {"key": key, "id": str(comment_id), "deleted": True, "text": old.get("body", "") or ""}
 
@@ -1151,9 +1270,7 @@ class Service:
             time = timechain.fmt_duration(timechain.parse_duration(time))
         if started is not None:
             started = timechain.to_jira_started(started, timechain.get_timezone(self.store, self.store.workspace_id))
-        client = self._client_for_key(key)
-        old = client.get_worklog(key, worklog_id)
-        self._ensure_mine(((old.get("author") or {}).get("name", "") or ""), f"Ворклог {worklog_id}")
+        client, old = self._own_entry(key, worklog_id, worklog=True)
         client.update_worklog(key, worklog_id, time_spent=time, started=started, comment=comment)
         return {"key": key, "id": str(worklog_id),
                 "before": {"time": old.get("timeSpent", ""), "started": old.get("started", ""),
@@ -1163,9 +1280,7 @@ class Service:
 
     def worklog_delete(self, key: str, worklog_id: str) -> dict:
         self._require_tasks()
-        client = self._client_for_key(key)
-        old = client.get_worklog(key, worklog_id)
-        self._ensure_mine(((old.get("author") or {}).get("name", "") or ""), f"Ворклог {worklog_id}")
+        client, old = self._own_entry(key, worklog_id, worklog=True)
         client.delete_worklog(key, worklog_id)
         return {"key": key, "id": str(worklog_id), "deleted": True,
                 "time": old.get("timeSpent", ""), "started": old.get("started", "")}
@@ -1229,13 +1344,18 @@ class Service:
         return {"dry_run": False, **preview, **created}
 
     def confluence_update(self, page_id: str, *, title: str | None = None, body: str | None = None,
-                          fmt: str = "storage", message: str = "", dry_run: bool = True) -> dict:
+                          fmt: str = "storage", message: str = "", dry_run: bool = True,
+                          expected_version: int | None = None) -> dict:
         """Новая версия страницы: заголовок и/или текст (None — оставить). Удаления нет.
-        ``dry_run`` — текущая версия и что меняется. ВНЕШНЯЯ запись — только после «да»."""
+        Для записи после согласования передайте ``version`` из превью как ``expected_version``."""
         if title is None and body is None:
             raise ValueError("Нечего менять: заголовок или текст")
+        if not dry_run and (type(expected_version) is not int or expected_version < 1):
+            raise ValueError("Для записи нужна версия из превью (expected_version)")
         client = self.confluence()
         current = client.page(page_id, with_body=True)
+        if not dry_run and (current["id"] != str(page_id) or current["version"] != expected_version):
+            raise ValueError("Страница или её версия изменилась. Повторите превью и согласование.")
         preview = {"id": current["id"], "space": current["space"], "version": current["version"],
                    "title_before": current["title"], "title_after": (title or current["title"]).strip(),
                    "body_changed": body is not None, "body_chars_before": len(current["body"]),
@@ -1350,20 +1470,34 @@ class Service:
         self._client_for_key(key).do_transition(key, match["id"])
         return {"key": key, "transition": match["name"], "status": match["to"]}
 
-    def add_attachment(self, key: str, paths: list[str]) -> list[dict]:
+    def add_attachment(self, key: str, paths: list[str], *, expected_plan: str | None = None) -> list[dict]:
         """Приложить файлы к задаче (har, скриншот, выгрузка, собранные при разборе).
 
         Файлы проверяются ДО отправки: половина загруженных вложений — худший исход,
         чем внятный отказ. Возвращает по записи на файл: имя, размер, id в Jira.
         """
         self._require_tasks()
+        if expected_plan is not None:
+            from contextlib import ExitStack
+            from .attachment_snapshot import capture
+
+            if not expected_plan:
+                raise ValueError("Нужен expected_plan из превью вложений")
+            with ExitStack() as stack:
+                plan, uploads, client = capture(self, key, paths, stack)
+                if plan.get("plan_id") != expected_plan:
+                    raise ValueError("Вложения или адресат изменились. Повторите превью и согласование.")
+                return self._upload_attachments(client, key, uploads)
         targets = [Path(p).expanduser() for p in paths]
         missing = [str(p) for p in targets if not p.is_file()]
         if missing:
             raise ValueError(f"Не файлы или не найдены: {', '.join(missing)}")
         if not targets:
             raise ValueError("Не задан ни один файл")
-        client = self._client_for_key(key)
+        return self._upload_attachments(self._client_for_key(key), key, targets)
+
+    @staticmethod
+    def _upload_attachments(client, key, targets):
         out: list[dict] = []
         for path in targets:
             for created in client.add_attachment(key, path):
@@ -1439,8 +1573,41 @@ class Service:
         return out
 
     def attachments_dir(self, key: str) -> Path:
-        """Каталог по умолчанию для скачанных вложений задачи: <tmp>/jwu/<KEY>."""
-        return Path(tempfile.gettempdir()) / "jwu" / key
+        """Resolve the destination without creating it on list-only requests."""
+        source = "support" if self._key_is_support(key) else self.provider
+        return self._attachment_root() / source / (_safe_filename(key) or "issue")
+
+    def _attachment_root(self):
+        ws = self.workspace or self.store.get_workspace(self.store.workspace_id)
+        return Path(tempfile.gettempdir()) / "jwu" / "attachments" / f"{ws.id}-{_safe_filename(ws.slug)}"
+
+    def attachment_reserve(self, low_disk_ok=False):
+        return attachments.reserve_bytes(self.store, low_disk_ok)
+
+    def downloaded_file(self, att, path, *, key=None, pr=None):
+        ws = self.workspace or self.store.get_workspace(self.store.workspace_id)
+        if key is not None:
+            source = "support" if self._key_is_support(key) else self.provider
+            fields = {"filename": att.filename, "id": att.id, "key": key}
+        else:
+            source = "bitbucket"
+            fields = {"name": att.name, "comment_id": att.comment_id, "project": pr.project,
+                      "repo": pr.repository, "pr": pr.id}
+        return {**fields, "workspace": ws.slug, "source": source, "kind": att.kind,
+                "path": str(path), "bytes": path.stat().st_size}
+
+    def _download_files(self, client, items, dest, kinds, low_disk_ok):
+        wanted = set(kinds) if kinds is not None else set(DOWNLOADABLE_ATTACH_KINDS)
+        results = []
+        reserve = self.attachment_reserve(low_disk_ok)
+        for att in items:
+            if att.kind not in wanted or not att.url:
+                continue
+            name = _safe_filename(att.filename if isinstance(att, Attachment) else att.name) or "attachment"
+            expected = getattr(att, "size", None) or None
+            path = client.download_attachment(att.url, dest / name, expected=expected, reserve=reserve)
+            results.append((att, path))
+        return results
 
     def download_attachments(
         self,
@@ -1449,29 +1616,18 @@ class Service:
         kinds: Optional[list[str]] = None,
         dest: Optional[Path] = None,
         issue: Optional[Issue] = None,
+        low_disk_ok: bool = False,
     ) -> list[tuple[Attachment, Path]]:
         """Скачать вложения задачи выбранных видов в каталог dest.
 
-        kinds — какие виды качать (по умолчанию image/log/doc/archive; видео никогда).
+        kinds — какие виды качать (по умолчанию image/log/doc/archive; видео явно).
         Возвращает пары (вложение, локальный путь). Имена санитизируются, коллизии
-        разводятся префиксом id вложения.
+        разводятся номером перед расширением.
         """
-        wanted = set(kinds) if kinds is not None else set(DOWNLOADABLE_ATTACH_KINDS)
         client = self._client_for_key(key)
         issue = issue or client.issue(key, with_dev=False)
         dest = Path(dest) if dest is not None else self.attachments_dir(key)
-        results: list[tuple[Attachment, Path]] = []
-        used: set[str] = set()
-        for att in issue.attachments:
-            if att.kind not in wanted or not att.url:
-                continue
-            name = _safe_filename(att.filename) or f"attachment-{att.id}"
-            if name in used:  # коллизия имён → развести префиксом id
-                name = f"{att.id}-{name}"
-            used.add(name)
-            path = client.download_attachment(att.url, dest / name)
-            results.append((att, path))
-        return results
+        return self._download_files(client, issue.attachments, dest, kinds, low_disk_ok)
 
     # --- PR (Bitbucket либо GitHub) -------------------------------------- #
 
@@ -1502,25 +1658,39 @@ class Service:
         except Exception:  # noqa: BLE001 — конфликт не критичен, PR полезен и без него
             pass
 
-    def _fill_builds(self, pr: PR) -> None:
-        """Догрузить head-коммит, статусы CI-сборок, очередь CI и автотесты PR (ошибки не критичны)."""
-        client = self.pr_client
-        if client is None or not (pr.project and pr.repository):
-            return
+    def _fill_commit_builds(self, pr: PR) -> None:
+        """Оставить известный HEAD при отказе чтения статусов."""
+        pr.ci_unavailable = False
         try:
+            client = self._require_prs()
             if not pr.latest_commit:
-                pr.latest_commit = client.latest_commit(pr.project, pr.repository, pr.id)
+                pr.latest_commit = (client.latest_commit(pr.project, pr.repository, pr.id) or "").strip()
             if pr.latest_commit:
                 pr.builds = client.build_statuses(
                     pr.latest_commit, project=pr.project, repo=pr.repository
                 )
+            else:
+                pr.ci_unavailable = True
+                pr.builds = []
         except Exception:  # noqa: BLE001 — без сборок PR всё равно полезен
+            pr.ci_unavailable = True
             pr.builds = []
+
+    def _fill_builds(self, pr: PR) -> None:
+        """Догрузить head-коммит, статусы CI-сборок, очередь CI и автотесты PR (ошибки не критичны)."""
+        if self.pr_client is None or not (pr.project and pr.repository):
+            return
+        self._fill_commit_builds(pr)
         self._mark_build_kinds(pr)
         # очередь — независимо от статусов на коммите: там бывают и сборки «не тесты»
         refs = self._jenkins_queue()
-        pr.build_queued = bool(refs) and (bool(pr.source_branch and pr.source_branch in refs)
-                                          or f"PR-{pr.id}" in refs)
+        matches = {ref.matches(pr.project, pr.repository, pr.id, pr.source_branch)
+                   if isinstance(ref, QueueRef) else None for ref in refs}
+        pr.build_queued = True in matches
+        # Неоднозначность относится к этому PR, а не к общей доступности Jenkins.
+        pr.queue_unavailable = getattr(self, "_queue_unavailable", False) or (
+            not pr.build_queued and None in matches)
+        pr.queue_checked = not pr.queue_unavailable and getattr(self.jenkins, "auth", None) is not None
         pr.autotests = self._autotests(pr)
 
     NOT_TESTS_SETTING = "builds.not_tests"
@@ -1542,7 +1712,8 @@ class Service:
         from . import addons
 
         for addon in addons.active():
-            raw = addon.call("pr_autotests", self.cfg, pr)
+            from ..addon_api import _config
+            raw = addon.call("pr_autotests", _config(self.cfg, ("bitbucket.token", "bitbucket.password")), pr)
             if not raw:
                 continue
             try:
@@ -1565,7 +1736,8 @@ class Service:
         added = 0
         pr = {"project": ref.project, "repo": ref.repo, "pr_id": ref.pr_id}
         for addon in addons.active():
-            for raw in addon.call("pr_review_rounds", self.cfg, pr, comments) or []:
+            from ..addon_api import _config
+            for raw in addon.call("pr_review_rounds", _config(self.cfg, ()), pr, comments) or []:
                 if not isinstance(raw, dict):
                     continue
                 consumed.update(str(x) for x in raw.get("comment_ids") or [])
@@ -1582,21 +1754,27 @@ class Service:
         except Exception:  # noqa: BLE001 — без логина свои треды тоже попадут, это не страшно
             me = ""
         rest = [c for c in comments if str(c.id) not in consumed]
-        return added + reviewhist.import_pr_comments(self.store, ref, rest, me)
+        added += reviewhist.import_pr_comments(self.store, ref, rest, me)
+        self.store.set_workspace_meta(f"review:checked:{ref.project}/{ref.repo}#{ref.pr_id}",
+                                      datetime.now(timezone.utc).isoformat())
+        return added
 
     def pr_review_history(self, project: str | None, repo: str | None, pr_id: int, *,
-                          fetch_comments: bool = True, max_chars: int = 5000) -> dict:
+                          fetch_comments: bool = False, max_chars: int = 5000) -> dict:
         """История ревью PR: дотянуть круги из журналов работ и комментов PR, отдать выжимку."""
         from . import reviewhist
 
         default_project, default_repo = self.default_pr_ref()
         ref = reviewhist.PRRef(pr_id, project or default_project, repo or default_repo)
-        source = self._pr_source_branch(ref, online=fetch_comments)
+        if not fetch_comments:
+            out = reviewhist.history(self.store, ref, max_chars=max_chars, ensure=False)
+            return {**out, "pr_id": pr_id, "project": ref.project, "repo": ref.repo, "cached": True}
+        source = self._pr_source_branch(ref, online=True)
         if source:
             self._link_jobs_by_branch([(ref, source)])
         reviewhist.import_job_reviews(self.store, ref, source)
         warning = ""
-        if fetch_comments and self.pr_client is not None:
+        if self.pr_client is not None:
             try:
                 self._import_review_sources(ref, self.pr_client.pr_comments(ref.project, ref.repo, pr_id))
             except Exception as exc:  # noqa: BLE001 — треды не достали, история из журналов всё равно есть
@@ -1612,40 +1790,143 @@ class Service:
         """Ветка-источник PR: из снапшота синка, иначе (online) — у хостинга."""
         for pr in self.store.latest_prs():
             if (pr.id, pr.project, pr.repository) == (ref.pr_id, ref.project, ref.repo) and pr.source_branch:
-                return pr.source_branch
+                return pr.source_branch if self._pr_url_matches(pr) else ""
         if online and self.pr_client is not None:
             try:
-                return self.pr_client.pr(ref.project, ref.repo, ref.pr_id).source_branch or ""
+                pr = self.pr_client.pr(ref.project, ref.repo, ref.pr_id)
+                return pr.source_branch if self._pr_url_matches(pr) else ""
             except Exception:  # noqa: BLE001
                 return ""
         return ""
+
+    def _pr_server(self) -> SplitResult | None:
+        """Сервер Git берём из веб-адреса провайдера, сверяя его с клиентом PR."""
+        try:
+            if self.workspace and self.workspace.provider != self.provider:
+                return None
+            if self.provider == "github":
+                cfg = self.cfg.github
+                base = cfg.web_url
+                if self.pr_client is not None and (
+                    not self.github or self.github.web_url.rstrip("/") != base.rstrip("/")
+                    or self.github.api_url.rstrip("/") != cfg.api_url.rstrip("/")
+                ):
+                    return None
+                api = urlsplit(cfg.api_url)
+                web = urlsplit(base)
+                if (api.scheme != "https" or api.username is not None or api.query or api.fragment
+                        or api.port == 0 or (api.port or 443) != (web.port or 443)):
+                    return None
+                if (api.hostname != web.hostname
+                        and (api.hostname, web.hostname) != ("api.github.com", "github.com")):
+                    return None
+            elif self.provider == "jira" and (not self.workspace or self.workspace.bitbucket_enabled):
+                base = self.cfg.bitbucket.base_url
+                if self.pr_client is not None and (
+                    not self.bitbucket or self.bitbucket.base_url.rstrip("/") != base.rstrip("/")
+                ):
+                    return None
+                web = urlsplit(base)
+            else:
+                return None
+            if (web.scheme != "https" or not web.hostname or web.username is not None
+                    or web.query or web.fragment or web.port == 0):
+                return None
+            return web
+        except (AttributeError, TypeError, ValueError):
+            return None
+
+    def _pr_url_matches(self, pr) -> bool:
+        """У PRRef нет URL; у снимка PR адрес не должен противоречить конфигу."""
+        if not getattr(pr, "url", ""):
+            return True
+        server = self._pr_server()
+        if not server:
+            return False
+        try:
+            url = urlsplit(pr.url)
+            path = (f"/{pr.project}/{pr.repository}/pull/{pr.id}" if self.provider == "github" else
+                    f"/projects/{pr.project}/repos/{pr.repository}/pull-requests/{pr.id}")
+            expected = server.path.rstrip("/") + path
+            return (url.scheme == server.scheme and url.hostname == server.hostname
+                    and url.username is None and url.port != 0 and (url.port or 443) == (server.port or 443)
+                    and url.path.removesuffix("/overview").rstrip("/").lower() == expected.lower())
+        except (AttributeError, TypeError, ValueError):
+            return False
+
+    def _origin_slug(self, address: str, server: SplitResult) -> str:
+        from .checkout_pr import origin_slug
+        return origin_slug(address, server, self.provider)
+
+    def _job_remote(self, job, branch: str) -> str:
+        from . import jobspace
+        from .store import JobWorktreeConflict
+
+        server = self._pr_server()
+        if not server:
+            return ""
+        try:
+            copy = self.store.job_worktree(job.id)
+            if not copy or copy["meta"]["branch"] != branch:
+                return ""
+            meta = copy["meta"]
+            identity = jobspace._checked_worktree(Path(copy["ref"]), Path(meta["repo"]), branch, jobspace._run)
+            if any(meta.get(k) != v for k, v in identity.registration_meta().items()):
+                return ""
+            remotes = set()
+            for flags in ((), ("--push",)):
+                cmd = ["git", "-C", copy["ref"], "remote", "get-url", *flags, "--all", "origin"]
+                code, url = jobspace._run(cmd)
+                if code or len(url.splitlines()) != 1:
+                    return ""
+                remotes.add(self._origin_slug(url, server))
+            return remotes.pop() if len(remotes) == 1 else ""
+        except (JobWorktreeConflict, jobspace.JobSpaceError, OSError, KeyError, ValueError):
+            return ""
 
     def _link_jobs_by_branch(self, prs: list) -> int:
         """Привязать к PR активные (и отложенные) работы, чья ветка в журнале — ветка PR.
 
         prs — [(PRRef | PR, source_branch)]. Без привязки работа теряет свои круги ревью в истории PR."""
+        conn = self.store.conn
+        if conn.in_transaction:
+            return 0
+        generation = conn.execute("PRAGMA data_version").fetchone()[0]
         by_branch: dict[str, list] = {}
         for status in ("active", "paused"):
             for job in self.store.list_jobs(status=status):
                 branch = next((r.branch for r in reversed(job.records) if r.branch), "")
                 if branch:
                     by_branch.setdefault(branch, []).append(job)
-        linked = 0
+        candidates: dict[tuple, set] = {}
         for ref, source in prs:
             if not source or source in ("main", "master", "develop", "dev") or source.startswith("release"):
                 continue   # общие ветки: по ним работы не узнать
             pr_id = getattr(ref, "pr_id", None) or ref.id
             project = getattr(ref, "project", "")
             repo = getattr(ref, "repo", None) or getattr(ref, "repository", "")
-            for job in by_branch.get(source, []):
-                if any((p.pr_id, p.project, p.repo) == (pr_id, project, repo) for p in job.prs):
-                    continue
-                try:
-                    self.store.link_job_pr(job.id, pr_id, project, repo)
-                    linked += 1
-                except Exception:  # noqa: BLE001 — чужая/закрытая работа — мимо
-                    continue
-        return linked
+            if project and repo and source in by_branch and self._pr_url_matches(ref):
+                candidates.setdefault((source, f"{project}/{repo}".lower()), set()).add((pr_id, project, repo))
+        links = []
+        for (source, remote), refs in candidates.items():
+            if len(refs) != 1:
+                continue
+            pr_id, project, repo = next(iter(refs))
+            matches = [job for job in by_branch[source] if self._job_remote(job, source) == remote]
+            if len(matches) != 1:
+                continue
+            job = matches[0]
+            if any((p.pr_id, p.project, p.repo) == (pr_id, project, repo) for p in job.prs):
+                continue
+            links.append((job.uid, pr_id, project, repo))
+        if not links:
+            return 0
+        with self.store.job_write():
+            if generation != conn.execute("PRAGMA data_version").fetchone()[0]:
+                return 0
+            for link in links:
+                self.store._link_job_pr(*link)
+        return len(links)
 
     def review_brief(self, project: str, repo: str, pr_id: int) -> "dict | None":
         """История ревью PR коротко (без сети): открыто, повтор отклонённого в последнем внешнем круге."""
@@ -1657,56 +1938,77 @@ class Service:
             return None
 
     def _sync_review_rounds(self, prs: list, limit: int = 10) -> None:
-        """В синке: у PR новый head или сменился статус «не тестовой» сборки (ИИ-ревью и т.п.) —
-        дочитать комменты и разложить новые круги ревью. Только если есть аддон с хуком
-        ``pr_review_rounds``: иначе разбирать нечего. Не больше ``limit`` PR за проход."""
-        from . import addons, reviewhist
+        """Rotate the bounded sync budget even when the first PRs fail."""
+        from . import reviewhist
 
-        if self.pr_client is None or not any(a.has("pr_review_rounds") for a in addons.active()):
+        if self.pr_client is None or not prs:
             return
-        done = 0
-        for pr in prs:
-            if done >= limit:
-                break
-            others = [b for b in pr.builds if b.kind == "other" and b.state in ("SUCCESSFUL", "FAILED")]
-            if not (pr.project and pr.repository and pr.latest_commit and others):
-                continue
-            mark = pr.latest_commit + "|" + ",".join(sorted(f"{b.key}:{b.state}:{b.date_added}" for b in others))
-            key = f"review:seen:{pr.project}/{pr.repository}#{pr.id}"
-            if self.store.get_workspace_meta(key) == mark:
+        ordered = sorted(prs, key=lambda p: (p.project, p.repository, p.id))
+        cursor = self.store.get_workspace_meta("review:cursor") or ""
+        start = int(cursor) % len(ordered) if cursor.isdecimal() else 0
+        for pr in (ordered[start:] + ordered[:start])[:limit]:
+            if not (pr.project and pr.repository):
                 continue
             try:
                 ref = reviewhist.PRRef(pr.id, pr.project, pr.repository)
                 self._import_review_sources(ref, self.pr_client.pr_comments(pr.project, pr.repository, pr.id))
             except Exception:  # noqa: BLE001 — не прочитали сейчас, прочитаем в следующий синк
                 continue
-            self.store.set_workspace_meta(key, mark)
-            done += 1
+        if len(ordered) > limit:
+            self.store.set_workspace_meta("review:cursor", str((start + limit) % len(ordered)))
 
-    def run_autotests(self, project: str | None, repo: str | None, pr_id: int, options: dict | None = None) -> dict:
+    def run_autotests(self, project: str | None, repo: str | None, pr_id: int, options: dict | None = None,
+                      *, expected_head: str = "") -> dict:
         """Запустить автотесты PR через аддон (хук ``pr_autotests_run(cfg, pr, options)``) — ВНЕШНЯЯ запись."""
         from . import addons
 
+        from ..addon_api import _config
+
+        if not isinstance(expected_head, str) or not expected_head.strip():
+            raise ValueError("Для запуска нужен expected_head подтверждённого PR")
+        active = addons.active()
+        runners = [a for a in active if a.has("pr_autotests_run")]
+        if not runners:
+            raise ValueError("Запускать автотесты этого PR некому: нет хука pr_autotests_run")
+        # _autotests берёт первый ответ. Нельзя проверить один источник и запустить другой.
+        if len(runners) != 1 or [a for a in active if a.has("pr_autotests")] != runners:
+            raise ValueError("Не удалось однозначно определить аддон проверки и запуска автотестов")
+        addon = runners[0]
         default_project, default_repo = self.default_pr_ref()
-        pr = self._require_prs().pr(project or default_project, repo or default_repo, pr_id)
-        for addon in addons.active():
-            if not addon.has("pr_autotests_run"):
-                continue
-            addon.error = ""
-            result = addon.call("pr_autotests_run", self.cfg, pr, dict(options or {}))
-            if result is None:
-                if addon.error:
-                    raise ValueError(f"Аддон {addon.name} не запустил тесты: {addon.error}")
-                continue
-            return {"ok": True, "source": addon.name, **(result if isinstance(result, dict) else {"message": str(result)})}
-        raise ValueError("Запускать автотесты этого PR некому: ни один аддон не умеет (хук pr_autotests_run)")
+        project, repo = project or default_project, repo or default_repo
+        client = self._require_prs()
+        pr = client.pr(project, repo, pr_id)
+        if not project or not repo or (pr.project, pr.repository, pr.id) != (project, repo, pr_id):
+            raise ValueError("Получен другой PR")
+        if pr.state != "OPEN":
+            raise ValueError("Для запуска нужен открытый PR")
+        if pr.latest_commit and pr.latest_commit != expected_head:
+            raise ValueError("Head PR не совпадает с expected_head")
+        addon.error = ""
+        self._queue_cache = None
+        self._fill_builds(pr)
+        if pr.ci_unavailable or pr.queue_unavailable:
+            raise ValueError("CI или очередь Jenkins недоступны")
+        if addon.error or not pr.autotests or pr.autotests.state == "unknown":
+            raise ValueError(f"Статус автотестов недоступен: {addon.error or addon.name}")
+        if pr.tests_pending or any(b.kind != "other" and b.state == "INPROGRESS" for b in pr.builds):
+            raise ValueError("Автотесты уже в очереди или выполняются")
+        if pr.latest_commit != expected_head or client.latest_commit(project, repo, pr_id) != expected_head:
+            raise ValueError("Head PR не совпадает с expected_head")
+        result = addon.call("pr_autotests_run", _config(self.cfg, ("bitbucket.token", "bitbucket.password")),
+                            pr, dict(options or {}))
+        if addon.error or not result or (isinstance(result, dict) and (
+            result.get("error") or result.get("errors") or result.get("ok") is False or result.get("success") is False
+        )):
+            raise ValueError(f"Аддон {addon.name} не подтвердил запуск: {addon.error or 'ошибка ответа'}")
+        return {"ok": True, "source": addon.name, **(result if isinstance(result, dict) else {"message": str(result)})}
 
     _QUEUE_TTL = 60.0
 
     def queue_error_key(self) -> str:
         return f"ci:queue_error:{self.store.workspace_id}" if self.store is not None else ""
 
-    def _jenkins_queue(self) -> set[str]:
+    def _jenkins_queue(self) -> set[QueueRef]:
         """Очередь Jenkins — один запрос на проход синка (кеш на минуту); нет доступа — пусто.
 
         Нет прав (401/403/404) — не молча: текст ошибки ложится в meta ``ci:queue_error:<ws>``
@@ -1715,6 +2017,7 @@ class Service:
         import time as _time
 
         if self.jenkins is None or getattr(self.jenkins, "auth", None) is None:
+            self._queue_unavailable = False
             return set()
         cached = getattr(self, "_queue_cache", None)
         if cached and _time.monotonic() - cached[0] < self._QUEUE_TTL:
@@ -1727,10 +2030,17 @@ class Service:
             refs = set()
             if exc.status_code in (401, 403, 404):
                 error = f"очередь Jenkins недоступна: нет прав у токена (HTTP {exc.status_code})"
-        except Exception:  # noqa: BLE001 — сеть: без очереди доска просто скажет «запустить»
+        except Exception:  # noqa: BLE001 — состояние очереди неизвестно
             refs = set()
+        self._queue_unavailable = not ok
         self._queue_cache = (_time.monotonic(), refs)
+        self._queue_error = error
+        return refs
+
+    def _persist_queue_status(self):
         key = self.queue_error_key()
+        error = getattr(self, "_queue_error", "")
+        ok = hasattr(self, "_queue_cache") and not getattr(self, "_queue_unavailable", True)
         if key:
             try:
                 if error:
@@ -1741,8 +2051,6 @@ class Service:
                     self.store.delete_meta(key)
             except Exception:  # noqa: BLE001
                 pass
-        return refs
-
     def _fill_tasks(self, pr: PR) -> None:
         """Счётчики задач на комментах (один запрос; у GitHub задач нет — молча 0)."""
         client = self.pr_client
@@ -1763,29 +2071,62 @@ class Service:
             if with_builds:
                 self._fill_builds(pr)
             self._fill_tasks(pr)
+        if with_builds and self.store is not None:
+            self.store.attach_ci_history(prs)
         return prs
 
     # --- дифф, комментарии и ревью PR (оба провайдера) ----------------------- #
 
     def pr_diff(self, project: str | None, repo: str | None, pr_id: int, *,
-                path: str | None = None, max_chars: int | None = None) -> str:
-        """Unified diff PR; ``path`` — один файл; ``max_chars`` — обрезать с пометкой."""
+                path: str | None = None, max_chars: int | None = None,
+                include: list[str] | None = None, exclude: list[str] | None = None,
+                context: int | None = None, ignore_whitespace: bool = False) -> str:
+        """Совместимый текстовый интерфейс."""
+        return self.pr_diff_view(project, repo, pr_id, path=path, max_chars=max_chars,
+                                 include=include, exclude=exclude, context=context,
+                                 ignore_whitespace=ignore_whitespace)["diff"]
+
+    def pr_diff_view(self, project: str | None, repo: str | None, pr_id: int, *,
+                     path: str | None = None, max_chars: int | None = None,
+                     include: list[str] | None = None, exclude: list[str] | None = None,
+                     context: int | None = None, ignore_whitespace: bool = False,
+                     numbered: bool = False) -> dict:
+        """Читательское представление PR. Привязка комментариев читает исходный diff отдельно."""
+        if not isinstance(ignore_whitespace, bool):
+            raise ValueError("ignore_whitespace: нужно логическое значение")
+        for name, value in (("context", context), ("max_chars", max_chars)):
+            if value is not None and (type(value) is not int or value < 0):
+                raise ValueError(f"{name}: нужно целое число ≥ 0")
+        for patterns in (include, exclude):
+            if patterns is not None and (not isinstance(patterns, list) or any(
+                    not isinstance(p, str) or not p for p in patterns)):
+                raise ValueError("include/exclude: нужен список непустых glob-шаблонов")
         client = self._require_prs()
         default_project, default_repo = self.default_pr_ref()
-        text = client.pr_diff(project or default_project, repo or default_repo, pr_id, path=path)
-        if max_chars is not None and len(text) > max_chars:
-            cut = text[:max_chars]
-            cut = cut[: cut.rfind("\n") + 1] if "\n" in cut else cut
-            note = (f"\n\\ ... (обрезано jwu: показано {len(cut)} из {len(text)} символов; "
-                    f"возьми по файлам через path)\n")
-            return cut + note
-        return text
+        args = (project or default_project, repo or default_repo, pr_id)
+        bitbucket = isinstance(client, BitbucketClient)
+        if bitbucket:
+            text = client.pr_diff(*args, path=path, context=3 if context is None else context,
+                                  ignore_whitespace=ignore_whitespace)
+        else:
+            if context is not None or ignore_whitespace:
+                raise ValueError("GitHub PR diff не поддерживает context и ignore_whitespace")
+            # Match exact paths against headers only; the raw client is also used for anchors.
+            text = client.pr_diff(*args)
+        return {"pr": pr_id, "path": path, **diffmap.view(
+            text, include=include, exclude=exclude, exact=None if bitbucket else path,
+            numbered_lines=numbered, max_chars=max_chars, upstream_known=bitbucket)}
+
+    def pr_head(self, project: str, repo: str, pr_id: int, expected: str | None = None) -> str:
+        from .pr_revision import checked_head
+
+        return checked_head(self._require_prs(), project, repo, pr_id, expected)
 
     @_marks_pr
     def pr_comment_add(
         self, project: str | None, repo: str | None, pr_id: int, text: str, *,
         parent_id: int | str | None = None, path: str | None = None, line: int | None = None,
-        line_type: str | None = None, side: str | None = None,
+        line_type: str | None = None, side: str | None = None, expected_head: str | None = None,
     ) -> dict:
         """Коммент к PR: общий, ответ в тред (``parent_id``) или на строку файла.
 
@@ -1803,14 +2144,25 @@ class Service:
         default_project, default_repo = self.default_pr_ref()
         project, repo = project or default_project, repo or default_repo
         if parent_id is not None or not path or line is None:
+            if expected_head is not None:
+                if path and parent_id is None:
+                    raise ValueError("Для inline-комментария нужна строка")
+                self.pr_head(project, repo, pr_id, expected_head)
             return client.pr_comment_add(project, repo, pr_id, text, parent_id=parent_id,
                                          path=path, line=line)
         # Контекст 10 строк — как в веб-интерфейсе Bitbucket: коммент на строку контекста
         # чуть дальше от правки там тоже цепляется.
         diff = client.pr_diff(project, repo, pr_id, path=path, context=10)
         kind, file_type = diffmap.locate(diff, path, int(line), side=side, line_type=line_type)
-        raw = client.pr_comment_add(project, repo, pr_id, text, path=path, line=int(line),
-                                    line_type=kind, file_type=file_type)
+        if expected_head is not None:
+            self.pr_head(project, repo, pr_id, expected_head)
+        if expected_head is not None and isinstance(client, GitHubClient):
+            from .pr_revision import github_inline
+
+            raw = github_inline(client, project, repo, pr_id, text, path, line, file_type, expected_head)
+        else:
+            raw = client.pr_comment_add(project, repo, pr_id, text, path=path, line=int(line),
+                                        line_type=kind, file_type=file_type)
         raw = dict(raw)
         raw.update({"line_type": kind, "file_type": file_type,
                     "anchored": self._comment_anchored(client, project, repo, pr_id, raw)})
@@ -1836,8 +2188,34 @@ class Service:
                 return c.anchor_idx >= 0 and bool(c.context)
         return None
 
+    def _pr_destination(self):
+        return self.github.api_url if self.github else self._require_prs().base_url
+
+    def _pr_comment_plan(self, project, repo, pr_id, comment_id, raw, head, text):
+        github = self.github is not None
+        author = (raw.get("user") or {}).get("login") if github else (raw.get("author") or {}).get("name")
+        self._ensure_mine(author, f"Комментарий #{comment_id}", pr=True)
+        before = raw.get("body" if github else "text")
+        version = raw.get("updated_at" if github else "version")
+        if (str(raw.get("id")) != str(comment_id) or not isinstance(before, str)
+                or (not github and type(version) is not int)):
+            raise ValueError("Не подтверждены номер, текст или версия комментария")
+        plan = dict(project=project, repo=repo, pr_id=pr_id, comment_id=str(comment_id), head=head,
+                    action="delete" if text is None else "edit", before=before, after=text,
+                    author=author, version=version, kind=raw.get("_kind"))
+        return dict(plan, plan_id=self._preview_id(self._pr_destination(), plan))
+
+    def pr_comment_preview(self, project, repo, pr_id, comment_id, text=None):
+        if text is not None and not text.strip():
+            raise ValueError("Для правки нужен непустой текст")
+        head = self.pr_head(project, repo, pr_id)
+        raw = self._require_prs().pr_comment_get(project, repo, pr_id, comment_id)
+        return self._pr_comment_plan(project, repo, pr_id, comment_id, raw, head,
+                                     text.strip() if text is not None else None)
+
     def pr_comment_update(self, project: str | None, repo: str | None, pr_id: int,
-                          comment_id: int | str, text: str) -> dict:
+                          comment_id: int | str, text: str, *, expected_head: str | None = None,
+                          expected_plan: str = "") -> dict:
         """Поправить СВОЙ коммент в PR. ВНЕШНЯЯ запись — после подтверждения."""
         text = (text or "").strip()
         if not text:
@@ -1852,12 +2230,88 @@ class Service:
         else:
             author = ((raw.get("author") or {}).get("name", "") or "")
             before = raw.get("text", "") or ""
-        self._ensure_mine(author, f"Комментарий #{comment_id}", pr=True)
+        if expected_head is None:
+            self._ensure_mine(author, f"Комментарий #{comment_id}", pr=True)
+        else:
+            self.pr_head(project, repo, pr_id, expected_head)
+            plan = self._pr_comment_plan(project, repo, pr_id, comment_id, raw, expected_head, text)
+            if expected_plan != plan["plan_id"]:
+                raise ValueError("Комментарий или правка изменились. Повторите превью и согласование.")
         if isinstance(client, GitHubClient):
             client.pr_comment_update(project, repo, pr_id, comment_id, text, kind=raw.get("_kind", "pull"))
         else:
             client.pr_comment_update(project, repo, pr_id, comment_id, text, int(raw.get("version", 0) or 0))
         return {"id": str(comment_id), "before": before, "after": text}
+
+    def _preview_id(self, destination: str, payload: dict) -> str:
+        data = json.dumps([self.store.workspace_id, destination, payload], sort_keys=True, ensure_ascii=False)
+        return hashlib.sha256(data.encode()).hexdigest()
+
+    @_marks_pr
+    def pr_reviewers(self, project: str, repo: str, pr_id: int, *, add: list[str], remove: list[str],
+                     dry_run: bool = True, expected_plan: str = "", user_approved: bool = False) -> dict:
+        """Replace only the requested logins on an explicitly selected, owned Bitbucket PR."""
+        from .bitbucket import BitbucketError
+
+        client = self._require_bitbucket()
+        if pr_id <= 0 or not all(re.fullmatch(r"[\w~][\w.~-]*", v) for v in (project, repo)):
+            raise ValueError("Нужны точные project, repo и номер PR")
+        if not dry_run and not (user_approved and expected_plan):
+            raise ValueError("Нужны подтверждение и plan_id из превью")
+
+        def logins(names):
+            if any(not isinstance(n, str) or not n or any(c.isspace() or ord(c) < 32 for c in n) for n in names):
+                raise ValueError("Нужны точные логины ревьюеров")
+            if len({n.casefold() for n in names}) != len(names):
+                raise ValueError("Повторяющиеся или противоречивые логины")
+            return names
+
+        def snapshot():
+            raw = client.pr_raw(project, repo, pr_id)
+            target = (raw.get("toRef") or {}).get("repository") or {}
+            head = (raw.get("fromRef") or {}).get("latestCommit")
+            if (raw.get("id") != pr_id or raw.get("state") != "OPEN" or not head
+                    or type(raw.get("version")) is not int or not raw.get("title") or not (raw.get("toRef") or {}).get("displayId")
+                    or not isinstance(raw.get("reviewers"), list)
+                    or (target.get("project") or {}).get("key", "").casefold() != project.casefold()
+                    or target.get("slug", "").casefold() != repo.casefold()):
+                raise ValueError("Не подтверждены открытый PR, репозиторий, версия, HEAD или ревьюеры")
+            author = ((raw.get("author") or {}).get("user") or {}).get("name", "")
+            self._ensure_mine(author, f"PR #{pr_id}", pr=True)
+            names = logins([(r.get("user") or {}).get("name") for r in raw["reviewers"]])
+            return raw, names, head, author
+
+        logins(add + remove)
+        raw, before, head, author = snapshot()
+        if author.casefold() in {n.casefold() for n in add}:
+            raise ValueError("Нельзя добавить автора")
+        if any(n not in before and n.casefold() in {v.casefold() for v in before} for n in remove):
+            raise ValueError("Укажите логин ревьюера в точном регистре")
+        after = logins([n for n in before if n not in remove] + [n for n in add if n not in before])
+        plan = dict(project=project, repo=repo, pr_id=pr_id, author=author, version=raw["version"],
+                    head=head, before=before, after=after, server=client.base_url)
+        plan_id = self._preview_id(client.base_url, {**plan, "title": raw["title"],
+                                                  "description": raw.get("description"), "target": raw["toRef"]["displayId"]})
+        result = {**plan, "plan_id": plan_id, "dry_run": dry_run, "updated": False, "unchanged": before == after}
+        if dry_run or before == after:
+            return result
+        if expected_plan != plan_id:
+            raise ValueError("PR или план изменился. Получите новое превью")
+        error = None
+        try:
+            client.set_reviewers(project, repo, pr_id, raw, after)
+        except (BitbucketError, ValueError) as exc:
+            error = str(exc)
+        try:
+            current, actual, current_head, _ = snapshot()
+        except (BitbucketError, ValueError, KeyError, TypeError) as exc:
+            raise ValueError(f"Изменение PR не подтверждено, сверьте PR без повтора PUT: {exc}") from exc
+        if (set(actual) != set(after) or current_head != head or current["version"] <= raw["version"]
+                or any(current.get(k) != raw.get(k) for k in ("title", "description"))
+                or current["toRef"].get("displayId") != raw["toRef"].get("displayId")):
+            raise ValueError(f"{error or 'После PUT состояние PR расходится с планом'}. Ревьюеры: {actual}. Не повторяйте PUT")
+        return {**result, "updated": error is None, "verified": True, "response_uncertain": error is not None,
+                "new_version": current["version"], "warning": error}
 
     @_marks_pr
     def pr_update(self, project: str | None, repo: str | None, pr_id: int, *,
@@ -1896,7 +2350,7 @@ class Service:
         return {"id": int(task_id), "deleted": True, "text": raw.get("text", "") or ""}
 
     def pr_comment_delete(self, project: str | None, repo: str | None, pr_id: int,
-                          comment_id: int | str) -> dict:
+                          comment_id: int | str, *, expected_head: str | None = None, expected_plan: str = "") -> dict:
         """Удалить СВОЙ коммент в PR. Чужой — отказ. ВНЕШНЯЯ запись — после подтверждения."""
         client = self._require_prs()
         default_project, default_repo = self.default_pr_ref()
@@ -1911,6 +2365,11 @@ class Service:
             raise ValueError(f"Комментарий #{comment_id} — не твой (автор {author or '?'}), "
                              f"jwu удаляет только свои.")
         text = raw.get("body") if isinstance(client, GitHubClient) else raw.get("text")
+        if expected_head is not None:
+            self.pr_head(project, repo, pr_id, expected_head)
+            plan = self._pr_comment_plan(project, repo, pr_id, comment_id, raw, expected_head, None)
+            if expected_plan != plan["plan_id"]:
+                raise ValueError("Комментарий изменился. Повторите превью и согласование.")
         if isinstance(client, GitHubClient):
             client.pr_comment_delete(project, repo, pr_id, comment_id, kind=raw.get("_kind", "pull"))
         else:
@@ -1919,7 +2378,7 @@ class Service:
 
     @_marks_pr
     def pr_review(self, project: str | None, repo: str | None, pr_id: int, status: str,
-                  body: str = "") -> dict:
+                  body: str = "", *, expected_head: str | None = None) -> dict:
         """Мой статус ревью на PR: APPROVED | NEEDS_WORK | UNAPPROVED. ВНЕШНЯЯ запись."""
         status = (status or "").upper().replace("-", "_")
         if status not in ("APPROVED", "NEEDS_WORK", "UNAPPROVED"):
@@ -1927,6 +2386,13 @@ class Service:
         client = self._require_prs()
         default_project, default_repo = self.default_pr_ref()
         login = self.pr_username()
+        if expected_head is not None:
+            project, repo = project or default_project, repo or default_repo
+            self.pr_head(project, repo, pr_id, expected_head)
+            if isinstance(client, GitHubClient):
+                from .pr_revision import github_review
+
+                return github_review(client, project, repo, pr_id, status, body, expected_head)
         if isinstance(client, GitHubClient):
             return client.pr_review(project or default_project, repo or default_repo, pr_id,
                                     login, status, body=body)
@@ -1939,9 +2405,99 @@ class Service:
         job = self.store.get_job(job_id)
         if job is None:
             raise ValueError(f"Работа #{job_id} не найдена в этом воркспейсе")
+        return self._pr_draft(job)
+
+    @staticmethod
+    def _pr_draft(job) -> tuple[str, str]:
         anchor = job.task_key or job.feature_key
         title = f"{anchor}: {job.title}" if anchor and job.title else (job.title or anchor)
         return title, job_description_text(job)
+
+    def create_pr_for_job(self, project: str | None, repo: str | None, *, source: str | None,
+                          target: str, title: str | None, description: str, reviewers: list[str],
+                          from_job: int | None, dry_run: bool, expected_plan: str | None = None) -> dict:
+        """Create once; a subsequent local failure must not look like a failed POST."""
+        from . import gitinfo, job_access, jobgit
+
+        default_project, default_repo = self.default_pr_ref()
+        project, repo = project or default_project, repo or default_repo
+        job = None
+        uses_draft = from_job is not None and (not title or not description)
+        if from_job is not None:
+            job = self.store.get_job(from_job)
+            if not job or job.status != "active":
+                raise ValueError("Нужна активная работа выбранного воркспейса")
+            copy = self.store.job_worktree(job.id)
+            if copy:
+                branch, _ = jobgit.checkout_state(Path(copy["ref"]), copy)
+                if not branch or (source and source != branch):
+                    raise ValueError("Ветка не совпадает с рабочей копией")
+                if self._job_remote(job, branch) != f"{project}/{repo}".lower():
+                    raise ValueError("Не подтверждён репозиторий рабочей копии")
+                source = branch
+            if uses_draft:
+                draft_title, draft_body = self._pr_draft(job)
+                title, description = title or draft_title, description or draft_body
+        else:
+            source = source or gitinfo.head_state(Path.cwd())[0]
+        if not source or not source.strip() or not target or not project or not repo:
+            raise ValueError("Укажите репозиторий, ветку-источник и целевую ветку")
+        title = (title or source).strip()
+        preview = {"from": source, "to": target, "title": title, "description": description,
+                   "reviewers": reviewers, "project": project, "repo": repo, "from_job": from_job}
+        if dry_run or expected_plan or (uses_draft and expected_plan is not None):
+            identity = (job.uid, job.lifecycle_token) if job else None
+            plan_id = self._preview_id(self._pr_destination(), dict(preview, identity=identity))
+            if dry_run:
+                return dict(preview, plan_id=plan_id)
+            if expected_plan != plan_id:
+                raise ValueError("Нужно актуальное превью PR. Сверьте черновик и передайте expected_plan.")
+
+        def check_assignment():
+            job_access.require_write(self.store, job.id, external=True)
+            expected = (job.lifecycle_token, "active", job.assigned_key, job.assigned_session)
+            if (self.store.job_assignment_state(job.id, job.uid) != expected
+                    or self.store.job_worktree(job.id) != copy):
+                raise ValueError("Работа, исполнитель или рабочая копия изменились")
+
+        # GitHub requests reviewers with another POST. Defer it until the job is revalidated.
+        github = self.github if job is not None else None
+        deferred = [name for name in reviewers if name] if github else []
+        if job is not None:
+            with self.store.job_write():
+                check_assignment()
+        pull = self.pr_create(project, repo, source=source, target=target, title=title,
+                              description=description, reviewers=[] if deferred else reviewers)
+        result = pull.model_dump()
+        if job is not None:
+            try:
+                with self.store.job_write():
+                    check_assignment()
+                    if (pull.id <= 0 or pull.target_branch != target
+                            or (pull.project.casefold(), pull.repository.casefold()) != (project.casefold(), repo.casefold())
+                            or pull.source_branch != source):
+                        raise ValueError("Работа или PR изменились")
+                    self.store._link_job_pr(job.uid, pull.id, pull.project, pull.repository)
+                    if not any((link.pr_id, link.project, link.repo) == (pull.id, pull.project, pull.repository)
+                               for link in self.store._job_prs(job.uid)):
+                        raise ValueError("Привязка не сохранена")
+                result["job_linked"] = True
+            except Exception:  # POST succeeded; even an unexpected local failure must preserve the receipt.
+                result.update(job_linked=False, warning=f"PR #{pull.id} создан, связь с работой #{job.id} "
+                              "не подтверждена. Проверьте привязку, не создавайте PR повторно.")
+            if deferred:
+                result["reviewers_requested"] = False
+                if not result["job_linked"]:
+                    result["warning"] += " Запрос ревьюерам не отправлен."
+                else:
+                    try:
+                        github._post(f"/repos/{project}/{repo}/pulls/{pull.id}/requested_reviewers",
+                                     {"reviewers": deferred})
+                        result["reviewers_requested"] = True
+                    except Exception:
+                        result["warning"] = (f"PR #{pull.id} создан и привязан. Запрос ревьюерам не подтверждён. "
+                                             "Сверьте состав ревьюеров, не создавайте PR повторно.")
+        return result
 
     def pr_create(self, project: str | None, repo: str | None, *, source: str, target: str,
                   title: str, description: str = "", reviewers: list[str] | None = None) -> PR:
@@ -2077,7 +2633,7 @@ class Service:
 
     # --- sync / changes ------------------------------------------------- #
 
-    def _sync_tasks(self, run_id: int, views: list[str]) -> dict[str, int]:
+    def _sync_tasks(self, run_id: int, views: list[str], failures: set[str]) -> dict[str, int]:
         seen: dict[str, Issue] = {}
         key_views: dict[str, set[str]] = {}
         counts: dict[str, int] = {}
@@ -2085,6 +2641,7 @@ class Service:
             try:
                 issues = self.tasks(view)
             except Exception:  # noqa: BLE001 — кривой вью/JQL не валит синк
+                failures.add(f"tasks:{view}")
                 continue
             counts[f"tasks:{view}"] = len(issues)
             for issue in issues:
@@ -2095,11 +2652,12 @@ class Service:
             try:
                 full = self.tasks_client.issue(key, with_dev=True)
             except Exception:  # noqa: BLE001
+                failures.update(f"tasks:{view}" for view in key_views[key])
                 full = seen[key]
             self.store.save_issue_snapshot(run_id, full, sorted(key_views.get(key, [])))
         return counts
 
-    def _sync_prs(self, run_id: int, views: list[str]) -> dict[str, int]:
+    def _sync_prs(self, run_id: int, views: list[str], failures: set[str]) -> dict[str, int]:
         pr_seen: dict[tuple[str, str, int], PR] = {}
         pr_views: dict[tuple[str, str, int], set[str]] = {}
         counts: dict[str, int] = {}
@@ -2107,6 +2665,7 @@ class Service:
             try:
                 prs = self.pr_client.dashboard_prs(view)
             except Exception:  # noqa: BLE001
+                failures.add(f"prs:{view}")
                 continue
             counts[f"prs:{view}"] = len(prs)
             for pr in prs:
@@ -2120,6 +2679,8 @@ class Service:
                 # Сборки по head-коммиту едут в снапшот вместе с PR: красный билд — такое
                 # же состояние PR, как конфликт, и дельта «сборка упала» считается по нему.
                 self._fill_builds(pr)
+                if pr.ci_unavailable or pr.queue_unavailable:
+                    failures.add("ci")
                 # Счётчики задач на комментах — для состояния «открытые задачи» и дельт.
                 self._fill_tasks(pr)
             self.store.save_pr_snapshot(run_id, pr, sorted(pr_views.get(ref, [])))
@@ -2129,8 +2690,8 @@ class Service:
                                        if "mine" in pr_views.get(ref, set()) and pr.source_branch])
         except Exception:  # noqa: BLE001
             pass
-        # Новый круг ИИ-ревью и т.п. — в историю ревью PR (только мои PR, только при смене head/статуса)
-        self._sync_review_rounds([pr for ref, pr in pr_seen.items() if "mine" in pr_views.get(ref, set())])
+        self._persist_queue_status()
+        self._sync_review_rounds(list(pr_seen.values()))
         # Подтянуть статус/assignee задач, на которые ссылаются PR — нужно для
         # колонок «Назначен»/«Статус» в дашборде. PR на чужой релизной задаче
         # никогда не попадёт в mine/mentions, но ключ в branch/title есть.
@@ -2149,15 +2710,7 @@ class Service:
                 if match:
                     return match.group(1)
             return ""
-        branch_match = re.match(r"^(?:\w+/)?(\d+)[-_]", pr.source_branch or "")
-        number = branch_match.group(1) if branch_match else ""
-        if not number:
-            title_match = GITHUB_SHORT_REF_RE.search(pr.title or "")
-            number = title_match.group(1) if title_match else ""
-        if not number or not pr.repository:
-            return ""
-        return github_key(pr.repository, number, owner=pr.project,
-                          default_owner=self.cfg.github.owner)
+        return github_task_from_pr(pr, self.cfg.github.owner)
 
     def _snapshot_pr_tasks(self, run_id: int, prs: list[PR]) -> None:
         """Снапшотим задачи, упомянутые в branch/title PR, если их ещё нет в этом run.
@@ -2222,6 +2775,9 @@ class Service:
                 self._fill_tasks(pr)
             views = self.store.latest_views(pr=ref)
             self.store.save_pr_snapshot(run_id, pr, views)
+            self._persist_queue_status()
+            if pr.ci_unavailable or pr.queue_unavailable:
+                raise ValueError("Не удалось обновить CI")
             refreshed.append(f"{pr.project}/{pr.repository}#{pr.id}")
             count += 1
 
@@ -2246,6 +2802,25 @@ class Service:
         self.store.finish_sync_run(run_id, {"point": count})
         return {"refreshed": refreshed, "failed": failed}
 
+    def _sync_health(self, result: SyncResult, failures: set[str], *, full: bool) -> SyncResult:
+        from . import syncstate
+
+        sections = set(result.counts) | failures
+        if full and any(key.startswith("prs:") for key in sections):
+            if any(key.startswith("prs:") for key in failures):
+                failures.add("ci")
+            sections.add("ci")
+        result.failed_sections = sorted(failures)
+        syncstate.record(self.store, self.store.workspace_id, failed=failures, sections=sections, full=full)
+        return result
+
+    def _sync_mentions(self, failures: set[str]) -> list[Mention]:
+        try:
+            return self.collect_mentions(failures=failures)
+        except (RuntimeError, OSError):  # отказ провайдера не мешает обновлению остальных секций
+            failures.add("mentions")
+            return []
+
     def sync(self) -> SyncResult:
         """Полный синк всех секций в одном прогоне (для `jwu sync`).
 
@@ -2262,14 +2837,18 @@ class Service:
         run_id = self.store.start_sync_run(views)
         counts: dict[str, int] = {}
         new_mentions: list[Mention] = []
+        failures: set[str] = set()
         if self.tasks_client is not None:
-            counts |= self._sync_tasks(run_id, ["mine"])
+            counts |= self._sync_tasks(run_id, ["mine"], failures)
             # Упоминания живут отдельной сущностью, вне снапшотов и дельт (см.
             # collect_mentions): их «изменение» — это появление нового упоминания.
-            new_mentions = self.collect_mentions()
-            counts["mentions"] = len(new_mentions)
+            new_mentions = self._sync_mentions(failures)
+            if "mentions" not in failures:
+                counts["mentions"] = len(new_mentions)
         if self.pr_client is not None:
-            counts |= self._sync_prs(run_id, ["mine", "review"])
+            counts |= self._sync_prs(run_id, ["mine", "review"], failures)
+        if not views:
+            failures.add("configuration")
         # counts фиксируем ДО compute_changes: детекция исчезновения (gone/pr_gone)
         # опирается на надёжность прогона по counts, а ради «вкладка реально пуста»
         # vs «фетч упал» это должно быть видно уже для текущего прогона.
@@ -2279,28 +2858,30 @@ class Service:
         result = SyncResult(run_id=run_id, counts=counts, deltas=deltas,
                             new_mentions=new_mentions)
         self._notify_after_sync(result)
-        return result
+        return self._sync_health(result, failures, full=True)
 
     def sync_section(self, section: str) -> SyncResult:
         """Синк одной секции/вкладки: mine | mentions | prs_mine | prs_review."""
+        failures: set[str] = set()
         if section == "mentions":
             if self.tasks_client is None:
                 raise ValueError("В этом воркспейсе нет провайдера задач")
             run_id = self.store.start_sync_run(["mentions"])
-            counts = {"mentions": len(self.collect_mentions())}
+            mentions = self._sync_mentions(failures)
+            counts = {} if failures else {"mentions": len(mentions)}
             self.store.finish_sync_run(run_id, counts)
-            return SyncResult(run_id=run_id, counts=counts, deltas=[])
+            return self._sync_health(SyncResult(run_id=run_id, counts=counts, deltas=[]), failures, full=False)
         if section == "mine":
             if self.tasks_client is None:
                 raise ValueError("В этом воркспейсе нет провайдера задач")
             run_id = self.store.start_sync_run([section])
-            counts = self._sync_tasks(run_id, [section])
+            counts = self._sync_tasks(run_id, [section], failures)
         elif section in ("prs_mine", "prs_review"):
             if self.pr_client is None:
                 raise ValueError("В этом воркспейсе не подключён хостинг репозиториев")
             view = "mine" if section == "prs_mine" else "review"
             run_id = self.store.start_sync_run([f"prs:{view}"])
-            counts = self._sync_prs(run_id, [view])
+            counts = self._sync_prs(run_id, [view], failures)
         else:
             raise ValueError(f"Неизвестная секция: {section!r}")
         self.store.finish_sync_run(run_id, counts)  # counts до compute_changes (см. sync())
@@ -2308,7 +2889,7 @@ class Service:
         self.store.add_pending_changes(run_id, deltas)  # копим до явного закрытия
         result = SyncResult(run_id=run_id, counts=counts, deltas=deltas)
         self._notify_after_sync(result)
-        return result
+        return self._sync_health(result, failures, full=False)
 
     def _me_names(self) -> tuple[str, ...]:
         """Мои логин и отображаемое имя — без сети, если личность уже известна."""
@@ -2331,9 +2912,11 @@ class Service:
         """
         import os
 
-        from . import bot, daemon, notify
+        from . import bot, notify
+        from .daemon_control import SingleInstance, wake
 
-        holder = daemon.SingleInstance().holder_pid()
+        instance = SingleInstance()
+        holder = instance.holder_pid()
         if holder and holder != os.getpid():
             # Бота уже читает демон: второй getUpdates даёт Telegram 409 и рвёт его опрос.
             raise notify.NotifyError(f"Бота читает демон jwu (pid {holder}) — ответы он забирает сам; "
@@ -2347,7 +2930,7 @@ class Service:
         names = self._me_names()
         return bot.process_updates(
             self.store, ws, self.cfg, sender, login=names[0] if names else "",
-            on_sync=lambda: daemon.kick() is not None,
+            on_sync=lambda: wake(instance.holder_pid()) is not None,
         )
 
     # --- уведомления после синка ------------------------------------------ #
@@ -2362,6 +2945,7 @@ class Service:
         return self._notifier
 
     NOTIFY_BACKLOG_META = "notify:backlog"   # отложенное тихим синком — уйдёт со следующим обычным
+    NOTIFY_UNKNOWN_PREFIX = "notify:backlog:unknown:"
 
     def _notify_after_sync(self, result: SyncResult) -> None:
         """Хук после ЛЮБОГО сетевого синка: отобрать важное и отправить. Никогда не бросает.
@@ -2372,20 +2956,23 @@ class Service:
         if not self.notifications_enabled:
             return
         try:
-            backlog = json.loads(self.store.get_workspace_meta(self.NOTIFY_BACKLOG_META) or "{}")
-        except ValueError:
-            backlog = {}
-        if getattr(self, "defer_notifications", False):
-            backlog.setdefault("deltas", []).extend(d.model_dump() for d in result.deltas)
-            backlog.setdefault("mentions", []).extend(m.model_dump() for m in result.new_mentions)
-            self.store.set_workspace_meta(self.NOTIFY_BACKLOG_META, json.dumps(backlog, ensure_ascii=False, default=str))
-            return
-        try:
+            deferred = getattr(self, "defer_notifications", False)
             sender = self.notifier()
-            if sender is None:
+            if not deferred and sender is None:
                 return
-            deltas = [Delta(**d) for d in backlog.get("deltas", [])] + list(result.deltas)
-            mentions = [Mention(**m) for m in backlog.get("mentions", [])] + list(result.new_mentions)
+            store = self.store
+            route = notify.delivery_route(store.workspace_id, sender)
+            if self.workspace and self.workspace.id != store.workspace_id:
+                route = ""
+            with store.job_write():
+                deltas, mentions = _read_backlog(store, route)
+                deltas.extend(result.deltas)
+                mentions.extend(result.new_mentions)
+                if not deltas and not mentions:
+                    return
+                batch = _save_backlog(store, deltas, mentions, route)
+            if deferred or not route:
+                return
             from . import notifyprefs
 
             slug = self.workspace.slug if self.workspace else ""
@@ -2393,14 +2980,38 @@ class Service:
             note = notify.build_notification(slug, deltas, mentions, kinds=prefs.kinds())
             note.roles = self._notification_roles(note)
             note = notifyprefs.filter_note(note, prefs)
-            texts = notify.format_messages(note, links=notify.links_from_config(self.cfg)) if note else []
-            for text in texts:      # в тихие часы — копится и уйдёт сводкой
-                notifyprefs.deliver(self.store, sender, text, prefs=prefs)
-            result.notified = bool(texts)
-            if backlog:
-                self.store.set_workspace_meta(self.NOTIFY_BACKLOG_META, "")
+            groups = notify.message_groups(note, links=notify.links_from_config(self.cfg)) if note else []
+            if not groups:
+                groups = [(None, [], [])]
+            while groups:
+                text, current_deltas, current_mentions = groups.pop(0)
+                key = Service.NOTIFY_UNKNOWN_PREFIX + batch["id"]
+                with store.job_write():
+                    if route != notify.delivery_route(store.workspace_id, sender):
+                        return
+                    # Пока получали роли или отправляли, другой синк мог забрать
+                    # остаток или дополнить его. Новая версия остаётся в очереди.
+                    if json.loads(store.get_workspace_meta(self.NOTIFY_BACKLOG_META) or "{}") != batch:
+                        return
+                    batch = _save_backlog(store, [d for _, ds, _ in groups for d in ds],
+                                          [m for _, _, ms in groups for m in ms], route)
+                    if text is None:
+                        return
+                    store.write_workspace_meta_locked(key, json.dumps({"route": route, "text": text}))
+                full_key = store.workspace_meta_key(key)
+                try:
+                    notifyprefs.deliver(store, sender, text, prefs=prefs)
+                except Exception as exc:
+                    if not getattr(exc, "delivery_unknown", False):
+                        with store.job_write():
+                            rest_deltas, rest_mentions = _read_backlog(store, route)
+                            _save_backlog(store, current_deltas + rest_deltas, current_mentions + rest_mentions, route)
+                            store.conn.execute("DELETE FROM meta WHERE key = ?", (full_key,))
+                    raise
+                result.notified = True
+                store.delete_meta(full_key)
         except Exception as exc:  # noqa: BLE001
-            logging.getLogger(__name__).warning("уведомление после синка не ушло: %s", exc)
+            logging.getLogger(__name__).warning("сбой уведомления после синка: %s", type(exc).__name__)
 
     def _notification_roles(self, note: "notify.Notification") -> dict:
         """Моя роль по каждому ключу уведомления + кто перевёл статус и на ком задача.
@@ -2435,8 +3046,39 @@ class Service:
                 mention_keys=[m.task_key for m in note.mentions], status=status,
             )
         except Exception as exc:  # noqa: BLE001
-            logging.getLogger(__name__).warning("роли для уведомления не вычислены: %s", exc)
+            logging.getLogger(__name__).warning("роли для уведомления не вычислены: %s", type(exc).__name__)
             return {}
+
+    def pr_selection(self, project: str | None, repo: str | None, pr_id: int, *,
+                     brief: bool, page: str | None, start: int, limit: int | None) -> dict:
+        """Выборочное чтение PR без CI, истории и локальных работ."""
+        client = self.bitbucket
+        if client is None:
+            raise ValueError("Краткая карточка и страницы PR доступны только для Bitbucket")
+        if brief:
+            if page is not None or start or limit is not None:
+                raise ValueError("brief несовместим с page, start и limit")
+            pull = self.pr(pr_id, project=project, repo=repo)
+            return pull.model_dump(include={
+                "id", "project", "repository", "title", "state", "author", "source_branch",
+                "target_branch", "reviewers", "comment_count", "conflicted", "can_merge",
+            })
+        if page not in ("threads", "commits"):
+            raise ValueError("Укажите page: threads или commits")
+        if limit is None:
+            limit = 5 if page == "threads" else 25
+        if type(start) is not int or start < 0 or type(limit) is not int or not 1 <= limit <= 100:
+            raise ValueError("Нужны start >= 0 и limit от 1 до 100")
+        default_project, default_repo = self.default_pr_ref()
+        project, repo = project or default_project, repo or default_repo
+        items, meta = client.pr_section(project, repo, pr_id, page, start=start, limit=limit,
+                                        single_page=True)
+        result = {"id": pr_id, "project": project, "repository": repo, "page": page, **meta}
+        if page == "threads":
+            result["comments"] = [c.model_dump() for c in items]
+        else:
+            result["commits"] = items
+        return result
 
     def pr_detail(self, project: str | None, repo: str | None, pr_id: int) -> "PRDetail":
         """Лениво: PR + статус конфликта + комменты (с дифф-контекстом) + коммиты."""
@@ -2445,40 +3087,41 @@ class Service:
         project = project or default_project
         repo = repo or default_repo
         pr = client.pr(project, repo, pr_id)
-        try:
-            comments = client.pr_comments(project, repo, pr_id)
-        except Exception:  # noqa: BLE001
-            comments = []
-        try:
-            commits = client.pr_commits(project, repo, pr_id)
-        except Exception:  # noqa: BLE001
-            commits = []
+        pages = {}
+        if isinstance(client, BitbucketClient):
+            comments, pages["threads"] = client.pr_section(project, repo, pr_id, "threads")
+            commits, pages["commits"] = client.pr_section(project, repo, pr_id, "commits")
+        else:
+            try:
+                comments = client.pr_comments(project, repo, pr_id)
+            except Exception:  # noqa: BLE001
+                comments = []
+            try:
+                commits = client.pr_commits(project, repo, pr_id)
+            except Exception:  # noqa: BLE001
+                commits = []
         # head-коммит, сборки по нему и «в очереди CI» — как в синке (ошибки глушатся там же)
         self._fill_builds(pr)
+        self.store.attach_ci_history([pr])
         tasks = [t for c in comments for t in c.tasks]
         pr.tasks_open = sum(1 for t in tasks if not t.resolved)
         pr.tasks_resolved = sum(1 for t in tasks if t.resolved)
         task_key = self._task_key_from_pr(pr)
-        if comments:   # комменты уже на руках — разложить новые круги ревью в историю PR
-            from .reviewhist import PRRef
-
-            try:
-                self._import_review_sources(PRRef(pr_id, project, repo), comments)
-            except Exception:  # noqa: BLE001 — история — побочный продукт, PR показываем всё равно
-                pass
         notes = self.store.get_notes(pr_note_key(project, repo, pr_id))
         if task_key:
             notes += self.store.get_notes(task_key)
-        return PRDetail(pr=pr, comments=comments, commits=commits, notes=notes, task_key=task_key)
+        return PRDetail(pr=pr, comments=comments, commits=commits, notes=notes, task_key=task_key,
+                        pages=pages)
 
     def pr_attachments_dir(self, project: str, repo: str, pr_id: int) -> Path:
-        """Каталог по умолчанию для вложений PR: <tmp>/jwu/pr/<project>-<repo>-<id>."""
-        return Path(tempfile.gettempdir()) / "jwu" / "pr" / f"{project}-{repo}-{pr_id}"
+        return (self._attachment_root() / "bitbucket" / (_safe_filename(project) or "project")
+                / (_safe_filename(repo) or "repo") / str(pr_id))
 
     def download_pr_attachments(
         self, project: str | None, repo: str | None, pr_id: int, *,
         dest: Optional[Path] = None, detail: "PRDetail | None" = None,
         kinds: Optional[list[str]] = None,
+        low_disk_ok: bool = False,
     ) -> list[tuple[PRAttachment, Path]]:
         """Скачать файлы из описания PR и комментов (скриншоты ревьюверов) в dest.
 
@@ -2491,20 +3134,9 @@ class Service:
         project = project or default_project
         repo = repo or default_repo
         detail = detail or self.pr_detail(project, repo, pr_id)
-        wanted = set(kinds) if kinds is not None else set(DOWNLOADABLE_ATTACH_KINDS)
         items = list(detail.pr.attachments) + [a for c in detail.comments for a in c.attachments]
         dest = Path(dest) if dest is not None else self.pr_attachments_dir(project, repo, pr_id)
-        results: list[tuple[PRAttachment, Path]] = []
-        used: set[str] = set()
-        for att in items:
-            if att.kind not in wanted or not att.url:
-                continue
-            name = _safe_filename(att.name) or "attachment"
-            if name in used:  # одинаковые имена (image.png у каждого скрина) — развести хэшем
-                name = f"{att.path.split('/', 1)[0]}-{name}"
-            used.add(name)
-            results.append((att, client.download_attachment(att.url, dest / name)))
-        return results
+        return self._download_files(client, items, dest, kinds, low_disk_ok)
 
     def build_statuses_for_pr(self, project: str, repo: str, pr_id: int) -> list[BuildStatus]:
         """Статусы CI-сборок по head-коммиту PR (то, что видно на странице PR)."""
@@ -2521,17 +3153,56 @@ class Service:
         тестов, очередь CI и автотесты от аддона — то, что отдают ``jwu builds`` / ``jwu_builds``."""
         pr = self._require_prs().pr(project, repo, pr_id)
         self._fill_builds(pr)
+        if self.store is not None:
+            self.store.attach_ci_history([pr])
         tests = pr.autotests
         key = self.queue_error_key()
         return {
             "pr": pr.id, "project": pr.project, "repo": pr.repository, "commit": pr.latest_commit,
             "builds": [b.model_dump() for b in pr.builds],
             "build_state": pr.build_state,
+            "ci_unavailable": pr.ci_unavailable,
+            "queue_unavailable": pr.queue_unavailable,
+            "queue_checked": pr.queue_checked,
+            "ci_history": pr.ci_history,
+            "ci_warning": pr.ci_warning,
             "build_queued": pr.build_queued,
             "autotests": {**tests.model_dump(), "summary": tests.summary()} if tests else None,
-            "queue_error": (self.store.get_meta(key) or "") if key else "",
+            "queue_error": self._queue_error if hasattr(self, "_queue_error") else
+                           ((self.store.get_meta(key) or "") if key else ""),
             "review": self.review_brief(pr.project, pr.repository, pr.id),
         }
+
+    def task_builds(self, issue: Issue) -> tuple[dict[str, list[BuildStatus]], dict[str, dict]]:
+        """До пяти OPEN-PR. Пустой список означает успешный ответ; при отказе есть только статус."""
+        from collections import Counter
+
+        counts = Counter(p.id for p in issue.pull_requests)
+        rows = {}
+        for index, link in enumerate(issue.pull_requests):
+            if link.status != "OPEN":
+                continue
+            match = _BITBUCKET_PR_URL_RE.search(link.url) or _GITHUB_PR_URL_RE.search(link.url)
+            key = link.id if link.id and counts[link.id] == 1 else ""
+            if match:
+                project, repo, number = match.groups()
+                pr = PR(project=project, repository=repo, id=int(number))
+                self._fill_commit_builds(pr)
+                key = key or f"{project}/{repo}#{number}"
+            else:
+                pr = PR(id=0, ci_unavailable=True)
+            if not key or key in rows:
+                key = f"pull_requests[{index}]"
+            rows[key] = (index, pr)
+            if len(rows) == 5:
+                break
+        if self.store is not None:
+            self.store.attach_ci_history([pr for _, pr in rows.values()])
+        builds = {key: pr.builds for key, (_, pr) in rows.items() if not pr.ci_unavailable}
+        status = {key: {"index": index, "commit": pr.latest_commit, "ci_unavailable": pr.ci_unavailable,
+                        "ci_history": pr.ci_history, "ci_warning": pr.ci_warning}
+                  for key, (index, pr) in rows.items()}
+        return builds, status
 
     def build_statuses_for_pr_url(self, url: str) -> list[BuildStatus]:
         """Статусы сборок по URL PR из карточки задачи (парсит project/repo/id из URL)."""

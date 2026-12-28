@@ -164,7 +164,13 @@ def test_ssh_requires_session_workspace_and_clears_removed_grants(stand, command
     assert "error" in _call(grant_id=pending)
     store.add_workspace_path(store.workspace_id, str(tmp_path))
     assert _call(grant_id=pending)["status"] == "requested"
-    store.delete_workspace(store.workspace_id)
+    from jwu.core.workspace_removal import preview
+    store.create_workspace("another")
+    assert preview(store, store.workspace_id)["blocked"]
+    with store.conn:
+        store.conn.execute("UPDATE ssh_grants SET expires_at=0 WHERE id=?", (pending,))
+    token = preview(store, store.workspace_id)["preview_token"]
+    store.delete_workspace(store.workspace_id, preview_token=token, user_approved=True)
     assert not store.conn.execute("SELECT 1 FROM ssh_grants WHERE id = ?", (pending,)).fetchone()
     assert not commands
 

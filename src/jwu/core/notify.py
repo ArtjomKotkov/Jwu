@@ -18,11 +18,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import html
+import json
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import TYPE_CHECKING, Iterable, Optional
+from uuid import uuid4
 
 from .models import Delta, Issue, Mention, PR
 
@@ -228,19 +231,6 @@ def _who(kind: str, detail: str) -> str:
     return ""
 
 
-def item_block(key: str, who: str, body: str, *, links: Optional[Links], quote: bool = False,
-               body_limit: int = 110) -> list[str]:
-    """Элемент секции: строка «ключ · кто» и ниже курсивом заголовок либо цитата."""
-    head = _key_html(key, links)
-    if who:
-        head += f" · {html.escape(_short(who, 60))}"
-    lines = [head]
-    if body:
-        text = html.escape(_short(body, body_limit))
-        lines.append(f"<i>«{text}»</i>" if quote else f"<i>{text}</i>")
-    return lines
-
-
 def section(title: str, items: list[list[str]]) -> list[str]:
     """Секция: пустая строка, жирный заголовок, пустая строка, элементы через пустую."""
     out = ["", f"<b>{title}</b>"]
@@ -406,7 +396,7 @@ def _cards(deltas: list[Delta], mentions: list[Mention], roles: dict[str, Role],
     return out
 
 
-def format_messages(note: Notification, *, links: Optional[Links] = None) -> list[str]:
+def message_groups(note: Notification, *, links: Optional[Links] = None):
     """HTML-сообщения для Telegram. С ролями — два: «Моё» и «Участвую» (пустое не шлётся);
     без ролей — одно. В каждом — шапка и карточки по задаче или PR со всеми её событиями."""
     stamp = datetime.now().strftime("%d.%m %H:%M")
@@ -418,10 +408,16 @@ def format_messages(note: Notification, *, links: Optional[Links] = None) -> lis
             deltas = [d for d in note.deltas if mine(d.key) is pick]
             mentions = [m for m in note.mentions if mine(m.task_key) is pick]
             if deltas or mentions:
-                out.append("\n".join([f"🔔 <b>{ws + ' · ' if ws else ''}{title}</b> · {stamp}"]
-                                     + _cards(deltas, mentions, note.roles, links)))
+                text = "\n".join([f"🔔 <b>{ws + ' · ' if ws else ''}{title}</b> · {stamp}"]
+                                 + _cards(deltas, mentions, note.roles, links))
+                out.append((text, deltas, mentions))
         return out
-    return ["\n".join([f"🔔 <b>{ws}</b> · {stamp}"] + _cards(note.deltas, note.mentions, {}, links))]
+    text = "\n".join([f"🔔 <b>{ws}</b> · {stamp}"] + _cards(note.deltas, note.mentions, {}, links))
+    return [(text, note.deltas, note.mentions)]
+
+
+def format_messages(note: Notification, *, links: Optional[Links] = None) -> list[str]:
+    return [text for text, _, _ in message_groups(note, links=links)]
 
 
 def format_message(note: Notification, *, links: Optional[Links] = None) -> str:
@@ -497,10 +493,58 @@ def notifier_from_config(cfg: "Config"):
 
     for addon in addons.active():
         for make in (addon.call("facades", default={}) or {}).values():
-            sender = make(cfg)
+            from ..addon_api import _config
+            sender = make(_config(cfg, ("telegram.token", "telegram.backup_token") if addon.name == "telegram" else ()))
             if sender is not None:
                 return sender
     return None
+
+
+def delivery_route(workspace_id: int, sender) -> str:
+    """Opaque destination for durable state. Switching between the same two bots is safe."""
+    chat = str(getattr(sender, "chat_id", "") or "")
+    bots = [getattr(sender, "first", sender)]
+    if hasattr(sender, "second"):
+        bots.append(sender.second)
+    tokens = [getattr(bot, "token", "") for bot in bots]
+    if (not workspace_id or not chat or not all(tokens)
+            or any(str(bot.chat_id) != chat for bot in bots)):
+        return ""
+    payload = json.dumps(["route-v1", workspace_id, chat, sorted(tokens)])
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def message_route(workspace_id: int, sender) -> str:
+    """Unlike new sends, references to existing messages belong to one bot."""
+    route = delivery_route(workspace_id, sender)
+    if not route:
+        return ""
+    bot = getattr(sender, "first", sender)
+    return hashlib.sha256(f"{route}:{bot.token}".encode()).hexdigest()
+
+
+def enqueue_sync_report(store, slug, chat_id, role, sender) -> None:
+    """Coalesce requests only within one route; keep displaced unbound requests."""
+    from . import syncstate
+
+    with store.job_write():
+        ws = store.get_workspace_by_slug(slug)
+        if not ws or ws.archived:
+            raise ValueError("Неизвестный workspace для /sync")
+        pending = syncstate.requests(store)
+        route = delivery_route(ws.id, sender)
+        previous = pending.get(slug)
+        if previous and (not isinstance(previous, dict) or not route or previous.get("route") != route):
+            syncstate._put(store, f"daemon:held_request:{uuid4().hex}", json.dumps({slug: previous}))
+        pending[slug] = {"id": uuid4().hex, "wid": ws.id, "chat": str(chat_id), "role": role, "route": route}
+        syncstate._put(store, syncstate.SYNC_REQUEST_META, json.dumps(pending))
+
+
+def private_chat(msg: dict, chat_id: str) -> bool:
+    """Group membership does not authorize commands, notes or callbacks."""
+    chat = msg.get("chat") or {}
+    return (str(chat_id).isdigit() and int(chat_id) > 0 and str(chat.get("id")) == str(chat_id)
+            and chat.get("type", "private") == "private")
 
 
 def build_notification(workspace: str, deltas: Iterable[Delta], mentions: Iterable[Mention] = (),
@@ -522,7 +566,7 @@ def parse_incoming(update: dict, *, chat_id: str) -> Optional[tuple[str, str]]:
     «PROJ-1 текст» — к этому ключу. Всё остальное — не заметка.
     """
     msg = update.get("message") or {}
-    if str((msg.get("chat") or {}).get("id", "")) != str(chat_id):
+    if not private_chat(msg, chat_id):
         return None
     text = " ".join((msg.get("text") or "").split())
     if not text:

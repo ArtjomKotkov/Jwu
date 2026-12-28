@@ -68,7 +68,7 @@ def test_process_updates_commands_notes_and_replies(tmp_path):
     assert [bool(r.get("reply_to_message_id")) for r in replies] == [False, False, False, False, True, True, False]
     texts = [r["text"] for r in replies]
     assert "<b>Команды</b>" in texts[0]
-    assert "демон не запущен" in texts[1] and "1 ок" in texts[1]
+    assert "демон не запущен" in texts[1] and "1 ок" not in texts[1]
     assert texts[2].startswith("🔄 Синк запущен")
     assert texts[3].startswith("Не знаю команду /stuck")   # кнопку и команду убрали
     assert texts[4].startswith("📝 записал в") and "P/r#7" in texts[4]
@@ -77,6 +77,24 @@ def test_process_updates_commands_notes_and_replies(tmp_path):
     assert [n.text for n in store.get_notes("P/r#7")] == ["поправил, жду ревью"]
     assert store.get_workspace_meta(notify.OFFSET_META) == "8"   # чужое сообщение тоже сдвигает offset
     store.close()
+
+
+def test_group_commands_callbacks_and_notes_are_rejected(tmp_path):
+    from types import SimpleNamespace
+
+    store, ws, cfg = _env(tmp_path)
+    sender = SimpleNamespace(chat_id="-42")
+    try:
+        for text in ("/sync", "/tasks", "AB-1 note"):
+            update = _msg(1, text, chat=-42)
+            assert bot.handle_update(update, store=store, ws=ws, cfg=cfg, sender=sender) is None
+        for data in ("np:g:qoff", "menu:today", "menu:addon:example:rb:send:2026-01-01", "upd:yes"):
+            query = {"message": {"chat": {"id": -42, "type": "group"}}, "data": data,
+                     "from": {"id": 42, "is_bot": False}}
+            assert bot.handle_callback({"callback_query": query}, store=store, cfg=cfg, sender=sender) is None
+        assert not store.get_notes("AB-1")
+    finally:
+        store.close()
 
 
 def test_sync_without_daemon_explains(tmp_path):
@@ -188,6 +206,21 @@ def test_today_uses_local_day_not_worklog_tz(tmp_path):
     store.close()
 
 
+def test_manual_poll_sync_checks_current_holder(monkeypatch):
+    from types import SimpleNamespace
+    from jwu.core import daemon_control
+    from jwu.core.service import Service
+
+    holders = iter([None, 123, None])
+    signals = []
+    monkeypatch.setattr(daemon.SingleInstance, "holder_pid", lambda self: next(holders))
+    monkeypatch.setattr(daemon_control.os, "kill", lambda pid, sig: signals.append((pid, sig)))
+    monkeypatch.setattr(bot, "process_updates", lambda *a, on_sync, **kw: [on_sync(), on_sync()])
+    svc = SimpleNamespace(store=None, workspace=object(), cfg=None, notifier=object, _me_names=tuple)
+    assert Service.poll_telegram_replies(svc) == [True, False]
+    assert signals == [(123, daemon_control.signal.SIGUSR1)]
+
+
 def test_poll_replies_refused_while_daemon_reads_bot(tmp_path, monkeypatch):
     """Пока демон жив, другой процесс бота не читает — иначе Telegram 409 рвёт опрос демона."""
     from jwu.core.service import Service
@@ -271,6 +304,7 @@ def test_main_menu_counts_mentions_and_groups_connectors(tmp_path, monkeypatch):
 
     store, ws, cfg = _env(tmp_path)
     mod = types.ModuleType("fake")
+    mod.JWU_API = 4
     mod.menu_buttons = lambda: [("💼 Работа", "home"), ("💬 Чат", "chat", "connectors")]
     monkeypatch.setattr(addons, "_entry_points", lambda: [types.SimpleNamespace(
         name="fake", dist=types.SimpleNamespace(version="1"), load=lambda: mod)])

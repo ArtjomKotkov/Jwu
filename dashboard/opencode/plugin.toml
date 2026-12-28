@@ -1,0 +1,6 @@
+id = "jwu-dashboard-desktop"
+name = "Jwu Dashboard"
+version = "0.1.0"
+contract = "1.22"
+entry = "init.js"
+capabilities = ["embeds", "server-rpc"]

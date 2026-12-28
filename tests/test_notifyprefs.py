@@ -1,6 +1,9 @@
 """Настройки уведомлений: группы и события, «Участвую», упоминания, тихие часы (общие и свои)."""
 
+import json
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, time
+from threading import Barrier
 
 import pytest
 
@@ -20,6 +23,7 @@ def store(tmp_path):
 
 class Tg:
     chat_id = "42"
+    token = "fixture"
 
     def __init__(self):
         self.sent = []
@@ -98,6 +102,142 @@ def test_deliver_holds_then_flushes_once(store):
     np.deliver(store, tg, "ночное", prefs=p, now=night)
     np.deliver(store, tg, "дневное", prefs=p, now=morning)
     assert "ночное" in tg.sent[-2][0] and tg.sent[-1][0] == "дневное"
+
+
+def _hold(store, text):
+    prefs = np.Prefs(quiet=np.Quiet(ranges=np.parse_ranges("22-09")))
+    return np.deliver(store, Tg(), text, prefs=prefs, now=datetime(2026, 11, 2, 23))
+
+
+def test_parallel_hold(store, tmp_path):
+    ready = Barrier(2, timeout=10)
+    workspace_id = store.workspace_id
+
+    def write(prefix):
+        other = Store(tmp_path / "s.db")
+        try:
+            other.use_workspace(workspace_id)
+            for i in range(10):
+                ready.wait()
+                assert _hold(other, f"{prefix}{i}") == "held"
+        finally:
+            other.close()
+
+    with ThreadPoolExecutor(2) as pool:
+        list(pool.map(write, "ab"))
+    assert sorted(i["text"] for i in np.held(store)) == [f"{p}{i}" for p in "ab" for i in range(10)]
+
+
+@pytest.mark.parametrize("outcome", ["success", "rejected", "unknown", "interrupted"])
+def test_flush_claim_survives_restart(store, tmp_path, outcome, monkeypatch):
+    monkeypatch.setattr(np, "HELD_MAX", 1)  # при отказе надо сохранить обе принятые записи
+    _hold(store, "first")
+    original = np.held(store)
+    other = Store(tmp_path / "s.db")
+    other.use_workspace(store.workspace_id)
+
+    class Sender(Tg):
+        def send(self, text, **kw):
+            assert "first" in text and not store.conn.in_transaction
+            assert np.unknown_count(other) == 1
+            assert np.flush(other, Tg()) == 0
+            _hold(other, "later")
+            if outcome == "interrupted":
+                raise KeyboardInterrupt
+            if outcome != "success":
+                error = RuntimeError("send")
+                error.delivery_unknown = outcome == "unknown"
+                raise error
+
+    try:
+        if outcome == "success":
+            assert np.flush(store, Sender()) == 1
+        else:
+            with pytest.raises(KeyboardInterrupt if outcome == "interrupted" else RuntimeError):
+                np.flush(store, Sender())
+    finally:
+        other.close()
+
+    reopened = Store(tmp_path / "s.db")
+    try:
+        reopened.use_workspace(store.workspace_id)
+        expected = ["first", "later"] if outcome == "rejected" else ["later"]
+        assert [item["text"] for item in np.held(reopened)] == expected
+        assert np.flush(reopened, Tg()) == len(expected)
+        assert np.flush(reopened, Tg()) == 0
+        pending = outcome in ("unknown", "interrupted")
+        assert np.unknown_count(reopened) == int(pending)
+        if pending:
+            records = reopened.meta_items(reopened.workspace_meta_key(np.UNKNOWN_PREFIX))
+            assert [json.loads(value) for value in records.values()] == [original]
+    finally:
+        reopened.close()
+
+
+class UnknownSender(Tg):
+    def send(self, text, **kw):
+        error = RuntimeError("send")
+        error.delivery_unknown = True
+        raise error
+
+
+def test_unknown_summaries_are_separate_and_workspace_scoped(store):
+    for prefix in ("a", "b"):
+        _hold(store, prefix + "1")
+        _hold(store, prefix + "2")
+        with pytest.raises(RuntimeError):
+            np.flush(store, UnknownSender())
+    assert np.unknown_count(store) == 2
+    assert np.flush(store, Tg()) == 0
+    store.use_workspace(store.create_workspace("other").id)
+    assert np.unknown_count(store) == 0
+
+
+def test_deliver_unknown_applies_only_to_attempted_message(store):
+    _hold(store, "previous")
+    with pytest.raises(np.PrefsError) as caught:
+        np.deliver(store, UnknownSender(), "new")
+    assert not getattr(caught.value, "delivery_unknown", False)
+    assert caught.value.__cause__.delivery_unknown
+    assert np.unknown_count(store) == 1
+    with pytest.raises(RuntimeError) as direct:
+        np.deliver(store, UnknownSender(), "new")
+    assert direct.value.delivery_unknown
+
+
+def test_full_queue_rejects_new_item_explicitly(store, monkeypatch):
+    monkeypatch.setattr(np, "HELD_MAX", 1)
+    _hold(store, "first")
+    with pytest.raises(np.PrefsError, match="переполнена"):
+        _hold(store, "second")
+    assert [item["text"] for item in np.held(store)] == ["first"]
+
+
+def test_quiet_route_isolates_legacy_workspace_chat_and_pair(store):
+    from jwu.builtin.telegram.transport import FallbackNotifier
+
+    a, b = Tg(), Tg()
+    a.role, b.role = "main", "backup"
+    a.offset_meta, b.offset_meta = "a", "b"
+    b.token = "secondary"
+    pair = FallbackNotifier(a, b)
+    store.set_workspace_meta(np.HELD_META, '[{"ts":"01:00","text":"legacy"}]')
+    prefs = np.Prefs(quiet=np.Quiet(ranges=np.parse_ranges("22-09")))
+    np.deliver(store, pair, "first", prefs=prefs, now=datetime(2026, 11, 2, 23))
+    queue = store.get_workspace_meta(np.HELD_META)
+    assert "fixture" not in queue and "secondary" not in queue
+    assert np.flush(store, a) == 0
+    home = store.workspace_id
+    store.use_workspace(store.create_workspace("other").id)
+    store.set_workspace_meta(np.HELD_META, queue)
+    assert np.flush(store, pair) == 0
+    store.use_workspace(home)
+    b.token = "changed"
+    assert np.flush(store, pair) == 0
+    b.token = "secondary"
+    assert np.flush(store, pair.swapped()) == 1
+    assert "first" in b.sent[0][0] and "legacy" not in b.sent[0][0]
+    assert np.held(store) == [{"ts": "01:00", "text": "legacy"}]
 
 
 def test_filter_note_participate_and_mentions():

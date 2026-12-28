@@ -1,82 +1,184 @@
-# Задачи, PR и память
+# Задачи, PR и заметки
 
-## Чтение
+[Руководства](README.md) · [Работа над задачей](workflow.md) · [История ревью](review-history.md)
 
-```bash
-jwu tasks --view mine|mentions · jwu task ACME-1 · jwu attachments ACME-1 --download
-jwu prs --view mine|review · jwu pr 42 --project ACME --repo shop-api [--diff [--numbered]] [--download]
-jwu attachments ACME-1 --download -k video  # видео — только явно, оно тяжёлое
-jwu video-frames <видео> --every 3 [--from 0:30 --to 1:10]   # кадры + контактный лист 4×4
-jwu builds 42 · jwu build 42            # CI PR (сборки, очередь, автотесты) и разбор падения
-jwu pr-autotests-run 42 [-o maxfail=10]   # запустить автотесты PR (если источник умеет) — после «да»
-jwu branches [ACME-1]                       # локальные ветки по задаче во всех репозиториях
-jwu mentions list --unseen · jwu mentions read --all · jwu mentions archive --older-than 30
-jwu action day-analyze --brief              # контекст + промпт для дневной сводки (изменения — с прошлого анализа)
+Начните с карточки задачи и связанных PR. Решения можно сохранить локально,
+а комментарий, новый PR или запись времени отправить после проверки.
+В примерах `demo` — воркспейс, `DEMO` — проект, `app` — репозиторий.
+Доступные операции зависят от провайдера и [аддонов](addons.md).
+
+## Найти задачу и проверить PR
+
+```sh
+jwu -W demo tasks --view mine
+jwu -W demo task DEMO-12
+jwu -W demo branches DEMO-12
+jwu -W demo prs --view review
+jwu -W demo pr 42 --project DEMO --repo app
+jwu -W demo pr 42 --project DEMO --repo app --diff --numbered
 ```
 
-**Сборки и автотесты.** `jwu builds` показывает сборки на последнем коммите PR, стоит ли сборка
-ветки в очереди Jenkins и автотесты PR, если их состояние сообщает аддон: «в очереди 10 ч ·
-обычно ~2 ч 52 мин», «идут», «не запускали», «упали». Сборки, которые не тесты (ИИ-ревью,
-боты), задаются маской — `jwu workspace setting builds.not_tests "*ai-review*"`: они видны, но не
-красят PR. Очередь Jenkins без прав у токена — предупреждение в `jwu builds` и `jwu doctor`.
+`tasks --view mentions` показывает задачи с упоминаниями, `prs --view mine` —
+ваши PR. Для непрочитанных упоминаний есть `mentions list --unseen`.
+`mentions read --all` отмечает все прочитанными, `mentions archive --older-than 30`
+убирает старые. Для разбора дня `action day-analyze --brief` запускает
+синхронизацию и собирает события, требующие внимания.
 
-**Запись экрана в задаче.** Агент видео не смотрит, а кадры — да: `jwu video-frames` режет
-видео на кадры через заданный шаг на нужном отрезке и собирает **контактный лист** — сетку
-миниатюр на одной картинке. Сначала лист (что происходит и где), потом нужные кадры целиком,
-при необходимости — второй проход с мелким шагом вокруг интересного момента. Нужен системный
-ffmpeg (`brew install ffmpeg`); если он собран с `drawtext`, время подписано прямо на кадре,
-иначе — в `frames.json` рядом с кадрами.
+В OpenCode `jwu_task` с `brief=true` вернёт основные поля. Для описания и
+обсуждения запросите полную карточку. Проверьте `comments_incomplete`;
+для чтения по страницам начните с `comments_offset=0` и передавайте `next`
+как новое смещение до `next=null`. Для PR укажите проект, репозиторий и номер:
+в разных репозиториях номера совпадают.
 
-## Память
+### Вложения и записи экрана
 
-**Работы (jobs)** — журнал одного цикла правок: фазы, баги, прогоны тестов, решения, ревью.
-`jwu job add` прикладывает ветку и коммит HEAD (читает `.git`, в git ничего не пишет).
-`jwu job handoff <id>` собирает самодостаточный промпт для следующей сессии; `jwu job done`
-кладёт выжимку в контекст задачи и PR.
-
-**Заметки-контекст** живут на любом ключе — задаче, PR (`ACME/shop-api#42`), ветке — и
-всплывают там, где сущность открывают: карточка задачи и PR, дашборд, дневной анализ,
-handoff. Вид `status` — одна закреплённая строка «почему висит».
-
-```bash
-jwu note ACME/shop-api#42 "ждём ответа по таймауту" --kind status
-jwu notes ACME-1 · jwu note ACME-1 "порт делаем в 2.4" --kind decision
+```sh
+jwu -W demo attachments DEMO-12
+jwu -W demo attachments DEMO-12 --download
+jwu -W demo attachments DEMO-12 --download -k video
+jwu -W demo video-frames recording.mp4 --every 3 --from 0:30 --to 1:10
 ```
 
-**Локальные фичи** — мини-трекер для контуров без Jira: `jwu feature add|list|status|edit`.
+Вторая команда скачивает вложения, кроме видео. Для видео нужен явный выбор.
+В последней команде подставьте путь к скачанной записи. Нужен `ffmpeg`:
+сначала посмотрите сетку миниатюр 4×4, затем отдельные кадры. Если `drawtext`
+недоступен, время кадра есть в `frames.json`. Для списка без скачивания в
+MCP используйте `jwu_attachments_list` или `jwu_pr_attachments_list`.
 
-## Запись наружу
+### Сборки
 
-Всё, что уходит в Jira, Bitbucket, GitHub или Confluence, — только по явному
-подтверждению: в CLI без `--yes` команда показывает превью и ничего не пишет.
-
-| Что | Команды |
-|---|---|
-| задачи Jira | `issue create\|link\|transition\|attach`, `issue edit` (поля; **удаления задач нет**) |
-| комменты в задачах | `comment`, `comment-edit`, `comment-delete` (Support — только с `--to-client`) |
-| время | `worklog`, `worklog-chain`, `worklog-edit`, `worklog-delete`, `worklog-tz` |
-| PR | `pr-create`, `pr-edit` (заголовок/описание), `pr-review approve\|needs-work\|unapprove` |
-| комменты в PR | `pr-comment` (общий, ответ в тред, на строку), `pr-comment-edit`, `pr-comment-delete` |
-| задачи на комментах PR | `pr-task list\|add\|done\|reopen\|edit\|delete` (до 10 слов) |
-
-Править и удалять jwu даёт **только своё** — на чужое отказ ещё до запроса на запись.
-
-### Трекинг времени цепочкой
-
-```bash
-jwu worklog-tz МСК                                   # один раз: пояс воркспейса
-jwu worklog-chain --start 10:00 \
-  --item "DEMO-1|1h|обновил пример" \
-  --item "DEMO-2|30m|Ревью"
+```sh
+jwu -W demo builds 42 --project DEMO --repo app
+jwu -W demo build 42 --project DEMO --repo app
 ```
 
-Каждый ворклог начинается там, где закончился предыдущий, — время дня идёт сплошным
-отрезком. Без `--yes` — план «с · по · длительность» и пересечения с уже затреканным; при
-ошибке запись останавливается, чтобы цепочка не порвалась молча.
+`builds` показывает статусы на текущем HEAD, очередь CI и доступные через
+аддон сведения об автотестах. `build` помогает разобрать падение; подробности
+Jenkins требуют доступа к нему. При `ci_unavailable` или `queue_unavailable`
+статус неизвестен. Дождитесь связи и сверьте очередь и HEAD перед запуском.
+Для настройки масок `builds.not_tests` см. [Dashboard](dashboard.md).
 
-### Коммент на строку
+`pr-autotests-run` запускает тесты через аддон. Согласуйте запуск, PR, полный
+SHA для `--expected-head` и параметры, например `-o maxfail=10`. Изменился
+HEAD — проверьте новую ревизию перед запуском.
 
-`--line` — номер строки новой версии файла (правый номер в `jwu pr <id> --diff --numbered`),
-тип строки (ADDED/CONTEXT/REMOVED) jwu берёт из диффа PR. Строки нет в диффе — ошибка до
-отправки; удалённая строка — `--side FROM` и номер старой версии. Не привязался — jwu скажет
-сразу после отправки.
+## Сохранить контекст локально
+
+В [журнале работы](workflow.md#проверки-и-журнал) удобно хранить проверки
+и решения одного цикла. Заметка по задаче, PR или ветке доступна и в следующих
+циклах. `status` закрепляет короткое объяснение задержки.
+
+```sh
+jwu -W demo note 'DEMO/app#42' "Ждём ответа о формате даты" --kind status
+jwu -W demo note DEMO-12 "В CSV сохраняем часовой пояс" --kind decision
+jwu -W demo notes DEMO-12
+```
+
+Без Jira можно вести локальные фичи: `feature add`, `feature list`,
+`feature edit`, `feature status`. При создании работы укажите `--feature`.
+
+## Публикация
+
+В OpenCode проверьте воркспейс, адресата, видимость, точный текст или список
+файлов и подтвердите действие. В CLI часть команд запрашивает подтверждение
+интерактивно. Для просмотра используйте явное превью, где оно доступно.
+`--yes` разрешает запись без дополнительного вопроса. После отправки сверьте
+результат по ID. При таймауте или частичном успехе сначала перечитайте объект.
+
+### Jira и Support
+
+```sh
+jwu -W demo issue create --project DEMO --summary "Добавить экспорт CSV" --dry-run --json
+jwu -W demo comment DEMO-12 --text "Проверен экспорт с фильтрами." --dry-run
+```
+
+- **Создание.** `jwu_issue_create_meta` показывает типы и обязательность полей.
+  Для `--custom-fields` подставьте ID своего проекта, например
+  `{"customfield_101":"reviewer","customfield_102":"DEMO-12"}`.
+  В `jwu_issue_create_preview` или CLI сверьте `check.server`, `fields`
+  и `check.problems`. Jira может применять дополнительные правила.
+  После согласия используйте `--yes --expected-plan PLAN_ID` без `--dry-run`
+  или `jwu_issue_create` с `dry_run=false` и `expected_plan` из `check.plan_id`.
+- **Комментарий.** В `jwu_comment_preview` проверьте `client_facing`.
+  В Support текст увидит клиент. Для отправки ему нужны `--to-client` в CLI
+  или `client_facing=true` в `jwu_comment` с `dry_run=false`.
+- **Вложения.** Удалите секреты, cookies и личные данные из логов, HAR и снимков.
+  В `jwu_issue_attach_preview` сверьте имена, размеры, SHA-256 и аудиторию.
+  Для `jwu_issue_attach` после согласия нужны `dry_run=false` и `expected_plan`
+  из `plan_id`. Файлы увидят все с доступом к задаче, включая клиента в Support.
+  Удалить задачу или вложение через Jwu нельзя.
+- **Изменения.** Для полей, связей и переходов есть `issue edit`, `issue link`,
+  `issue transition`. Сначала проверьте доступные переходы и условия проекта.
+  Править и удалять можно свои комментарии: `comment-edit`, `comment-delete`.
+
+### Создать PR и назначить ревьюеров
+
+Для уже отправленной ветки можно подготовить PR по журналу работы:
+
+```sh
+jwu -W demo pr-create --project DEMO --repo app --from export-csv --to main --from-job 7 --dry-run
+```
+
+В `jwu_pr_create_preview` явно укажите `source` и `target`. Проверьте заголовок,
+описание и ревьюеров. После согласия передайте `plan_id` как `expected_plan`
+в `jwu_pr_create`. Для назначенной работы с `from_job` нужен исходный
+`lifecycle_token`. При `job_linked=false` **PR уже создан**. Проверьте ссылку
+и привязку работы, не повторяйте создание. Для правки заголовка и описания
+есть `pr-edit`.
+
+Превью смены ревьюеров своего открытого PR в Bitbucket:
+
+```sh
+jwu -W demo pr-reviewers 42 --project DEMO --repo app --add alice --remove bob --json
+```
+
+Сверьте логины, состав до и после, HEAD и версию PR. Для применения добавьте
+`--yes --expected-plan PLAN_ID`. В MCP используйте `jwu_pr_reviewers_preview`,
+затем `jwu_pr_reviewers` с теми же списками, `dry_run=false`, `user_approved=true`
+и `expected_plan` из `plan_id`. При изменениях повторите превью.
+`response_uncertain` означает, что результат отправки неизвестен, даже если
+при повторном чтении состав совпал. Не повторяйте запрос автоматически.
+
+### Комментарии и статус ревью
+
+Для комментария на строку возьмите правый номер из `pr --diff --numbered`.
+Для удалённой строки укажите `--side FROM` и левый номер. Пример превью:
+
+```sh
+jwu -W demo pr-comment 42 --project DEMO --repo app --path src/export.py --line 18 \
+  --text "Как обрабатывается пустая таблица?" --dry-run
+```
+
+При отправке Jwu сверяет строку с diff. Если `anchored=false`, проверьте,
+где появился комментарий. Для ответа в обсуждении используйте `--reply-to ID`.
+В Bitbucket `pr-task` позволяет вести задачи на комментариях: `list`, `add`,
+`done`, `reopen`, `edit`, `delete`. Текст задачи — до 10 слов. Без `--comment`
+при создании задачи появится и новый комментарий.
+
+В MCP перед согласованием комментария или статуса (`approve`, `needs-work`,
+`unapprove`) получите HEAD через `jwu_pr_head`. Передайте `expected_head`,
+`user_approved=true` и точный адрес PR в `jwu_pr_comment` или `jwu_pr_review`.
+Для правки и удаления своего комментария дополнительно нужны `jwu_pr_comment_preview`
+и `expected_plan` из `plan_id`. При смене ревизии проверьте выводы заново.
+Решения по находкам можно сохранить в [истории ревью](review-history.md).
+
+## Записать время в Jira
+
+Проверьте дату, часовой пояс и уже записанное время. Для просмотра цепочки
+без отправки используйте `--json` без `--yes`:
+
+```sh
+jwu -W demo worklogs --on 2026-04-15 --json
+jwu -W demo worklog-chain --on 2026-04-15 --tz UTC --start 10:00 \
+  --item "DEMO-12|1h|Проверка экспорта" \
+  --item "DEMO-15|30m|Ревью" --json
+```
+
+Второй интервал начнётся в 11:00. Для перерыва начните отдельную цепочку.
+`worklog-tz` задаёт пояс воркспейса. В MCP для чтения пояса есть `jwu_worklog_zone`,
+для проверки плана — `jwu_worklog_preview`. Сверьте пересечения, тексты и итог.
+Перед согласованной записью перечитайте день. После неё проверьте `written`,
+`checks` и записи в Jira. При ошибке цепочка останавливается. `--reconcile-id`
+позволяет подтвердить локально ID одной неоднозначной записи без новой отправки.
+Правка или удаление своего ворклога (`worklog-edit`, `worklog-delete`)
+не сдвигает соседние интервалы.

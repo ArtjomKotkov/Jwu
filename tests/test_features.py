@@ -140,6 +140,7 @@ def test_features_are_isolated_between_workspaces(store):
 
 def _patch_cli(monkeypatch, tmp_path):
     db = tmp_path / "state.db"
+    monkeypatch.setenv("JWU_DB_PATH", str(db))
     monkeypatch.setattr(cli, "_open_store", lambda: Store(db))
     monkeypatch.setattr(cli, "_store", lambda: Store(db))
     monkeypatch.setattr(cli, "_WORKSPACE_ARG", None)

@@ -22,9 +22,19 @@ def env(tmp_path, monkeypatch):
     with TemporaryDirectory(dir=jobreports._temp_root()) as root, Store(tmp_path / "reports.db") as store:
         monkeypatch.setattr(jobreports, "_temp_root", lambda: Path(root))
         monkeypatch.setattr(jobreports.bounded_process, "run", lambda *a, **kw: (1, b"", b""))
-        job = store.create_job("REPORTS-1")
-        store.add_job_record(job.id, f"{todo.SESSION_MARK} «{_OWNER}»")
+        with store.job_write():
+            job = store.create_assigned_job("REPORTS-1", _OWNER, "", task_key="REPORTS-1",
+                                            notes=(f"{todo.SESSION_MARK} «{_OWNER}»",))
         yield store, job
+
+
+def test_old_report_owner_cannot_start_after_resume(env):
+    store, job = env
+    store.set_job_status(job.id, "paused", lifecycle_token=job.lifecycle_token)
+    store.reopen_job(job.id, lifecycle_token=store.get_job(job.id).lifecycle_token)
+    with pytest.raises(Keep, match="подтверждённый владелец"):
+        jobreports.start(store, job.id, _OWNER, "test")
+    assert not store.job_resources(job.id)
 
 
 def _new(store, job, purpose="test"):
@@ -48,6 +58,28 @@ def _preview(store, job, report, **kwargs):
 
 def _apply(store, job, plan, owner=_OWNER, approved=True):
     return jobcleanup.apply(store, job.id, session=owner, preview_token=plan["preview_token"], user_approved=approved)
+
+
+def test_sealed_history_survives_two_transfers_but_unfinished_report_is_not_adopted(env):
+    from jwu.core.job_transfer import transfer
+
+    store, job = env
+    sealed, unfinished = _new(store, job), _new(store, job)
+    ids = _ready(store, job, sealed)
+    pending = [unfinished]
+    for session in ("second", "third"):
+        args = dict(session=session, lifecycle_token=store.get_job(job.id).lifecycle_token)
+        token = transfer(store, job.id, **args)["preview_token"]
+        transfer(store, job.id, **args, preview_token=token, apply=True, writers_stopped=True, user_approved=True)
+        for report in pending:
+            with pytest.raises(Keep):
+                jobreports.ready(store, job.id, session, report["resource_id"], ids)
+        pending.append(jobreports.start(store, job.id, session, "test"))
+    assert not _preview(store, job, sealed)["preview_token"]
+    plan = jobcleanup.preview(store, job.id, session="third", resource_ids=[sealed["resource_id"]])
+    assert _apply(store, job, plan, owner="third")["removed"]
+    assert Path(unfinished["file"]).is_file()
+    assert not Path(sealed["file"]).exists()
 
 
 @pytest.mark.parametrize("purpose", _KIND)
@@ -81,7 +113,7 @@ def test_local_owner_cannot_adopt_a_path_or_use_another_jobs_evidence(env, tmp_p
     store, job = env
     legacy = tmp_path / "unmanaged"
     legacy.mkdir()
-    store.add_job_resource(job.id, "path", str(legacy))
+    store.add_job_resource(job.id, "path", str(legacy), session=_OWNER)
     with pytest.raises(JobWorktreeConflict, match="штатной командой"):
         store.add_job_resource(job.id, "report", str(legacy))
     with pytest.raises(Keep, match="подтверждённый владелец"):
@@ -149,7 +181,7 @@ def test_changed_report_cannot_be_resealed_and_new_owner_cannot_adopt_it(env):
     store.add_job_record(job.id, f"{todo.SESSION_MARK} «new-owner»")
     with pytest.raises(jobspace.JobSpaceError, match="тот же подтверждённый владелец"):
         _apply(store, job, plan)
-    with pytest.raises(Keep, match="этому владельцу"):
+    with pytest.raises(Keep, match="подтверждённый владелец"):
         jobreports.ready(store, job.id, "new-owner", report["resource_id"], ids)
     assert Path(report["file"]).read_text() == "changed"
 
@@ -159,7 +191,7 @@ def test_stand_config_is_kept_when_a_compose_resource_appears(env):
     report = _new(store, job, "stand")
     _ready(store, job, report)
     plan = _preview(store, job, report)
-    store.add_job_resource(job.id, "compose", "registered-stand")
+    store.add_job_resource(job.id, "compose", "registered-stand", session=_OWNER)
     result = _apply(store, job, plan)
     assert not result["removed"] and "зарегистрирован стенд" in result["kept"][0]["reason"]
     assert Path(report["file"]).is_file()
@@ -227,9 +259,11 @@ def test_unknown_arrival_between_unlink_and_rmdir_is_preserved_and_removal_not_c
 
 def test_cli_report_handoff_and_reconcile(env, monkeypatch):
     store, job = env
+    monkeypatch.setenv("JWU_DB_PATH", store.path)
     workspace = store.get_workspace(store.workspace_id)
     monkeypatch.setattr(cli, "_store", lambda: Store(store.path, store.workspace_id))
     monkeypatch.setenv("JWU_SESSION_NAME", _OWNER)
+    monkeypatch.setenv("JWU_LIFECYCLE_TOKEN", store.get_job(job.id).lifecycle_token)
     runner = CliRunner()
     jid = str(job.id)
     prefix = ["--workspace", workspace.slug, "job"]
@@ -254,6 +288,11 @@ def test_cli_report_handoff_and_reconcile(env, monkeypatch):
     assert run("reconcile", jid, "--resource-id", rid)["kept"]
     Path(report["file"]).unlink()
     Path(report["directory"]).rmdir()
-    outcome = run("reconcile", jid, "--resource-id", rid, "--apply")
+    run("reconcile", jid, "--resource-id", rid, "--apply", success=False)
+    assert store.job_resources(job.id)[0]["id"] == int(rid)
+    monkeypatch.setenv("JWU_LIFECYCLE_TOKEN", store.get_job(job.id).lifecycle_token)
+    preview = run("reconcile", jid, "--resource-id", rid)
+    assert preview["can_apply"]
+    outcome = run("reconcile", jid, "--resource-id", rid, "--apply", "--preview-token", preview["preview_token"])
     assert outcome["removed"][0]["ref"] == report["directory"] and not Path(report["directory"]).exists()
     assert store.get_job(job.id).status == "done"

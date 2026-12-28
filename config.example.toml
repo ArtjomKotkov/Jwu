@@ -1,22 +1,15 @@
-# ВНИМАНИЕ: с появлением воркспейсов этот файл почти не используется.
-#
-# Настройки интеграций (хосты, логины, project/repo) и секреты хранятся в БД —
-# ОТДЕЛЬНО для каждого воркспейса. Пишутся командой `jwu configure [-W <slug>]`,
-# смотрятся через `jwu workspace show`. Старый config.toml и секреты из keyring
-# переезжают в воркспейс «Работа» автоматически при первом запуске (или вручную:
-# `jwu workspace migrate`); keyring при этом не чистится и остаётся фолбэком на
-# чтение, так что откат на прежнюю версию jwu ничего не ломает.
-#
-# Здесь по-прежнему имеет смысл только [storage]: путь до БД нужно знать ДО того,
-# как известен воркспейс (конфиги воркспейсов лежат внутри самой БД).
+# Для обычной установки файл не нужен. Настройте подключения для каждого
+# воркспейса отдельно: jwu -W atlas configure. Проверка: jwu -W atlas workspace show.
+# Если нужно изменить расположение базы, задайте [storage] в config.toml.
+# Переменная JWU_DB_PATH имеет приоритет. Подробнее: docs/setup.md.
 
 [storage]
 # db_path = "/custom/path/state.db"   # по умолчанию ~/.local/share/jwu/state.db
 #
-# В БД лежат СЕКРЕТЫ воркспейсов в открытом виде (файл закрывается правами 600).
-# Не клади её в облачную папку (iCloud/Dropbox/Google Drive) — jwu предупредит.
-# Если облако всё же нужно, держи токены в переменных окружения: JIRA_TOKEN,
-# SUPPORT_TOKEN, BITBUCKET_TOKEN, GITHUB_TOKEN, JENKINS_TOKEN — они перекрывают БД.
+# База может содержать секреты в открытом виде, журнал и данные проектов.
+# Оставьте доступ только владельцу (0600), храните вне репозиториев и облачных папок.
+# Переменные JIRA_TOKEN, SUPPORT_TOKEN, BITBUCKET_TOKEN, GITHUB_TOKEN и JENKINS_TOKEN
+# имеют приоритет над сохранёнными значениями. Проверяйте окружение каждого процесса.
 
 # --- ниже: те же поля, но как они выглядят в настройках воркспейса ------------
 # Правятся через `jwu configure`; оставлено как справка о структуре.
@@ -29,15 +22,13 @@
 # username = ""
 # proxy_basic_user = ""  # логин nginx-гейта перед Jira, если он есть
 
-# «Ждут моего ревью» — это PR в Bitbucket: `jwu prs --view review`.
-# Для задач Jira вью review не задаём (на инстансе нет поля reviewer).
+# Запросы на ревью находятся в Bitbucket: jwu prs --view review.
 # [jira.views]
 # mine = "assignee = currentUser() AND resolution = Unresolved ORDER BY updated DESC"
 # mentions = "(comment ~ currentUser() OR watcher = currentUser()) AND updated >= -14d ORDER BY updated DESC"
 
-# Support — второй Jira-инстанс (тот же REST API, другой хост). Опционален: не задан —
-# и jwu ведёт себя как раньше. Задачи с префиксом ключа = project (напр. SUP-7)
-# резолвятся сюда, остальные — в основную jira. Секреты у него свои.
+# Support — дополнительный сервер Jira с отдельным доступом. Задачи с префиксом
+# его проекта (например, SUP-7) запрашиваются здесь, остальные — в основной Jira.
 # [support]
 # base_url = "https://support.example.com"
 # project = "SUP"
@@ -49,9 +40,7 @@
 # project = "PROJ"
 # repo = "repo"
 
-# GitHub — АЛЬТЕРНАТИВНЫЙ провайдер контура (см. `jwu workspace provider github`).
-# Он закрывает всё сразу: задачи (Issues), PR и сборки (Actions), поэтому секции
-# jira/bitbucket/jenkins в таком контуре не используются вовсе.
+# Для провайдера GitHub источники — Issues, PR и Actions.
 # [github]
 # api_url = "https://api.github.com"     # GHE: https://ghe.example.com/api/v3
 # web_url = "https://github.com"         # GHE: https://ghe.example.com

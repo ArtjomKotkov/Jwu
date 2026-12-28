@@ -13,7 +13,7 @@ import httpx
 
 from .config import Config, bitbucket_login, bitbucket_token
 from .http import new_client
-from .models import PR, BuildStatus, PRAttachment, PRComment, PRTask, _get, pr_attachment_refs
+from .models import PR, BitbucketPRComment, BuildStatus, PRAttachment, PRComment, PRTask, _get, pr_attachment_refs
 
 # роль в dashboard/pull-requests
 ROLE_BY_VIEW = {"mine": "AUTHOR", "review": "REVIEWER"}
@@ -21,7 +21,7 @@ ROLE_BY_VIEW = {"mine": "AUTHOR", "review": "REVIEWER"}
 _SEG_PREFIX = {"ADDED": "+", "REMOVED": "-", "CONTEXT": " "}
 
 
-def _diff_lines(diff: dict, max_lines: int = 24) -> list[dict]:
+def _diff_lines(diff: dict) -> list[dict]:
     """Строки диффа с префиксом и номерами (source/destination) для поиска якоря."""
     out: list[dict] = []
     for hunk in diff.get("hunks", []) or []:
@@ -33,7 +33,7 @@ def _diff_lines(diff: dict, max_lines: int = 24) -> list[dict]:
                     "source": ln.get("source"),
                     "destination": ln.get("destination"),
                 })
-    return out[:max_lines]
+    return out
 
 
 def _anchor_index(lines: list[dict], anchor: dict) -> int:
@@ -49,28 +49,40 @@ def _anchor_index(lines: list[dict], anchor: dict) -> int:
 
 
 def _flatten_comment(
-    c: dict, comments: list[PRComment], *, file: str, line, context, anchor_idx: int, depth: int
+    c: dict, comments: list[PRComment], *, file: str, line, thread_id: str,
+    parent_id: str | None = None, depth: int = 0, lines: list[dict] | None = None,
+    anchor_idx: int = -1, truncated: bool = False,
 ) -> None:
     """Добавить коммент и рекурсивно его ответы (replies лежат в comment.comments)."""
-    author = _get_dn(c)
+    if c.get("id") is None:
+        raise ValueError("Нет id комментария")
+    lines = lines or []
+    start = max(0, min(anchor_idx - 12, len(lines) - 24))
+    window = lines[start:start + 24]
     comments.append(
-        PRComment(
-            id=str(c.get("id", "")),
-            author=author,
+        BitbucketPRComment(
+            id=str(c["id"]),
+            thread_id=thread_id,
+            parent_id=parent_id,
+            author=_get_dn(c),
             text=c.get("text", "") or "",
             created=int(c.get("createdDate", 0) or 0),
             file=file,
             line=line,
             depth=depth,
-            context=context if depth == 0 else [],
-            anchor_idx=anchor_idx if depth == 0 else -1,
+            context=[ln["text"] for ln in window],
+            context_start=start,
+            context_end=start + len(window),
+            context_total=len(lines),
+            context_truncated=truncated or len(window) < len(lines),
+            anchor_idx=anchor_idx - start,
             tasks=[PRTask.from_bitbucket(t) for t in c.get("tasks", []) or []],
             attachments=pr_attachment_refs(c.get("text", "") or "", comment_id=str(c.get("id", ""))),
         )
     )
     for reply in c.get("comments", []) or []:
-        _flatten_comment(reply, comments, file=file, line=line, context=[],
-                         anchor_idx=-1, depth=depth + 1)
+        _flatten_comment(reply, comments, file=file, line=line, thread_id=thread_id,
+                         parent_id=str(c["id"]), depth=depth + 1)
 
 
 def render_unified_diff(data: dict) -> str:
@@ -86,6 +98,8 @@ def render_unified_diff(data: dict) -> str:
             out.append("deleted file")
         if diff.get("binary"):
             out.append("Binary files differ")
+            if diff.get("truncated"):
+                out.append("\\ ... (файл обрезан Bitbucket)")
             continue
         out.append(f"--- {'a/' + src if src else '/dev/null'}")
         out.append(f"+++ {'b/' + dst if dst else '/dev/null'}")
@@ -224,7 +238,7 @@ class BitbucketClient:
         self._check_response(resp)
         return resp.json() if resp.content else {}
 
-    def _paged(self, path: str, params: dict | None = None) -> list[dict]:
+    def _paged(self, path: str, params: dict | None = None, *, strict: bool = False) -> list[dict]:
         """Собрать все страницы Bitbucket (values / isLastPage / nextPageStart)."""
         params = dict(params or {})
         start = 0
@@ -233,10 +247,15 @@ class BitbucketClient:
             params["start"] = start
             params.setdefault("limit", 50)
             data = self._get(path, params=params)
+            if strict and not isinstance(data.get("values"), list):
+                raise BitbucketError("Нет списка значений Bitbucket")
             out.extend(data.get("values", []) or [])
             if data.get("isLastPage", True):
                 break
-            start = data.get("nextPageStart")
+            following = data.get("nextPageStart")
+            if strict and (type(following) is not int or following <= start or not data["values"]):
+                raise BitbucketError("Неполный ответ Bitbucket")
+            start = following
             if start is None:
                 break
         return out
@@ -294,26 +313,23 @@ class BitbucketClient:
             if not a.url:
                 a.url = self.attachment_url(project, repo, a.path)
 
-    def download_attachment(self, url: str, dest: Path) -> Path:
+    def download_attachment(self, url: str, dest: Path, *, expected=None, reserve=0) -> Path:
         """Скачать вложение PR в dest (стримингом; файл пишется только при успехе)."""
+        from .attachments import save
+
         target, base = httpx.URL(url), httpx.URL(self.base_url)
         if target.userinfo or (target.scheme, target.host, target.port) != (base.scheme, base.host, base.port):
             raise BitbucketError("Вложение не принадлежит настроенному серверу Bitbucket")
-        dest.parent.mkdir(parents=True, exist_ok=True)
         try:
             options = {**self._request_options, "follow_redirects": False}
             with self._client.stream("GET", target, headers={"Accept": "*/*"}, **options) as resp:
-                if resp.status_code >= 300:
+                if resp.status_code != 200:
                     if self._basic:
                         self._check_response(resp)
-                    resp.read()
-                    raise BitbucketError(f"{resp.status_code}: не скачать {url}", resp.status_code)
-                with dest.open("wb") as fh:
-                    for chunk in resp.iter_bytes():
-                        fh.write(chunk)
+                    raise BitbucketError(f"{resp.status_code}: не скачать вложение Bitbucket", resp.status_code)
+                return save(resp, dest, expected=expected, reserve=reserve)
         except httpx.HTTPError as exc:
-            raise BitbucketError(f"Сеть/Bitbucket недоступен: {exc}") from exc
-        return dest
+            raise BitbucketError("Не удалось получить вложение Bitbucket") from exc
 
     def pr(self, project: str, repo: str, pr_id: int, *, with_merge: bool = True) -> PR:
         """Детали PR + (опционально) статус merge-конфликта."""
@@ -348,13 +364,8 @@ class BitbucketClient:
         только ради общего контракта с GitHub, где сборки ищутся внутри репозитория.
         """
         url = f"{self.base_url}/rest/build-status/1.0/commits/{commit_sha}"
-        try:
-            resp = self._client.get(url, **self._request_options)
-        except httpx.HTTPError as exc:
-            raise BitbucketError(f"Сеть/Bitbucket недоступен: {exc}") from exc
-        self._check_response(resp)
         by_url: dict[str, BuildStatus] = {}
-        for raw in resp.json().get("values", []) or []:
+        for raw in self._paged(url, strict=True):
             bs = BuildStatus.from_bitbucket(raw)
             existing = by_url.get(bs.url)
             if existing is None or ("\\" in existing.key and "\\" not in bs.key):
@@ -376,8 +387,12 @@ class BitbucketClient:
             f"/projects/{project}/repos/{repo}/pull-requests/{pr_id}/commits",
             params={"limit": limit},
         )
+        return self._commits(data.get("values", []) or [])
+
+    @staticmethod
+    def _commits(values: list[dict]) -> list[dict]:
         out = []
-        for c in data.get("values", []) or []:
+        for c in values:
             out.append({
                 "id": c.get("displayId", c.get("id", "")),
                 "message": (c.get("message", "") or "").strip(),
@@ -410,7 +425,7 @@ class BitbucketClient:
     # --- дифф и ревью --------------------------------------------------------- #
 
     def pr_diff(self, project: str, repo: str, pr_id: int, *, path: str | None = None,
-                context: int = 3) -> str:
+                context: int = 3, ignore_whitespace: bool = False) -> str:
         """Дифф PR в unified-виде, собранный из JSON-ответа ``/diff``.
 
         Текстовый вариант (``.diff``, ``Accept: text/plain``) на 6.1 отдаёт 406, поэтому
@@ -420,7 +435,14 @@ class BitbucketClient:
         url = f"/projects/{project}/repos/{repo}/pull-requests/{pr_id}/diff"
         if path:
             url += "/" + path.lstrip("/")
-        data = self._get(url, params={"contextLines": context})
+        params: dict[str, object] = {"contextLines": context}
+        if ignore_whitespace:
+            params["whitespace"] = "ignore-all"
+        data = self._get(url, params=params)
+        if ignore_whitespace:
+            mode = data.get("whiteSpace") or data.get("whitespace") or ""
+            if str(mode).lower().replace("_", "-") != "ignore-all":
+                raise ValueError("Bitbucket не подтвердил whitespace=ignore-all")
         return render_unified_diff(data)
 
     def pr_review(self, project: str, repo: str, pr_id: int, user_slug: str, status: str) -> dict:
@@ -534,6 +556,12 @@ class BitbucketClient:
     def pr_raw(self, project: str, repo: str, pr_id: int) -> dict:
         return self._get(f"/projects/{project}/repos/{repo}/pull-requests/{pr_id}")
 
+    def set_reviewers(self, project: str, repo: str, pr_id: int, snapshot: dict, names: list[str]) -> None:
+        payload = {key: snapshot[key] for key in ("version", "title", "description", "toRef")
+                   if key in snapshot}
+        payload["reviewers"] = [{"user": {"name": name}} for name in names]
+        self._send("PUT", f"/projects/{project}/repos/{repo}/pull-requests/{pr_id}", payload)
+
     def pr_update(self, project: str, repo: str, pr_id: int, *, title: str | None = None,
                   description: str | None = None) -> dict:
         """Поправить заголовок/описание PR. Ревьюеры передаются текущие — иначе Bitbucket
@@ -563,6 +591,9 @@ class BitbucketClient:
         acts = self._paged(
             f"/projects/{project}/repos/{repo}/pull-requests/{pr_id}/activities"
         )
+        return self._comments(project, repo, acts)
+
+    def _comments(self, project: str, repo: str, acts: list[dict]) -> list[PRComment]:
         # каждый тред (коммент + ответы) собираем в группу.
         # activities приходят новыми сверху — сохраняем этот порядок групп
         # (свежие треды первыми), не трогая порядок внутри треда.
@@ -580,7 +611,9 @@ class BitbucketClient:
                 group,
                 file=anchor.get("path", "") or "",
                 line=anchor.get("line"),
-                context=[ln["text"] for ln in lines],
+                lines=lines,
+                thread_id=str(c["id"]),
+                truncated=bool(diff.get("truncated")),
                 anchor_idx=_anchor_index(lines, anchor) if anchor else -1,
                 depth=0,
             )
@@ -589,3 +622,54 @@ class BitbucketClient:
         for c in comments:
             self._fill_attachment_urls(project, repo, c.attachments)
         return comments
+
+    def pr_section(self, project: str, repo: str, pr_id: int, section: str, *,
+                   start: int = 0, limit: int = 50, single_page: bool = False) -> tuple[list, dict]:
+        """Курсор Bitbucket относится к activities, включая события без комментариев."""
+        endpoint = {"threads": "activities", "commits": "commits"}[section]
+        path = f"/projects/{project}/repos/{repo}/pull-requests/{pr_id}/{endpoint}"
+        items: list = []
+        cursor = start
+        seen: set[tuple[str, str]] = set()
+        meta = {"start": start, "limit": limit, "complete": False, "next_start": None}
+        while True:
+            try:
+                data = self._get(path, params={"start": cursor, "limit": limit})
+                values = data["values"]
+                if not isinstance(values, list):
+                    raise ValueError("Нет списка значений Bitbucket")
+                actual = data.get("start", cursor)
+                if (type(actual) is not int or actual != cursor
+                        or (not values and data.get("isLastPage") is False)):
+                    meta.update(error="invalid_pagination", retry_start=cursor)
+                    break
+                batch = (self._comments(project, repo, values) if section == "threads"
+                         else self._commits(values))
+                # У событий может не быть id. Ответы проверяем вместе с корнями,
+                # а коммиты различаем по полному SHA даже при одинаковом displayId.
+                if section == "threads":
+                    ids = [("activity", str(v["id"])) for v in values if v.get("id") is not None]
+                    ids.extend(("comment", c.id) for c in batch)
+                else:
+                    ids = [("commit", str(v.get("id") or v.get("displayId") or "")) for v in values]
+                if any(not key for _, key in ids) or len(set(ids)) != len(ids) or seen.intersection(ids):
+                    meta.update(error="invalid_pagination", retry_start=cursor)
+                    break
+                seen.update(ids)
+            except Exception as exc:
+                # Не раскрывать URL/тело ошибки. Повторить именно несчитанную страницу.
+                meta.update(error=type(exc).__name__, next_start=cursor)
+                break
+            items.extend(batch)
+            if data.get("isLastPage") is True:
+                meta["complete"] = True
+                break
+            following = data.get("nextPageStart")
+            if data.get("isLastPage") is not False or type(following) is not int or following <= cursor:
+                meta.update(error="invalid_pagination", retry_start=cursor)
+                break
+            cursor = following
+            if single_page:
+                meta["next_start"] = cursor
+                break
+        return items, meta

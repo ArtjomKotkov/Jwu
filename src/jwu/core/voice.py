@@ -125,7 +125,10 @@ def ensure_profile(slug: str) -> Path:
 
 
 def read_profile(slug: str) -> str:
-    return ensure_profile(slug).read_text(encoding="utf-8")
+    path = profile_path(slug)
+    if path.is_symlink() or path.parent.is_symlink() or path.parent.parent.is_symlink():
+        raise ValueError("Путь профиля не должен быть символической ссылкой")
+    return path.read_text(encoding="utf-8") if path.is_file() else PROFILE_TEMPLATE
 
 
 def agent_name(store: "Store", workspace_id: int) -> str:

@@ -21,7 +21,8 @@ def test_parse_duration(text, sec):
     assert timechain.parse_duration(text) == sec
 
 
-@pytest.mark.parametrize("bad", ["", "полчаса", "1x", "0m", "1h и ещё"])
+@pytest.mark.parametrize("bad", ["", "полчаса", "1x", "0m", "1h и ещё", "1.5m", "0.01h",
+                                 "1.00000000000000000000001m", "0.001m"])
 def test_parse_duration_rejects(bad):
     with pytest.raises(timechain.ChainError):
         timechain.parse_duration(bad)
@@ -30,6 +31,9 @@ def test_parse_duration_rejects(bad):
 def test_fmt_duration():
     assert timechain.fmt_duration(5400) == "1h 30m" and timechain.fmt_duration(2700) == "45m"
     assert timechain.fmt_duration(7200) == "2h"
+    with pytest.raises(timechain.ChainError):
+        timechain.fmt_duration(90)
+    assert timechain.parse_duration("0.1h 0.5m 0.5m") == 420
 
 
 def test_resolve_tz_aliases():
@@ -57,6 +61,23 @@ def test_plan_is_contiguous_from_start():
 def test_plan_other_tz_and_midnight():
     chain = timechain.plan([{"key": "A-1", "time": "2h"}], start="23:00", day=DAY, tz_name="Asia/Yekaterinburg")
     assert chain[0].started.endswith("+0500") and chain[0].end_local == "01:00 (+1д)"
+
+
+@pytest.mark.parametrize("day, expected", [
+    (date(2026, 3, 29), "2026-03-29T03:30:00.000+0200"),
+    (date(2026, 10, 25), "2026-10-25T02:30:00.000+0100"),
+])
+def test_elapsed_time_across_clock_change(day, expected):
+    items = [{"key": "A-1", "time": "1h"}, {"key": "B-2", "time": "30m"}]
+    start = "01:30" if day.month == 3 else "00:30"
+    if day.month == 10:
+        items[0]["time"] = "3h"
+    chain = timechain.plan(items, start=start, day=day, tz_name="Europe/Berlin")
+    assert chain[1].started == expected
+    assert chain[1].start_local == chain[0].end_local
+    assert chain[0].finish == timechain._parse_jira_dt(expected)
+    with pytest.raises(timechain.ChainError, match="UTC"):
+        timechain.plan(items, start="02:30", day=day, tz_name="Europe/Berlin")
 
 
 @pytest.mark.parametrize("start", ["25:00", "10:61", "утро", ""])
@@ -92,11 +113,15 @@ def test_timezone_setting(tmp_path):
 class _Svc:
     """Кусок Service: worklog_chain поверх фейковой Jira."""
 
+    base_url = "https://jira.invalid"
+
     def __init__(self, store, fail_on=None):
+        from jwu.core.config import Config
         from jwu.core.service import Service
 
         self.store = store
-        self.tasks_client = object()
+        self.cfg = Config()
+        self.tasks_client = self
         self.logged = []
         self.fail_on = fail_on
         self.worklog_chain = Service.worklog_chain.__get__(self)
@@ -104,17 +129,26 @@ class _Svc:
     def _require_tasks(self):
         return self.tasks_client
 
-    def my_worklog_keys_on(self, day):
-        return ["C-3"]
+    def _client_for_key(self, key):
+        return self
 
-    def my_worklogs_on(self, keys, day):
-        return {"C-3": [{"time": "1h", "seconds": 3600, "comment": "", "started": "2026-09-30T09:00:00.000+0300"}]}
+    def myself(self):
+        return {"name": "tester"}
+
+    def search(self, *args, **kwargs):
+        from jwu.core.models import Issue
+        return [Issue(key="C-3")]
+
+    def _get(self, path):
+        row = {"id": "42", "author": self.myself(), "timeSpentSeconds": 3600,
+               "started": "2026-09-30T09:00:00.000+0300"}
+        return {"worklogs": [row] if "/C-3/" in path else []}
 
     def add_worklog(self, key, time, *, comment=None, started=None):
         if key == self.fail_on:
             raise RuntimeError("403: нет прав")
         self.logged.append((key, time, started, comment))
-        return {}
+        return {"id": str(len(self.logged))}
 
 
 def test_service_chain_dry_run_then_write(tmp_path):

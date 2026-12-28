@@ -26,7 +26,7 @@ def test_replaces_existing(tmp_path):
     target = tmp_path / "jwu-continue-job" / "SKILL.md"
     target.write_text("СТАРОЕ", encoding="utf-8")
 
-    results = dict(install_skills(tmp_path))
+    results = dict(install_skills(tmp_path, confirmed=True))
     assert results["jwu-continue-job"] == "обновлён"
     assert "СТАРОЕ" not in target.read_text(encoding="utf-8")
 
@@ -49,14 +49,13 @@ def test_replaces_existing_agent(tmp_path):
     target = tmp_path / "reviewer-jwu-sample.md"
     target.write_text("СТАРОЕ", encoding="utf-8")
 
-    results = dict(install_agents(tmp_path))
+    results = dict(install_agents(tmp_path, confirmed=True))
     assert results["reviewer-jwu-sample"] == "обновлён"
     assert "СТАРОЕ" not in target.read_text(encoding="utf-8")
 
 
-def test_install_removes_retired_skills(tmp_path):
-    """Переименованный скилл нельзя оставлять у пользователя: он сработает по своим
-    триггерам со старыми инструкциями."""
+def test_install_preserves_retired_skills(tmp_path):
+    """Удаление устаревших инструкций подтверждается отдельно."""
     from jwu.skills_install import RETIRED_SKILLS, install_skills
 
     stale = tmp_path / "jwu-create-issue"
@@ -66,8 +65,8 @@ def test_install_removes_retired_skills(tmp_path):
 
     results = install_skills(tmp_path)
 
-    assert not stale.exists()
-    assert ("jwu-create-issue", "удалён (устарел)") in results
+    assert (stale / "SKILL.md").read_text() == "старое"
+    assert "jwu-create-issue" not in dict(results)
     assert (tmp_path / "jwu-task-create" / "SKILL.md").is_file()
 
 
@@ -102,12 +101,12 @@ def test_cursor_agents_drop_claude_tools(tmp_path):
 def test_register_mcp_cursor_merges(tmp_path):
     path = tmp_path / "mcp.json"
     path.write_text(_json.dumps({"mcpServers": {"other": {"command": "x"}}, "keep": 1}))
-    assert _si.register_mcp_cursor(path, command="/bin/jwu-mcp") == "добавлен"
+    assert _si.register_mcp_cursor(path, command="/bin/jwu-mcp", confirmed=True) == "обновлён"
     data = _json.loads(path.read_text())
     assert data["mcpServers"]["other"] == {"command": "x"} and data["keep"] == 1
     assert data["mcpServers"]["jwu"] == {"command": "/bin/jwu-mcp", "args": []}
     assert _si.register_mcp_cursor(path, command="/bin/jwu-mcp") == "без изменений"
-    assert _si.register_mcp_cursor(path, command="/new/jwu-mcp") == "обновлён"
+    assert _si.register_mcp_cursor(path, command="/new/jwu-mcp", confirmed=True) == "обновлён"
     path.write_text("{битый")
     import pytest
     with pytest.raises(ValueError, match="не JSON"):
@@ -140,7 +139,7 @@ def test_register_mcp_claude_checks_user_scope(tmp_path, monkeypatch):
     cfg.write_text(_json.dumps({"mcpServers": {"jwu": {"command": "/bin/jwu-mcp"}}}))
     monkeypatch.setenv("CLAUDE_CONFIG_PATH", str(cfg))
     monkeypatch.setattr(_si.shutil, "which", lambda name: "/usr/bin/claude")
-    monkeypatch.setattr(_si.subprocess, "run", lambda args, **kw: calls.append(args))
+    monkeypatch.setattr("subprocess.run", lambda args, **kw: calls.append(args))
     assert _si.register_mcp_claude(command="/bin/jwu-mcp") == "без изменений" and calls == []
 
 

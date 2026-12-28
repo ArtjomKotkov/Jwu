@@ -78,6 +78,218 @@ def _context_job():
     return store, job.id, [job.task_key, "jwu/repo#42"]
 
 
+def test_tui_status_uses_snapshot_and_shared_close(projects, monkeypatch):
+    from jwu.cli import main as cli
+
+    target, number, keys = _context_job()
+    monkeypatch.setattr(cli, "_store", lambda: Store(target.path, target.workspace_id))
+    token = target.get_job(number).lifecycle_token
+    target.set_job_status(number, "paused", lifecycle_token=token)
+    target.reopen_job(number, lifecycle_token=target.get_job(number).lifecycle_token)
+    with pytest.raises(ValueError, match="устарел"):
+        cli._job_set_status(number, "cancelled", token)
+    token = target.get_job(number).lifecycle_token
+    before = [len(target.get_notes(key)) for key in keys]
+    assert cli._job_set_status(number, "done", token)
+    assert not cli._job_set_status(number, "done", token)
+    assert [len(target.get_notes(key)) for key in keys] == [n + 1 for n in before]
+
+
+def test_handoff_rollback_across_clients(projects):
+    target, number, keys = _context_job()
+    data = handoff.Handoff(job=target.get_job(number))
+    before = [target.get_notes(k) for k in keys]
+    target.conn.execute("CREATE TEMP TRIGGER fail_note BEFORE INSERT ON notes WHEN NEW.key LIKE '%#42' "
+                        "BEGIN SELECT RAISE(ABORT, 'fixture'); END")
+    for save in (lambda: handoff.save_context_notes(target, data), lambda: target.save_job_handoff(data)):
+        with pytest.raises(sqlite3.IntegrityError, match="fixture"):
+            save()
+        assert not target.conn.in_transaction and [target.get_notes(k) for k in keys] == before
+    target.conn.execute("DROP TRIGGER fail_note")
+    assert handoff.save_context_notes(target, data, author="demo") == keys
+    assert all(target.get_notes(k)[-1].author == "demo" for k in keys)
+
+
+def test_empty_and_old_database_reads_never_initialize_on_disk(tmp_path, monkeypatch):
+    from typer.testing import CliRunner
+    from jwu.cli import main as cli
+
+    path = tmp_path / "empty.db"
+    monkeypatch.setenv("JWU_DB_PATH", str(path))
+    monkeypatch.setattr(mcp, "db_path", lambda: path)
+    assert asyncio.run(mcp.jwu_jobs(workspace="work")) == []
+    assert json.loads(CliRunner().invoke(cli.app, ["plan", "list", "--json"]).stdout) == []
+    assert not path.exists()
+    with sqlite3.connect(path) as conn:
+        conn.execute("CREATE TABLE legacy(item TEXT)")
+    conn.close()
+    old = path.read_bytes()
+    result = CliRunner().invoke(cli.app, ["jobs", "--json"])
+    assert result.exit_code == 1 and "схему" in result.output
+    assert path.read_bytes() == old
+
+
+def test_cli_mcp_snapshot_does_not_run_maintenance_or_commit(projects, monkeypatch):
+    from typer.testing import CliRunner
+    from jwu.cli import main as cli
+    from jwu.core import plans
+
+    store = mcp._base_store
+    monkeypatch.setenv("JWU_DB_PATH", store.path)
+    monkeypatch.setenv("JWU_MCP_SHARED", "1")
+    store.use_workspace(store.get_workspace_by_slug("work").id)
+    job = store.create_job("A-1")
+    plan = plans.create_plan(store, "first")
+    plans.add_step(store, plan.key, "one")
+    ref = f"{plan.key}/1"
+    for module, attr in [(cli, "_open_store"), (mcp, "_registry"), (mcp, "_store_only"),
+                         (workspaces, "migrate_legacy_config")]:
+        monkeypatch.setattr(module, attr, lambda *a, **kw: pytest.fail("unexpected write path"))
+    store.conn.execute("UPDATE jobs SET title='pending' WHERE id=?", (job.uid,))
+    before = store.conn.total_changes
+    for args in [["plan", "list"], ["plan", "show", plan.key], ["plan", "now"], ["plan", "next"],
+                 ["plan", "step", ref], ["jobs"], ["job", "show", str(job.id)], ["notes", "A-1"],
+                 ["features"], ["changes"], ["mentions", "list"], ["worker", "list"], ["voice", "show"],
+                 ["job", "resources", str(job.id)], ["review", "misses"], ["review", "agents"],
+                 ["rules"], ["rules", "--global"], ["guide"], ["workspace", "list"], ["workspace", "current"]]:
+        result = CliRunner().invoke(cli.app, ["--workspace", "work", *args, "--json"])
+        assert result.exit_code == 0, result.output
+        assert "pending" not in result.stdout
+    for fn, args in [(mcp.jwu_jobs, {}), (mcp.jwu_plan, {}), (mcp.jwu_plan_now, {}),
+                     (mcp.jwu_plan_next, {}), (mcp.jwu_plan_step, {"step": ref}),
+                     (mcp.jwu_features, {}), (mcp.jwu_notes, {"key": "A-1"}), (mcp.jwu_changes, {}),
+                     (mcp.jwu_mentions, {}), (mcp.jwu_job_resources, {"job_id": job.id}),
+                     (mcp.jwu_worker_list, {}), (mcp.jwu_review_misses, {}), (mcp.jwu_context, {"key": "A-1"}),
+                     (mcp.jwu_voice_profile, {}), (mcp.jwu_voice_profile_read, {}),
+                     (mcp.jwu_voice_examples, {"channel": "commit"}), (mcp.jwu_job_reviewer, {}),
+                     (mcp.jwu_rules, {}), (mcp.jwu_project_rules, {}), (mcp.jwu_guides, {})]:
+        assert "pending" not in str(asyncio.run(fn(workspace="work", **args)))
+        for bad in (None, "missing", str(store.workspace_id)):
+            with pytest.raises(ValueError, match="slug"):
+                asyncio.run(fn(workspace=bad, **args))
+    from jwu.core import voice
+    assert not voice.profile_path("work").exists()
+    monkeypatch.setattr(Store, "list_jobs", lambda *a, **kw: pytest.fail("loaded job journals"))
+    assert asyncio.run(mcp.jwu_workspace_current())["jobs_active"] == 1
+    assert len(asyncio.run(mcp.jwu_workspaces())) == 2
+    assert asyncio.run(mcp.jwu_resolve_workspace(str(projects / "work")))["workspace"] == "work"
+    assert asyncio.run(mcp.jwu_project_rules(global_only=True))["rules"] == []
+    assert store.conn.in_transaction and store.conn.total_changes == before
+    store.conn.rollback()
+
+
+def test_start_job_and_step_are_atomic_across_clients(projects, monkeypatch):
+    from typer.testing import CliRunner
+    from jwu.cli import main as cli
+    from jwu.core import plans
+
+    store = mcp._store_only("jwu")
+    monkeypatch.setenv("JWU_DB_PATH", store.path)
+    p = plans.create_plan(store, "first")
+    plans.add_step(store, p.key, "one")
+    plans.add_step(store, p.key, "two", after=["1"])
+    ref = f"{p.key}/1"
+    runner = CliRunner()
+    cmd = ["--workspace", "jwu", "job", "start", "P-1", "--json", "--step"]
+    assert runner.invoke(cli.app, cmd + [f"{p.key}/2"]).exit_code == 1
+    with pytest.raises(ValueError, match="недоступен"):
+        asyncio.run(mcp.jwu_job_start(task_key="P-1", step=f"{p.key}/2", workspace="jwu"))
+    store.conn.execute("CREATE TRIGGER fail_link BEFORE UPDATE OF links ON plan_steps "
+                       "BEGIN SELECT RAISE(ABORT, 'link failed'); END")
+    with pytest.raises(sqlite3.IntegrityError, match="link failed"):
+        asyncio.run(mcp.jwu_job_start(task_key="P-1", step=ref, workspace="jwu"))
+    assert runner.invoke(cli.app, cmd + [ref]).exit_code != 0
+    assert not store.list_jobs() and not store.conn.in_transaction
+    store.conn.execute("DROP TRIGGER fail_link")
+    first = json.loads(runner.invoke(cli.app, cmd + [ref]).stdout)
+    with pytest.raises(ValueError, match="продолжить"):
+        asyncio.run(mcp.jwu_job_start(task_key="P-1", step=ref, workspace="jwu"))
+    second = asyncio.run(mcp.jwu_job_start(task_key="P-2", step=ref, workspace="jwu"))
+    assert first["plan_step"] == second["plan_step"] == ref
+    assert first["plan_label"] == second["plan_label"] == "План: first 1/2"
+    assert first["step_title"] == second["step_title"] == "one"
+    assert not second.get("existing_jobs")
+    assert plans.get_step(store, ref)[1].links["jobs"] == [first["id"], second["id"]]
+
+
+def test_job_links_across_cli_and_mcp(projects, monkeypatch):
+    from typer.testing import CliRunner
+    from jwu.cli import main as cli
+
+    store = mcp._store_only("jwu")
+    monkeypatch.setenv("JWU_DB_PATH", store.path)
+    job = store.create_job("DEMO-1")
+    opened = asyncio.run(mcp.jwu_job_add(workspace="jwu", job_id=job.id, kind="blocker", text="wait"))
+    result = CliRunner().invoke(cli.app, ["-W", "jwu", "job", "add", str(job.id), "ready",
+                                          "-k", "blocker", "--no-git", "--resolves-id", str(opened["id"]), "--json"])
+    assert result.exit_code == 0, result.exception
+    assert json.loads(result.stdout)["resolves_id"] == opened["id"]
+    action = store.add_job_record(job.id, "before", "next")
+    asyncio.run(mcp.jwu_job_add(workspace="jwu", job_id=job.id, kind="next", text="after",
+                                supersedes_id=action.id))
+    row, = asyncio.run(mcp.jwu_jobs(workspace="jwu", job_id=job.id, summary=True))
+    assert not row["resume"]["blocker"]["items"]
+    assert [i["text"] for i in row["resume"]["next_action"]["items"]] == ["after"]
+
+
+def test_jobs_by_number_uses_scoped_point_read(projects, monkeypatch):
+    from typer.testing import CliRunner
+    from jwu.cli import main as cli
+
+    target, number, _ = _context_job()
+    other = mcp._store_only("work").create_job("OTHER-1")
+    assert other.id == number
+    monkeypatch.setenv("JWU_DB_PATH", target.path)
+    monkeypatch.setattr(Store, "list_jobs", lambda *a, **kw: pytest.fail("scanned jobs"))
+    shown = CliRunner().invoke(cli.app, ["--workspace", "jwu", "job", "show", str(number), "--json"])
+    assert shown.exit_code == 0
+
+    def read(job_id=number, **kw):
+        return asyncio.run(mcp.jwu_jobs(workspace="jwu", job_id=job_id, **kw))
+
+    assert read(full=True) == [json.loads(shown.stdout)]
+    summary = CliRunner().invoke(cli.app, ["-W", "jwu", "job", "show", str(number), "--summary", "--json"])
+    assert summary.exit_code == 0, summary.output
+    assert read(summary=True) == [json.loads(summary.stdout)]
+    assert "resume" in json.loads(summary.stdout) and "records" not in json.loads(summary.stdout)
+    with pytest.raises(ValueError, match="summary"):
+        read(summary=True, full=True)
+    brief, = read()
+    assert "records" not in brief and brief["records_count"] == 2
+    assert brief["lifecycle_token"] == target.get_job(number).lifecycle_token != other.lifecycle_token
+    assert read(number + 1) == []
+    for kwargs in ({"status": "done"}, {"task": "OTHER-1"}, {"on": "today"}, {"job_id": 0}):
+        with pytest.raises(ValueError, match="job_id"):
+            read(**kwargs)
+
+
+@pytest.mark.parametrize("cli_first", [True, False])
+def test_status_done_same_notes_and_retry_across_clients(projects, monkeypatch, cli_first):
+    from typer.testing import CliRunner
+    from jwu.cli import main as cli
+
+    target, number, keys = _context_job()
+    target.add_job_resource(number, "port", "5555")
+    resources = target.job_resources(number)
+    monkeypatch.setattr(cli, "_store", lambda: Store(target.path, target.workspace_id))
+    token = target.get_job(number).lifecycle_token
+    args = ["job", "status", str(number), "done", "--lifecycle-token"]
+    assert CliRunner().invoke(cli.app, [*args, "stale"]).exit_code == 1
+    assert target.get_job(number).status == "active"
+    before = [len(target.get_notes(key)) for key in keys]
+    for use_cli in (cli_first, not cli_first):
+        if use_cli:
+            result = CliRunner().invoke(cli.app, [*args, token])
+            assert result.exit_code == 0
+            assert ("уже завершена" in result.stdout) == (not cli_first)
+        else:
+            result = asyncio.run(mcp.jwu_job_status(number, "done", workspace="jwu", lifecycle_token=token))
+            assert result["context_notes"] == ([] if cli_first else keys)
+        assert target.get_job(number).status == "done"
+        assert [len(target.get_notes(key)) for key in keys] == [n + 1 for n in before]
+        assert target.job_resources(number) == resources
+
+
 @pytest.mark.parametrize("failure", ["summary", "status", "render", "task_note", "pr_note", "commit"])
 def test_close_rolls_back_every_write_and_retries(projects, monkeypatch, failure):
     store, job_id, keys = _context_job()
@@ -276,6 +488,24 @@ def journal_worktree(projects):
         store.add_job_resource(job.id, "worktree", str(copy), {"repo": str(source), "branch": "job-topic"})
 
     return project, copy, register, record, lambda: store.get_job(job.id).records
+
+
+def test_cli_and_mcp_share_checkout_validation(journal_worktree, monkeypatch):
+    from typer.testing import CliRunner
+    from jwu.cli import main as cli
+
+    project, copy, register, record, records = journal_worktree
+    register()
+    scoped = mcp._store_only("jwu")
+    monkeypatch.setattr(cli, "_store", lambda: Store(scoped.path, scoped.workspace_id))
+    args = ["job", "add", "1", "status", "--json"]
+    monkeypatch.chdir(project)
+    assert CliRunner().invoke(cli.app, args).exit_code == 1
+    assert not records()
+    monkeypatch.chdir(copy)
+    result = json.loads(CliRunner().invoke(cli.app, args).stdout)
+    other = record(copy)
+    assert (result["branch"], result["commit"]) == (other["branch"], other["commit"])
 
 
 def test_journal_reads_only_the_registered_worktree_after_allocation(journal_worktree):

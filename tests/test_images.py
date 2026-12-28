@@ -125,7 +125,7 @@ def test_service_downloads_pr_attachments_with_comment_anchor(tmp_path):
     try:
         got = svc.download_pr_attachments(None, None, 42, dest=tmp_path / "out")
         names = sorted(p.name for _, p in got)
-        assert names == ["aaa-image.png", "bbb-image.png", "d.png"] or names == ["bbb-image.png", "d.png", "image.png"]
+        assert names == ["d.png", "image-1.png", "image.png"]
         anchors = {p.name: a.comment_id for a, p in got}
         assert anchors["d.png"] == "" and set(anchors.values()) == {"", "7", "8"}
         assert (tmp_path / "out" / "d.png").read_bytes() == b"ddd/d.png"

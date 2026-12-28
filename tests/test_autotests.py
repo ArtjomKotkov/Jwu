@@ -1,6 +1,7 @@
 """Автотесты PR: общая модель, сборки «не тесты», доска и хуки аддонов."""
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -18,6 +19,32 @@ def store(tmp_path):
     st.use_workspace(st.get_workspace_by_slug("work").id)
     yield st
     st.close()
+
+
+def test_cli_mcp_forward_confirmed_revision(monkeypatch):
+    import asyncio
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from typer.testing import CliRunner
+    from jwu import mcp_server as srv
+    from jwu.cli import main
+
+    calls = []
+    head = "a" * 40
+    svc = SimpleNamespace(default_pr_ref=lambda: ("P", "r"),
+                          run_autotests=lambda *a, **kw: calls.append(kw["expected_head"]) or {"source": "test"})
+    monkeypatch.setattr(main, "_builds_service", lambda: nullcontext(svc))
+    monkeypatch.setattr(srv, "_builds_svc", lambda workspace: svc)
+    monkeypatch.setattr(srv, "_resolve", lambda workspace: SimpleNamespace(slug="work"))
+    runner = CliRunner()
+    args = ["pr-autotests-run", "5", "--expected-head", head]
+    assert runner.invoke(main.app, args, input="n\n").exit_code == 1
+    with pytest.raises(ValueError, match="внешнее действие"):
+        asyncio.run(srv.jwu_pr_autotests_run(5, head, workspace="work"))
+    assert not calls
+    assert runner.invoke(main.app, args, input="y\n").exit_code == 0
+    asyncio.run(srv.jwu_pr_autotests_run(5, head, user_approved=True, workspace="work"))
+    assert calls == [head, head]
 
 
 def test_summary_texts():
@@ -48,35 +75,112 @@ def _addon(monkeypatch, **hooks):
     return fake
 
 
-def test_autotests_from_addon_and_run(monkeypatch):
-    seen = {}
-    _addon(monkeypatch, pr_autotests=lambda cfg, pr: {"state": "queued", "queued_since": 1},
-           pr_autotests_run=lambda cfg, pr, opts: seen.update(opts) or {"message": "ок"})
-    svc = Service.__new__(Service)
-    svc.cfg = None
-    got = Service._autotests(svc, PR(id=5))
-    assert got.state == "queued" and got.source == "fake"
-    svc.pr_client = SimpleNamespace(pr=lambda p, r, i: PR(id=i, project=p, repository=r))
-    svc.default_pr_ref = lambda: ("P", "r")
-    res = Service.run_autotests(svc, None, None, 5, {"maxfail": 3})
-    assert res["ok"] and res["source"] == "fake" and seen == {"maxfail": 3}
+HEAD = "a" * 40
 
 
-def test_run_without_capable_addon_or_with_error(monkeypatch):
+@pytest.fixture
+def runner(monkeypatch):
+    post = Mock(return_value={"message": "ок"})
+    status = Mock(return_value={"state": "not_started"})
+    _addon(monkeypatch, pr_autotests=status, pr_autotests_run=post)
     svc = Service.__new__(Service)
-    svc.cfg = None
-    svc.pr_client = SimpleNamespace(pr=lambda p, r, i: PR(id=i))
+    svc.cfg = svc.jenkins = svc.store = None
+    pr = PR(id=5, project="P", repository="r", state="OPEN", latest_commit=HEAD)
+    svc.pr_client = SimpleNamespace(pr=Mock(return_value=pr), latest_commit=Mock(return_value=HEAD),
+                                    build_statuses=Mock(return_value=[]))
     svc.default_pr_ref = lambda: ("P", "r")
+    return svc, status, post
+
+
+def test_autotests_from_addon_and_run(runner):
+    svc, status, post = runner
+    res = svc.run_autotests(None, None, 5, {"maxfail": 3}, expected_head=HEAD)
+    assert res["ok"] and res["source"] == "fake"
+    status.assert_called_once()
+    post.assert_called_once()
+    assert post.call_args.args[2] == {"maxfail": 3}
+    assert post.call_args.args[1].autotests.source == "fake"
+
+
+@pytest.mark.parametrize("kwargs", [{}, {"expected_head": 1}, {"expected_head": " "}, {"expected_head": HEAD[:8]}])
+def test_requires_exact_head(runner, kwargs):
+    svc, _, post = runner
+    with pytest.raises(ValueError, match="expected_head"):
+        svc.run_autotests(None, None, 5, **kwargs)
+    post.assert_not_called()
+
+
+@pytest.mark.parametrize("field,value", [("project", "Q"), ("repository", "s"), ("id", 6), ("state", "MERGED")])
+def test_requires_exact_open_pr(runner, field, value):
+    svc, _, post = runner
+    setattr(svc.pr_client.pr.return_value, field, value)
+    with pytest.raises(ValueError, match="PR"):
+        svc.run_autotests(None, None, 5, expected_head=HEAD)
+    post.assert_not_called()
+
+
+def test_ambiguous_jenkins_pr_blocks_autotest_run(runner):
+    from jwu.core.jenkins import QueueRef
+
+    svc, _, post = runner
+    refs = {QueueRef.from_item({"task": {"name": "PR-5"}})}
+    svc.jenkins = SimpleNamespace(auth=("a", "b"), queued_refs=Mock(return_value=refs))
+    with pytest.raises(ValueError, match="очередь Jenkins недоступны"):
+        svc.run_autotests(None, None, 5, expected_head=HEAD)
+    post.assert_not_called()
+
+
+@pytest.mark.parametrize("queue", [{"PR-5"}, RuntimeError("offline")])
+def test_rechecks_queue(runner, queue):
+    import time
+
+    svc, _, post = runner
+    svc.jenkins = SimpleNamespace(auth=("a", "b"), queued_refs=Mock(side_effect=[queue]))
+    svc._queue_cache = (time.monotonic(), set())
+    with pytest.raises(ValueError):
+        svc.run_autotests(None, None, 5, expected_head=HEAD)
+    svc.jenkins.queued_refs.assert_called_once()
+    post.assert_not_called()
+
+
+@pytest.mark.parametrize("status_result", [None, RuntimeError("offline"), {"state": "queued"},
+                                            {"state": "running"}, {"state": "bogus"}])
+def test_requires_known_idle_status(runner, status_result):
+    svc, status, post = runner
+    status.side_effect = [status_result]
+    with pytest.raises(ValueError):
+        svc.run_autotests(None, None, 5, expected_head=HEAD)
+    post.assert_not_called()
+
+
+def test_rechecks_head_and_builds(runner):
+    svc, _, post = runner
+    svc.pr_client.build_statuses.side_effect = [RuntimeError("offline"), [BuildStatus(state="INPROGRESS")], []]
+    svc.pr_client.latest_commit.return_value = "b" * 40
+    for reason in ("CI", "выполняются", "expected_head"):
+        with pytest.raises(ValueError, match=reason):
+            svc.run_autotests(None, None, 5, expected_head=HEAD)
+    post.assert_not_called()
+
+
+@pytest.mark.parametrize("reply", [None, {"errors": ["busy"]}, {"ok": False}, {"success": False}])
+def test_trigger_error_never_retried(runner, reply):
+    svc, _, post = runner
+    post.return_value = reply
+    with pytest.raises(ValueError, match="не подтвердил"):
+        svc.run_autotests(None, None, 5, expected_head=HEAD)
+    post.assert_called_once()
+
+
+def test_run_without_capable_addon_or_with_error(monkeypatch, runner):
+    svc, _, post = runner
+    post.side_effect = RuntimeError("плагин ответил 403")
+    with pytest.raises(ValueError, match="403"):
+        svc.run_autotests(None, None, 5, expected_head=HEAD)
+    post.assert_called_once()
     _addon(monkeypatch)
     with pytest.raises(ValueError, match="некому"):
-        Service.run_autotests(svc, None, None, 1)
-
-    def boom(cfg, pr, opts):
-        raise RuntimeError("плагин ответил 403")
-
-    _addon(monkeypatch, pr_autotests_run=boom)
-    with pytest.raises(ValueError, match="403"):
-        Service.run_autotests(svc, None, None, 1)
+        svc.run_autotests(None, None, 5, expected_head=HEAD)
 
 
 def test_board_waits_for_queued_tests_and_flags_failed(store):

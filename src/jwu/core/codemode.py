@@ -39,7 +39,7 @@ API: list[Method] = [
     Method("guide", "jwu_guide"),
     Method("tasks", "jwu_tasks"),
     Method("task", "jwu_task"),
-    Method("attachments", "jwu_attachments", {"download": False, "dest": None}),
+    Method("attachments", "jwu_attachments", {"download": False, "dest": None, "low_disk_ok": False}),
     Method("similar", "jwu_issue_similar"),
     Method("task_branches", "jwu_task_branches"),
     Method("branches", "jwu_branches"),
@@ -55,7 +55,7 @@ API: list[Method] = [
     Method("build", "jwu_build"),
     Method("jobs", "jwu_jobs"),
     Method("job", "jwu_job_handoff", {"save": False}),
-    Method("job_resources", "jwu_job_resources"),
+    Method("job_resources", "jwu_job_resources", {"inspect_resource_id": None}),
     Method("notes", "jwu_notes"),
     Method("context", "jwu_context"),
     Method("mentions", "jwu_mentions"),
@@ -96,7 +96,7 @@ def signature(resolve: Resolver, method: Method) -> str:
     return f"jwu.{method.name}({', '.join(parts)})"
 
 
-def help_md(resolve: Resolver) -> str:
+def help_md(resolve: Resolver, *, allowed: set[str] | None = None) -> str:
     """Шпаргалка API для агента: методы, сигнатуры, что возвращают (первая строка описания)."""
     lines = [
         "# jwu_query — API скрипта (только чтение)",
@@ -111,6 +111,8 @@ def help_md(resolve: Resolver) -> str:
         "",
     ]
     for method in API:
+        if allowed is not None and method.tool not in allowed:
+            continue
         fn = _fn(resolve, method)
         doc = (fn.__doc__ or "").strip().splitlines()
         lines.append(f"- `{signature(resolve, method)}` — {doc[0] if doc else ''}")
@@ -121,6 +123,8 @@ def help_md(resolve: Resolver) -> str:
               "    rows.append((p.id, ci.build_state, (ci.autotests or {}).get('summary')))",
               "rows",
               "```"]
+    if allowed is not None and not {"jwu_prs", "jwu_builds"} <= allowed:
+        lines = lines[:lines.index("Пример:")]
     return "\n".join(lines)
 
 
@@ -136,6 +140,9 @@ def _bind(fn, method: Method, args: list, kwargs: dict, workspace: Optional[str]
         if key in bound:
             raise ValueError(f"jwu.{method.name}: «{key}» передан дважды")
         bound[key] = value
+    for flag in ("prepare_directory", "fetch_comments"):
+        if flag in bound and bound[flag] is not False:
+            raise ValueError(f"{flag}: jwu_query только читает. Для записи отдельно вызовите {method.tool}.")
     missing = [p.name for p in params if p.default is inspect.Parameter.empty and p.name not in bound]
     if missing:
         raise ValueError(f"jwu.{method.name}: не хватает {', '.join(missing)}")
@@ -155,7 +162,7 @@ def _brief(args: list, kwargs: dict) -> str:
 
 
 async def run(code: str, resolve: Resolver, workspace: Optional[str] = None, *,
-              timeout: float = TIMEOUT, max_calls: int = MAX_CALLS) -> dict:
+              timeout: float = TIMEOUT, max_calls: int = MAX_CALLS, allowed: set[str] | None = None) -> dict:
     """Выполнить скрипт: → {ok, result, stdout, error, calls: [{name, args, chars}], seconds}."""
     loop = asyncio.get_running_loop()
     started = loop.time()
@@ -192,7 +199,7 @@ async def run(code: str, resolve: Resolver, workspace: Optional[str] = None, *,
             calls.append(entry)
             method = BY_NAME.get(name)
             try:
-                if method is None:
+                if method is None or (allowed is not None and method.tool not in allowed):
                     raise ValueError(f"нет метода jwu.{name}; список — jwu_query_help()")
                 fn = _fn(resolve, method)
                 result = _plain(await fn(**_bind(fn, method, args, kwargs, workspace)))

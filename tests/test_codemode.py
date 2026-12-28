@@ -11,7 +11,8 @@ async def fake_task(key: str, workspace=None) -> dict:
     return {"key": key, "status": "Open", "ws": workspace, "comments": [{"author": "a", "body": "x" * 50}]}
 
 
-async def fake_attachments(key: str, download: bool = False, kinds=None, dest=None, workspace=None) -> dict:
+async def fake_attachments(key: str, download: bool = False, kinds=None, dest=None, workspace=None,
+                           low_disk_ok=False) -> dict:
     return {"key": key, "download": download, "dest": dest}
 
 

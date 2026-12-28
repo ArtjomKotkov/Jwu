@@ -250,60 +250,41 @@ def _check_target_options(git, branch):
         raise go.GitOpError("Не поддерживаются индивидуальные mergeOptions целевой ветки")
 
 
-def _gate(ctx: go.Ctx, ops: list[str], user_approved: bool, detail: str) -> None:
-    def priority(op: str) -> int:
-        level = gp.decide(ctx.policy, op, remote=ctx.remote, branch=ctx.branch, where=ctx.where).level
-        if level == "deny":
-            return 0
-        if level == "ask" and not user_approved:
-            return 1
-        if level == "grant" and not gp.available_grant(ctx.store, remote=ctx.remote, branch=ctx.branch, op=op,
-                                                      head=ctx.head, policy=ctx.policy, detail=detail):
-            return 2
-        return 3
-
-    for op in sorted(ops, key=priority):
-        go.gate(ctx, op, user_approved=user_approved, detail=detail)
-
-
 @contextmanager
-def _temporary_checkout(git: _Git, rev: str, *, detached=False):
+def _temporary_checkout(git: _Git, rev: str):
     # 'worktree add' without --force arbitrates ownership of an unoccupied branch.
     with tempfile.TemporaryDirectory(prefix="jwu-local-merge-") as temp:
         path = Path(temp).resolve() / "checkout"
-        git.read("worktree", "add", "--detach" if detached else "--no-guess-remote", "--", str(path), rev)
+        git.read("worktree", "add", "--no-guess-remote", "--", str(path), rev)
         try:
             yield _Git(path)
         finally:
             git.read("worktree", "remove", "--force", "--", str(path))
 
 
+def _check_commit_options(git):
+    # commit-tree must not silently skip a required hook or signature.
+    for event in ("pre-merge-commit", "pre-commit", "prepare-commit-msg", "commit-msg", "post-commit"):
+        _check_hook(git, event)
+    sign = git.run("config", "--bool", "--get", "commit.gpgsign")
+    if (sign.returncode, sign.stdout, sign.stderr) not in ((1, b"", b""), (0, b"false\n", b"")):
+        raise go.GitOpError("Для подписанного слияния используйте jwu_git merge")
+
+
 def _prepare(git, source, target, tree, resolutions, message):
-    """Let Git merge the exact tips. The named target does not move until verification."""
-    with _temporary_checkout(git, target, detached=True) as scratch:
-        args = ("merge", "--no-ff", "--no-edit", "--no-autostash", "-m", message)
-        if resolutions is None:
-            scratch.read(*args, source)
-        else:
-            proc = scratch.run(*args, "--no-commit", source)
-            pending = scratch.read("diff", "--name-only", "--diff-filter=U", "-z").split("\0")
-            if proc.returncode != 1 or set(pending[:-1]) != set(resolutions) or pending[-1] != "":
-                raise go.GitOpError("Git не подтвердил ожидаемый набор конфликтов в отдельной копии")
-            for name, content in resolutions.items():
-                file = scratch.root / name
-                if file.resolve() != file or not stat.S_ISREG(file.lstat().st_mode):
-                    raise go.GitOpError("Конфликтный путь не является обычным файлом")
-                file.write_bytes(content.encode("utf-8"))
-                scratch.read("--literal-pathspecs", "add", "--", name)
-            if scratch.read("write-tree") != tree:
-                raise go.GitOpError("Подготовленное дерево не совпало с превью")
-            scratch.read("commit", "-m", message)
-        sha, actual, *parents = scratch.read("show", "-s", "--format=%H %T %P", "HEAD").split()
-        if not _OID.fullmatch(sha) or actual != tree or parents != [target, source]:
-            raise go.GitOpError("Дерево или родители коммита отличаются от превью")
-        return sha
+    """Rebuild the approved tree in the real object store without checking out files."""
+    _check_commit_options(git)
+    with tempfile.TemporaryDirectory(prefix="jwu-merge-index-") as tmp:
+        actual, _ = _merge_tree(git, target, source, resolutions, {"GIT_INDEX_FILE": str(Path(tmp) / "index")})
+    if actual != tree:
+        raise go.GitOpError("Дерево или родители коммита отличаются от превью")
+    sha = git.read("commit-tree", tree, "-p", target, "-p", source, "-m", message)
+    if not _OID.fullmatch(sha) or git.read("show", "-s", "--format=%T %P", sha).split() != [tree, target, source]:
+        raise go.GitOpError("Дерево или родители коммита отличаются от превью")
+    return sha
 
 
+@gp.audited_operation
 def local_merge(store, path, source, target, *, dry_run=True, expected_source="", expected_target="", expected_plan="",
                 user_approved=False, resolutions: dict[str, str] | None = None, notify=None) -> dict:
     """Preview/apply a local Git merge; only an exact, clean primary checkout can be updated in place."""
@@ -311,6 +292,17 @@ def local_merge(store, path, source, target, *, dry_run=True, expected_source=""
             not isinstance(k, str) or not isinstance(v, str) or "\0" in v for k, v in resolutions.items())):
         raise go.GitOpError("resolutions: нужен непустой объект {конфликтный путь: итоговый текст UTF-8}")
     git, remote, rid = _repo(store, path, source)
+    def check_source():
+        if rid is not None:
+            from .job_access import require_write
+
+            job = go._job_of(store, path, strict=True)
+            if job is None:
+                raise go.GitOpError("Регистрация источника изменилась")
+            require_write(store, job)
+
+    if not dry_run:
+        check_source()
     src, dst = _ref(git, source), _ref(git, target)
     source_sha, target_sha = _tip(git, src), _tip(git, dst)
     if not dry_run and (expected_source, expected_target) != (source_sha, target_sha):
@@ -334,6 +326,7 @@ def local_merge(store, path, source, target, *, dry_run=True, expected_source=""
         if conflicts and resolutions is None:
             result.update(ok=False, kind="conflict")
         else:
+            _check_commit_options(git)
             result.update(kind="merge", tree=tree)
     if resolutions is not None:
         if not result["conflicts"]:
@@ -352,7 +345,7 @@ def local_merge(store, path, source, target, *, dry_run=True, expected_source=""
                 result.update(ok=False, blocked="target-dirty-or-busy")
         elif checkout:
             result.update(ok=False, blocked="target-checked-out")
-    snapshot = ["local-merge-v2", str(Path(store.path).resolve()), store.workspace_id, path, rid, str(git.root),
+    snapshot = ["local-merge-v3", str(Path(store.path).resolve()), store.workspace_id, path, rid, str(git.root),
                 src, dst, source_sha, target_sha, result["kind"], result["mode"], checkout, identity,
                 result.get("blocked"), result["conflicts"], tree]
     result["plan_id"] = hashlib.sha256(json.dumps(snapshot, separators=(",", ":")).encode("ascii")).hexdigest()
@@ -364,9 +357,13 @@ def local_merge(store, path, source, target, *, dry_run=True, expected_source=""
     ctx = go.Ctx(store, path, str(git.root), remote, target_branch, target_sha, "main", gp.load_existing(store))
     detail = (f"{gp.LOCAL_MERGE_GRANT_PREFIX}{src} ({source_sha}) → {dst} ({target_sha}); "
               f"{result['kind']}; {git.root}; {result['mode']}; plan {result['plan_id']}")
-    _gate(ctx, ["local_merge", "commit"] if tree else ["local_merge"], user_approved, detail)
+    checks = [("local_merge", target_branch)]
+    if tree:
+        checks.append(("commit", target_branch))
+    go.gate_all(ctx, checks, user_approved=user_approved, detail=detail)
 
     def recheck():
+        check_source()
         main, current_remote, resource = _repo(store, path, source)
         if (main.root, current_remote, resource) != (git.root, remote, rid):
             raise go.GitOpError("Репозиторий или привязка работы изменились")

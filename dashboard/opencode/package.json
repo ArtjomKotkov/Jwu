@@ -1,0 +1,8 @@
+{
+  "name": "jwu-dashboard-desktop",
+  "version": "0.1.0",
+  "private": true,
+  "type": "commonjs",
+  "exports": {".":"./bridge.mjs","./gui-experimental": "./plugin.toml"},
+  "dependencies":{"@opencode/plugin":"2.6.7"}
+}

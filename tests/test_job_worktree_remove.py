@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 import sqlite3
 import subprocess
 import sys
@@ -9,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from jwu.core import gitops as go, gitpolicy as gp, jobspace
+from jwu.core import gitops as go, gitpolicy as gp, job_access, jobremoval, jobspace
 from jwu.core.store import Store
 
 
@@ -18,7 +19,8 @@ def git(path, *args):
 
 
 @pytest.fixture
-def checkout(tmp_path, monkeypatch):
+def checkout(tmp_path, monkeypatch, request):
+    monkeypatch.setattr(jobremoval, "check_mounts", lambda *args: None)
     root = tmp_path.resolve()
     repo = root / "repo"
     repo.mkdir()
@@ -33,12 +35,14 @@ def checkout(tmp_path, monkeypatch):
         policy = gp.load(store)
         policy.ops["worktree_create"] = "allow"
         gp.save(store, policy)
-        jobs = jobspace.set_jobs_dir(store, store.workspace_id, str(root / "copies"))
-        job = store.create_job("APP-1")
+        jobs = jobspace.set_jobs_dir(store, store.workspace_id, str(root / getattr(request, "param", "copies")))
+        with store.job_write():
+            job = store.create_assigned_job("app1", "owner", "APP-1", task_key="APP-1")
         other_job = store.create_job("APP-2")
-        copy = jobspace.add_worktree(store, job, str(repo), branch="topic")
+        copy = jobspace.add_worktree(store, job, str(repo), branch="topic", session="owner")
         other = jobspace.add_worktree(store, other_job, str(repo), branch="other")
-        yield store, repo, jobs, job, copy, other_job, other
+        with job_access.actor("owner", job.lifecycle_token):
+            yield store, repo, jobs, job, copy, other_job, other
 
 
 def call(store, copy, job, **kwargs):
@@ -50,6 +54,129 @@ def preview(store, copy, job, **kwargs):
         call(store, copy, job, **kwargs)
     assert blocked.value.level == "ask"
     return blocked.value.to_dict()
+
+
+def test_close_cleanup_with_installed_dependencies(checkout, monkeypatch):
+    from jwu.core import closed_cleanup
+    store, repo, _, job, copy, _, peer = checkout
+    path = Path(copy["ref"])
+    generated = path / "ignored-node_modules"
+    generated.mkdir()
+    (generated / "bin").mkdir()
+    canary = repo / "tracked"
+    (generated / "bin" / "external").symlink_to(canary)
+    (generated / "binary").write_text("generated")
+    os.link(generated / "binary", generated / "bin" / "hard")
+    (path / "ignored.env").write_text("do not return file contents")
+    store.close_job(job.id, session="owner", lifecycle_token=job.lifecycle_token)
+    closed = store.get_job(job.id)
+    def step(**kw):
+        return closed_cleanup.cleanup(store, job.id, "owner", **kw)
+    def apply(plan, **kw):
+        return step(action=plan["action"], resource_id=plan["resource_id"], dry_run=False,
+                    preview_token=plan["preview_token"], **kw)
+    with pytest.raises(ValueError):
+        step()
+    with job_access.actor("other", closed.lifecycle_token), pytest.raises(ValueError):
+        step()
+    with job_access.actor("owner", closed.lifecycle_token):
+        plan = step()
+        assert plan["can_apply"] and plan["action"] == "purge"
+        assert "do not return" not in str(plan)
+        assert any(x.get("entries") == 4 for x in plan["preview"]["local_losses"])
+        (generated / "binary").write_text("changed")
+        with pytest.raises(ValueError):
+            apply(plan)
+        assert path.is_dir()
+        (path / "uncommitted").write_text("draft")
+        assert not step()["can_apply"]
+        (path / "uncommitted").unlink()
+        assert apply(step())["complete"]
+        assert not path.exists() and Path(peer["ref"]).exists()
+        assert canary.read_text() == "base"
+        assert step()["complete"]
+        assert any("Убрана рабочая копия" in r.text for r in store.get_job(job.id).records)
+
+
+def test_helper_reports_interrupted_git_without_releasing_reservation(checkout, monkeypatch):
+    from jwu.core import cleanup_recovery as recovery
+    store, _, _, job, copy, _, _ = checkout
+    store.close_job(job.id, session="owner", lifecycle_token=job.lifecycle_token)
+    job = store.get_job(job.id)
+    args = store, job.id, "owner", [copy["id"]], recovery.scope(store, job)
+    with job_access.actor("owner", job.lifecycle_token):
+        plan = recovery.follow(*args)
+        assert plan["can_apply"], plan
+        monkeypatch.setattr(go.linked_worktree, "remove_registered", lambda *args, **kwargs: 124)
+        result = recovery.follow(*args, dry_run=False, preview_token=plan["preview_token"])
+        assert result["uncertain"] and not result["complete"] and result["blocked"][copy["id"]]
+        assert result["remaining"] == [copy["id"]] and "worktree_removal" in result["pending"]
+        with pytest.raises(ValueError, match="Незавершённые операции"):
+            recovery.follow(*args)
+        assert Path(copy["ref"]).exists()
+
+
+def test_closed_cleanup_detects_bare_repository_in_ignored_directory(checkout):
+    store, _, _, job, copy, _, _ = checkout
+    directory = Path(copy["ref"]) / "ignored-cache"
+    (directory / "objects").mkdir(parents=True)
+    (directory / "HEAD").write_text("ref: refs/heads/main\n")
+    store.close_job(job.id, session="owner", lifecycle_token=job.lifecycle_token)
+    with job_access.actor("owner", store.get_job(job.id).lifecycle_token):
+        with pytest.raises(go.GitOpError, match="данные Git"):
+            call(store, copy, job)
+    assert directory.exists()
+
+
+def test_closed_cleanup_never_follows_foreign_hardlink(checkout):
+    store, repo, _, job, copy, _, _ = checkout
+    directory = Path(copy["ref"]) / "ignored-dir"
+    directory.mkdir()
+    os.link(repo / "tracked", directory / "alias")
+    store.close_job(job.id, session="owner", lifecycle_token=job.lifecycle_token)
+    with job_access.actor("owner", store.get_job(job.id).lifecycle_token):
+        with pytest.raises(go.GitOpError, match="жёсткая ссылка"):
+            call(store, copy, job)
+    assert directory.exists()
+
+
+def test_terminal_recovery_scoped_to_one_closed_checkout(checkout, monkeypatch):
+    from typer.testing import CliRunner
+    from jwu.cli import main, recovery
+    from jwu.core import checkout_recovery
+
+    store, _, _, job, copy, other_job, other = checkout
+    with pytest.raises(ValueError):
+        checkout_recovery.remove_closed(store, job.id, copy["id"], job.lifecycle_token)
+    store.close_job(job.id, session="owner", lifecycle_token=job.lifecycle_token)
+    closed = store.get_job(job.id)
+    with pytest.raises(ValueError):
+        checkout_recovery.remove_closed(store, job.id, other["id"], closed.lifecycle_token)
+    monkeypatch.setattr(recovery, "db_path", lambda: Path(store.path))
+    args = ["-W","work","job","remove-closed-copy",str(job.id),"--resource-id",str(copy["id"]),
+            "--lifecycle-token",closed.lifecycle_token,"--apply"]
+    runner = CliRunner()
+    monkeypatch.setattr(main, "_owner_terminal", lambda: False)
+    assert runner.invoke(main.app, args, input="y\n").exit_code != 0
+    monkeypatch.setattr(main, "_owner_terminal", lambda: True)
+    assert runner.invoke(main.app, args, input="n\n").exit_code != 0
+    assert Path(copy["ref"]).exists()
+    result = runner.invoke(main.app, args, input="y\n")
+    assert result.exit_code == 0, result.output
+    assert not Path(copy["ref"]).exists() and Path(other["ref"]).exists()
+    assert store.get_job(job.id).closing_session == closed.closing_session
+
+
+@pytest.mark.parametrize("checkout", [".client/Worktrees"], indirect=True)
+def test_client_managed_worktree_is_never_a_job_cleanup_target(checkout):
+    store, repo, _, _, _, _, _ = checkout
+    with store.job_write():
+        job = store.create_assigned_job("app3", "owner", "APP-3")
+    with job_access.actor("owner", job.lifecycle_token):
+        copy = jobspace.add_worktree(store, job, str(repo), branch="client-owned", session="owner")
+        with pytest.raises(go.GitOpError, match="не принадлежит"):
+            call(store, copy, job)
+    assert Path(copy["ref"]).is_dir()
 
 
 def test_dirty_ask_stale_exact_removal_and_separate_creation(checkout):
@@ -100,7 +227,7 @@ def test_dirty_ask_stale_exact_removal_and_separate_creation(checkout):
     assert store.get_job(job.id).records == before.records
     assert store.job_worktree(job.id) is None
     assert store.job_resources(job.id, include_removed=True)[0]["removed_at"]
-    new = jobspace.add_worktree(store, job, str(repo), branch="topic")
+    new = jobspace.add_worktree(store, job, str(repo), branch="topic", session="owner")
     assert new["created"] and new["id"] != copy["id"] and git(Path(new["ref"]), "rev-parse", "HEAD") == head
 
 
@@ -126,6 +253,52 @@ def test_macos_provenance_clean_without_force_and_git_error_retry(checkout):
     assert path.is_dir() and store.job_worktree(job.id)["id"] == copy["id"]
     assert call(store, copy, job, preview_token=p["preview_token"], user_approved=True)["ok"]
     assert git(repo, "rev-parse", "topic") == p["head"]
+
+
+@pytest.mark.parametrize("target", ["tracked", "root", "admin"])
+def test_job_removal_keeps_extra_metadata(checkout, target):
+    store, _, _, job, copy, _, _ = checkout
+    root = Path(copy["ref"])
+    path = {"tracked": root / "tracked", "root": root,
+            "admin": Path(git(root, "rev-parse", "--absolute-git-dir"))}[target]
+    plan = preview(store, copy, job)
+    if sys.platform == "darwin":
+        subprocess.run(["/usr/bin/xattr", "-w", "test.jwu.retained", "keep", str(path)], check=True)
+    else:
+        os.setxattr(path, "user.jwu.retained", b"keep")
+    with pytest.raises(go.GitOpError, match="xattrs"):
+        call(store, copy, job, preview_token=plan["preview_token"], user_approved=True)
+    assert path.exists() and store.job_worktree(job.id)["id"] == copy["id"]
+
+
+def test_metadata_alone_invalidates_explicit_preview(checkout, monkeypatch):
+    store, _, _, job, copy, _, _ = checkout
+    plan = preview(store, copy, job)
+    original = jobremoval._Native.plain_metadata
+
+    def changed(self, fd, node, name):
+        value = original(self, fd, node, name)
+        return "different" if name == "tracked" else value
+
+    monkeypatch.setattr(jobremoval._Native, "plain_metadata", changed)
+    assert preview(store, copy, job)["preview_token"] != plan["preview_token"]
+    with pytest.raises(go.GitOpError, match="изменил"):
+        call(store, copy, job, preview_token=plan["preview_token"], user_approved=True)
+    assert Path(copy["ref"]).exists()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Darwin descriptor xattrs")
+def test_unreadable_provenance_is_not_treated_as_absent(checkout, monkeypatch):
+    store, _, _, job, copy, _, _ = checkout
+    root = Path(copy["ref"])
+    subprocess.run(["/usr/bin/xattr", "-wx", "com.apple.provenance", "010000000000000000000000",
+                    str(root / "tracked")], check=True)
+    native = jobremoval._Native()
+    monkeypatch.setattr(native, "getxattr", lambda *args: -1)
+    monkeypatch.setattr(jobremoval, "_Native", lambda: native)
+    with pytest.raises(go.GitOpError, match="com.apple.provenance"):
+        call(store, copy, job)
+    assert root.exists()
 
 
 def test_unused_filter_allows_ask_and_removal_without_force(checkout):
@@ -249,12 +422,15 @@ def test_ambiguous_finish_keeps_registration_and_reservation(checkout, monkeypat
         call(store, copy, job, preview_token=p["preview_token"], user_approved=True, runner=partial)
     assert not Path(copy["ref"]).exists() and store.job_resources(job.id)[0]["id"] == copy["id"]
     assert store.conn.execute("SELECT ref FROM worktree_removals").fetchone()[0] == copy["ref"]
+    if store.get_job(job.id).status == "active":
+        with pytest.raises(ValueError, match="удаления"):
+            store.set_job_status(job.id, "paused", lifecycle_token=job.lifecycle_token)
     with pytest.raises(go.GitOpError, match="бронью удаления"):
         call(store, copy, job, preview_token=p["preview_token"], user_approved=True)
 
 
 @pytest.mark.parametrize("active", [True, False])
-def test_attached_is_refused_and_legacy_copy_can_be_removed_after_close(checkout, active):
+def test_attached_and_legacy_copy_refused_even_after_close(checkout, active):
     store, repo, _, job, copy, _, _ = checkout
     original = store.job_worktree(job.id)["meta"]
     def set_meta(meta):
@@ -266,24 +442,11 @@ def test_attached_is_refused_and_legacy_copy_can_be_removed_after_close(checkout
         call(store, copy, job, user_approved=True)
     legacy = {key: original[key] for key in ("repo", "branch")}
     set_meta(legacy)
-    p = preview(store, copy, job)
-    assert store.job_worktree(job.id)["meta"] == legacy
     if not active:
-        store.close_job(job.id, lifecycle_token=store.get_job(job.id).lifecycle_token)
-        set_meta({**original, "relation": "attached"})
-        with pytest.raises(go.GitOpError, match="Подключённая"):
-            call(store, copy, job, user_approved=True)
-        set_meta(legacy)
-        with pytest.raises(go.GitOpError, match="новое превью"):
-            call(store, copy, job, preview_token=p["preview_token"], user_approved=True)
-        assert Path(copy["ref"]).is_dir()
-        p = preview(store, copy, job)
-    assert call(store, copy, job, preview_token=p["preview_token"], user_approved=True)["ok"]
-    assert not Path(copy["ref"]).exists()
-    assert store.job_worktree(job.id) is None
-    assert store.get_job(job.id).status == ("active" if active else "done")
-    assert store.job_resources(job.id, include_removed=True)[0]["meta"] == legacy
-    assert git(repo, "rev-parse", "refs/heads/topic") == p["head"]
+        store.close_job(job.id, lifecycle_token=job.lifecycle_token, session="owner")
+    with pytest.raises(go.GitOpError, match="неизвестная"):
+        call(store, copy, job, user_approved=True)
+    assert Path(copy["ref"]).is_dir() and store.job_worktree(job.id)["meta"] == legacy
 
 
 def test_final_snapshot_rejects_change_after_reservation(checkout, monkeypatch):
@@ -349,8 +512,80 @@ def test_mcp_requires_explicit_workspace_and_returns_preview(checkout, monkeypat
     ws = store.get_workspace(store.workspace_id)
     monkeypatch.setattr(mcp, "_resolve", lambda workspace: ws)
     monkeypatch.setattr(mcp, "_store_only", lambda workspace: store)
-    args = dict(path=copy["ref"], job_id=job.id, resource_id=copy["id"])
+    monkeypatch.setattr(mcp, "_executor_session", lambda: "owner")
+    args = dict(path=copy["ref"], job_id=job.id, resource_id=copy["id"], lifecycle_token=job.lifecycle_token)
     with pytest.raises(ValueError, match="явный workspace"):
         asyncio.run(mcp.jwu_git_worktree_remove(**args))
     result = asyncio.run(mcp.jwu_git_worktree_remove(**args, workspace=ws.slug))
     assert result["blocked"] == "ask" and result["preview_token"]
+
+
+@pytest.mark.parametrize("case", ["manual", "admin", "previous", "container", "idle"])
+def test_refuse_unsafe_job_removal_before_git(checkout, monkeypatch, case):
+    store, _, _, job, copy, other_job, other = checkout
+    if case == "manual":
+        with pytest.raises(go.GitOpError, match="ручной"):
+            call(store, other, other_job, user_approved=True)
+        return
+    meta = store.job_worktree(job.id)["meta"]
+    if case == "previous":
+        with store.conn:
+            store.conn.execute("UPDATE job_resources SET meta=? WHERE id=?",
+                               (json.dumps({**meta, "previous_jobs": [other_job.uid]}), copy["id"]))
+        with pytest.raises(go.GitOpError, match="прежнего владельца"):
+            call(store, copy, job)
+        return
+    token = preview(store, copy, job)["preview_token"]
+    admin = Path(meta["git_admin"])
+    if case == "admin":
+        store.add_job_resource(other_job.id, "path", str(admin / "private"))
+    elif case == "container":
+        store.add_job_resource(job.id, "container", "dependent", session="owner")
+    else:
+        def busy(root, git_admin):
+            assert git_admin == admin and root == Path(copy["ref"])
+            raise jobremoval.Keep("занято")
+        monkeypatch.setattr(jobremoval, "_assert_idle", busy)
+    monkeypatch.setattr(go.linked_worktree, "remove_registered", lambda *a, **kw: pytest.fail("unsafe Git"))
+    with pytest.raises(go.GitOpError, match="пересекается|ресурсы|занято"):
+        call(store, copy, job, user_approved=True, preview_token=token)
+    assert admin.is_dir() and store.job_worktree(job.id)["id"] == copy["id"]
+
+
+def test_admin_claim_blocked_under_reservation(checkout, monkeypatch):
+    store, _, _, job, copy, other_job, _ = checkout
+    token = preview(store, copy, job)["preview_token"]
+    reserve = store.reserve_worktree_removal
+
+    def race(root, repo, admin, *args, **kwargs):
+        attempt = reserve(root, repo, admin, *args, **kwargs)
+        with Store(store.path, store.workspace_id) as peer, pytest.raises(ValueError, match="бронью"):
+            peer.add_job_resource(other_job.id, "path", str(admin / "private"))
+        return attempt
+
+    monkeypatch.setattr(store, "reserve_worktree_removal", race)
+    assert call(store, copy, job, user_approved=True, preview_token=token)["resource_retired"]
+
+
+@pytest.mark.parametrize("case", ["checkout", "admin", "unknown", "free"])
+def test_docker_consumers_without_registration(tmp_path, monkeypatch, case):
+    from jwu.core import jobcleanup
+    root, admin = tmp_path / "root", tmp_path / "admin"
+    mounts = [{"Type": "bind", "Source": str({"checkout": root, "admin": admin}.get(case, tmp_path / "free"))}]
+    class Docker:
+        def __init__(self, runner):
+            pass
+        def cmd(self, *args):
+            return ["docker", *args]
+        def inspect(self, *args):
+            return [{"Mounts": None if case == "unknown" else mounts}]
+        def check_daemon(self):
+            pass
+    monkeypatch.setattr(jobcleanup, "_docker_unconfigured", lambda: False)
+    monkeypatch.setattr(jobcleanup, "_Docker", Docker)
+    monkeypatch.setattr(jobcleanup, "_run", lambda cmd: (0, "a" * 64))
+    if case == "free":
+        jobremoval.check_mounts(root, admin)
+    else:
+        with pytest.raises(jobremoval.Keep):
+            jobremoval.check_mounts(root, admin)

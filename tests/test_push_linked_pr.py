@@ -509,7 +509,15 @@ def test_mcp_rebind_keeps_another_workspace_responsive(linked, monkeypatch):
     (wt / "untracked").touch()
     other_ws = store.create_workspace("other")
     owner_thread = threading.get_ident()
-    opened, closed = [], []
+    opened, closed, closed_stores = [], [], []
+    original_close = Store.close
+
+    def close(own):
+        original_close(own)
+        if own in opened:
+            closed_stores.append(own)
+
+    monkeypatch.setattr(Store, "close", close)
     original_context = gitops.context
     client = bitbucket.BitbucketClient
 
@@ -563,7 +571,7 @@ def test_mcp_rebind_keeps_another_workspace_responsive(linked, monkeypatch):
         asyncio.run(concurrent_tools())
 
     assert closed == [True] and len(opened) == 1
-    assert opened[0] not in Store._open
+    assert closed_stores == opened
     assert store.job_resources(1)[0]["meta"]["branch"] == "job-local"
 
 
@@ -837,6 +845,26 @@ def test_refuses_unrelated_history_even_with_exact_lease(linked):
     with pytest.raises(ValueError, match="fast-forward"):
         call(user_approved=True, **{**approved(plan), "expected_remote_sha": sha})
     assert git("rev-parse", "review/source", cwd=remote).strip() == sha
+
+
+def test_server_deny_stops_linked_push_before_spending_grant(linked, monkeypatch):
+    call, _, remote, _, store = linked
+    monkeypatch.setattr(gitpolicy, "remote_server", lambda url: "git.example.test")
+    gitpolicy.save(store, gitpolicy.from_toml("""
+        [git]
+        default = "allow"
+        [[git.rule]]
+        server = "git.example.test"
+        branch = "review/source"
+        push = "deny"
+        [[git.rule]]
+        branch = "job-local"
+        push = "grant"
+    """))
+    plan = call(dry_run=True)
+    reply = call(user_approved=True, **approved(plan))
+    assert reply["blocked"] == "deny" and not gitpolicy.pending_grants(store)
+    assert git("rev-parse", "review/source", cwd=remote).strip() == plan["expected_remote_sha"]
 
 
 def test_dual_grants_can_be_obtained_without_consuming_first_one_early(linked, monkeypatch):

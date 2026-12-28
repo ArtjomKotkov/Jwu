@@ -146,6 +146,19 @@ def test_job_description_text_groups_records_by_section():
     assert "🧪 ТЕСТЫ УПАЛИ: 3 теста упали" in text   # в смешанном разделе бейдж остаётся
 
 
+def test_job_description_does_not_reopen_resolved_actions():
+    from jwu.core.models import Job, JobRecord, job_description_text
+
+    job = Job(records=[
+        JobRecord(id=1, kind="todo", text="pending"),
+        JobRecord(id=2, kind="todo", text="finished", status="done", resolves_id=1),
+        JobRecord(id=3, kind="decision", text="old"),
+        JobRecord(id=4, kind="decision", text="current", supersedes_id=3),
+    ])
+    text = job_description_text(job)
+    assert "current" in text and "old" not in text and "Осталось сделать" not in text
+
+
 def test_job_description_text_of_empty_job_is_empty():
     from jwu.core.models import Job, job_description_text
 

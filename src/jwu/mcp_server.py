@@ -1,6 +1,6 @@
 """MCP-сервер jwu: инструменты поверх сервисного слоя.
 
-Даёт Claude Code структурный доступ к тем же данным/действиям, что и CLI
+Даёт MCP-клиентам структурный доступ к тем же данным/действиям, что и CLI
 (`jwu task/pr/job/...`), но без похода через shell: типизированные вызовы, JSON-ответы
 и — главное — ПЕРЕИСПОЛЬЗУЕМАЯ сессия. Сервис создаётся лениво и живёт на процесс,
 поэтому вход в Jira/Support (в т.ч. сессионный за гейтом) выполняется один раз.
@@ -11,7 +11,7 @@ issue_similar, issue_transitions, auth_refresh. Write: workspace_create, workspa
 workspace_tag, workspace_use, rule_add, rule_edit, rule_rm, note, worklog, comment, issue_create,
 issue_link, issue_transition, issue_attach, job_start, job_add,
 job_link, job_status, feature_add, feature_status, feature_edit, feature_rm, plan_create, plan_edit,
-plan_step_add, plan_step (планы; чтение — plan, plan_now, plan_next). Почти все записи — локальные (память работ/заметок/фич); ВНЕШНЯЯ запись
+plan_step_add, plan_step, plan_progress (планы; чтение — plan, plan_now, plan_next). Почти все записи — локальные (память работ/заметок/фич); ВНЕШНЯЯ запись
 у `jwu_worklog` (таймтрекер), `jwu_comment` (комментарий — в Support его читает КЛИЕНТ),
 `jwu_issue_create`, `jwu_issue_link`, `jwu_issue_transition`, `jwu_issue_attach`,
 `jwu_pr_task_add` и `jwu_pr_task_done` (задачи на комментах PR в Bitbucket),
@@ -19,16 +19,16 @@ plan_step_add, plan_step (планы; чтение — plan, plan_now, plan_next
 `jwu_pr_create` (создание PR) — вызывать только по явному подтверждению пользователя. У пишущих инструментов с
 `dry_run` порядок обязателен: сначала превью, показать его пользователю, потом запись.
 
-Всё работает в контексте ВОРКСПЕЙСА. По умолчанию он определяется по рабочей папке
-процесса сервера (в Claude Code это корень проекта); любой инструмент принимает
-`workspace=` для явного выбора. Сервисы кэшируются ПО воркспейсам, поэтому логин в
+Определи воркспейс через `jwu_resolve_workspace` по фактической папке чата.
+Передавай `workspace=` там, где инструмент принимает этот параметр.
+Сервисы кэшируются по воркспейсам, поэтому логин в
 Jira/Support всё так же выполняется один раз на воркспейс.
 
 Соединения живут вместе с процессом: протухшую СЕССИЮ Jira клиент переустанавливает
 сам (см. JiraClient._send), а сменившиеся креды подхватываются только через
 `jwu_auth_refresh` — после 401 зови его и повторяй вызов.
 
-Транспорт — stdio (запуск как подпроцесс Claude Code). Инструменты объявлены async:
+Транспорт — stdio. Инструменты объявлены async:
 общие клиенты и SQLite-соединения используются только в потоке event-loop.
 Перепривязка и локальное слияние выполняются в отдельных потоках со своими Store.
 """
@@ -38,40 +38,62 @@ from __future__ import annotations
 import asyncio
 import atexit
 import functools
+import inspect
 import json
 import os
-import subprocess
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
-from typing import Literal, Optional
+from typing import TYPE_CHECKING, Literal, Optional
 
 from mcp.server.fastmcp import FastMCP
+from mcp.types import ToolAnnotations
 
 from importlib.metadata import PackageNotFoundError, version as _pkg_version
 
 from . import __version__
-from .core import gitinfo, handoff
+from . import addon_api
+from .core import codemode, gitinfo, handoff
 from .core import workspaces as ws_mod
+from .core import local_ops
 from .core.config import db_path
 from .core.maintenance import ensure_db_available
 from .core.models import (
-    JOB_RECORD_KINDS, LOCAL_FEATURE_STATUSES, WORKSPACE_RULE_KINDS,
+    JOB_RECORD_KINDS, JOB_STATUSES, LOCAL_FEATURE_STATUSES, WORKSPACE_RULE_KINDS,
     Workspace, job_brief,
 )
 from .core.service import Service
-from .core.store import Store
+if TYPE_CHECKING:
+    from .core.store import Store
 
 # Допустимые статусы работы (как в CLI `jwu job status`).
-_JOB_STATUSES = ("active", "done", "paused", "cancelled")
 
 mcp = FastMCP("jwu", instructions=(
-    "Когда нужен ответ пользователя, чтобы идти дальше, задавай вопрос интерактивным меню "
-    "(инструмент AskUserQuestion), а не текстом в конце ответа. Это и подтверждение «да / нет» "
-    "перед записью наружу, коммитом или пушем, и выбор следующего шага после разбора: «разобрался — "
+    "При продолжении начни с jwu_job_inspect(workspace, job_id). Для защищённых записей "
+    "назначенной работы передавай исходный lifecycle_token до согласования. При смене "
+    "исполнителя или снимка остановись, не подменяй токен свежим. "
+    "В сообщениях, вопросах и сводках всех агентов используй «План: <точное название> N/M» "
+    "из plan_label. Для названия шага бери step_title: в нём раскрыты ссылки на другие планы. "
+    "N — позиция текущего основного шага, M — число основных шагов без отменённых. "
+    "Подшаг наследует позицию родителя. Ниже при необходимости название шага. "
+    "Без текущего шага — только название. Ключи планов оставляй в технических вызовах. "
+    "Когда нужен ответ пользователя, используй доступное интерактивное меню клиента "
+    "(в OpenCode — question). Если меню недоступно, задай вопрос текстом. Получи явное подтверждение "
+    "перед записью наружу, коммитом или пушем. Предложи выбор следующего шага после разбора: «разобрался — "
     "делаем по плану, от какой базы, или иначе?». Варианты — 2–4 конкретных действия, рекомендуемый "
-    "первым; так же — «закрыть работу?». Нет такого инструмента (Cursor, Codex) — обычным текстом. "
-    "Пуш — только jwu_git_push (для работы с job_id) или jwu_git_commit_push после совместного превью "
-    "и точного выбора «Закоммитить и запушить». Согласие на коммит не разрешает пуш. Не git push. "
+    "первым; так же — «закрыть работу?», только если решения ещё нет. "
+    "Прямое поручение на локальные действия Jwu выполняй без повторных вопросов. "
+    "Если поручены закрытие, уборка и архивирование, выполни их по порядку. Перед удалением выйди из копии. "
+    "Штатную уборку закрывший чат ведёт сам через jwu_closed_cleanup_step без субагентов. "
+    "Если штатная уборка встала, передай весь остаток jwu-job-cleaner до завершения. "
+    "Закрывший чат применяет его план через follow и next. Не вызывай помощника после успешных шагов. "
+    "При новом препятствии продолжай с тем же помощником. "
+    "Без промежуточных отчётов: один итог или конкретный блокер. Архивируй только после complete=true и сверки. "
+    "Обычные команды Git — через jwu_git с исходными аргументами из проверенной копии. "
+    "Для связанного PR используй jwu_git_push с job_id, pr_id и точным превью или jwu_git_commit_push "
+    "после совместного превью и выбора «Закоммитить и запушить». Согласие на коммит не разрешает пуш. "
+    "Для ресурсов работы используй штатные операции Jwu с проверкой привязки и потерь. "
     "Тесты, сборки и прочие долгие прогоны — "
     "в фоне с таймаутом и под наблюдением: 5 минут без нового вывода — зависание, останови и разбери. "
     + (
@@ -83,42 +105,107 @@ mcp = FastMCP("jwu", instructions=(
     )))
 
 _mcp_tool = mcp.tool
+_resolved = ContextVar("resolved_workspace", default=None)
+_query_workspace = ContextVar("query_workspace", default=None)
+_read_services = ContextVar("read_services", default=None)
+_query_tools = {method.tool for method in codemode.API}
+_REMOTE_READ = ToolAnnotations(readOnlyHint=True, openWorldHint=True)
+
+_SNAPSHOT_TOOLS = {
+    "jwu_pr_head", "jwu_pr_reviewers_preview", "jwu_pr_create_preview", "jwu_pr_comment_preview",
+    "jwu_confluence_create_preview", "jwu_confluence_update_preview",
+    "jwu_comment_preview", "jwu_issue_create_preview", "jwu_issue_attach_preview",
+    "jwu_cleanup_instructions",
+    "jwu_job_inspect",
+    "jwu_jobs", "jwu_plan", "jwu_plan_now", "jwu_plan_next", "jwu_disk", "jwu_workspace_delete_preview",
+    "jwu_features", "jwu_changes", "jwu_mentions", "jwu_notes", "jwu_context", "jwu_job_resources",
+    "jwu_worker_list", "jwu_review_misses", "jwu_voice_profile", "jwu_voice_profile_read",
+    "jwu_voice_examples", "jwu_job_reviewer",
+    "jwu_rules", "jwu_project_rules", "jwu_guides", "jwu_guide",
+    "jwu_workspaces", "jwu_workspace_current", "jwu_resolve_workspace", "jwu_query",
+    "jwu_sweep", "jwu_sweep_preview", "jwu_job_reconcile_preview", "jwu_git_patches_preview",
+    "jwu_workspace_paths", "jwu_branches", "jwu_ssh_servers", "jwu_thresholds",
+    "jwu_job_handoff_preview", "jwu_pr_review_history_cached",
+}
+
+
+def _snapshot_call(fn, args, kwargs):
+    name = fn.__name__
+    if name in _SNAPSHOT_TOOLS:
+        return True
+    supplied = inspect.signature(fn).bind(*args, **kwargs).arguments
+    if name == "jwu_job_reconcile":
+        return supplied.get("dry_run", True)
+    if name == "jwu_plan_step":
+        return all(k in ("step", "workspace", "force", "expected_scope") or v is None for k, v in supplied.items())
+    if name == "jwu_pr_review_history":
+        return not supplied.get("fetch_comments")
+    if name in _query_tools:
+        if any(supplied.get(key) for key in ("save", "download", "fetch_comments", "prepare_directory")):
+            return False
+        with _snapshot(supplied.get("workspace")) as (_, ws):
+            _resolved.set(ws)
+        return True
+    return False
+
+
+@contextmanager
+def _snapshot(workspace):
+    query = _query_workspace.get()
+    with local_ops.read_workspace(db_path(), workspace, exact=os.environ.get("JWU_MCP_SHARED") == "1",
+                                  expected_id=query.id if query else None) as pair:
+        _resolved.set(pair[1])
+        yield pair
 
 
 def _settled_tool(*args, **kwargs):
-    """``mcp.tool``, после которого ни одно соединение с БД не остаётся в транзакции.
-
-    Сервер живёт днями на одних и тех же соединениях: запись, упавшая посреди транзакции,
-    без этого держала блокировку БД до конца сессии — демон и другие сессии получали
-    «database is locked». Вызов прошёл — недописанное дописываем, упал — откатываем.
-    """
-    annotations = kwargs.get("annotations")
-    read_only = getattr(annotations, "readOnlyHint", False) is True
+    """The operation owns its transaction. Client hints never grant permissions."""
+    annotation = kwargs.get("annotations")
     register = _mcp_tool(*args, **kwargs)
 
     def wrap(fn):
+        signature = inspect.signature(fn)
         @functools.wraps(fn)
         async def tool(*a, **kw):
             ok = False
             started = time.monotonic()
             result = None
+            token = _resolved.set(None)
+            readers = None
             try:
-                if not read_only and os.environ.get("JWU_MCP_SHARED") == "1":
-                    _shared_mcp_check(fn, a, kw)
-                result = await fn(*a, **kw)
+                with local_ops.operation(), addon_api._request(_store_only, _session_name):
+                    snapshot = _snapshot_call(fn, a, kw)
+                    if os.environ.get("JWU_MCP_SHARED") == "1":
+                        _shared_mcp_check(fn, a, kw, snapshot=snapshot)
+                    if (snapshot and fn.__name__ in _query_tools and fn.__name__ not in _SNAPSHOT_TOOLS
+                            and _read_services.get() is None):
+                        readers = _read_services.set(_cached_readers)
+                    if "lifecycle_token" in signature.parameters:
+                        from .core.job_access import actor
+
+                        generation = signature.bind(*a, **kw).arguments.get("lifecycle_token", "")
+                        with actor(_executor_session(), generation):
+                            result = await fn(*a, **kw)
+                    else:
+                        result = await fn(*a, **kw)
                 ok = True
                 return result
             finally:
-                Store.settle_all(ok)
-                if not read_only:
+                if readers is not None:
+                    _read_services.reset(readers)
+                # Подсказки ядра не отключают измерения. У аддонов сохраняем прежний режим.
+                if fn.__name__ != "jwu_workspace_delete_preview" and (
+                    fn.__module__ == __name__ or not getattr(annotation, "readOnlyHint", False)
+                ):
                     _measure(fn.__name__, kw, result, ok, started)
+                _resolved.reset(token)
 
         return register(tool)
 
     return wrap
 
 
-def _shared_mcp_check(fn, args, kwargs):
+def _shared_mcp_check(fn, args, kwargs, *, snapshot=False):
     """Safety checks for clients sharing one server across workspaces and chats."""
     import inspect
 
@@ -130,16 +217,22 @@ def _shared_mcp_check(fn, args, kwargs):
         (name == "jwu_project_rules" and k.get("global_only"))
         or (name in ("jwu_rule_add", "jwu_rule_edit", "jwu_rule_rm") and k.get("global_"))
     )
-    if name != "jwu_workspace_create" and "workspace" in k and not installation_rules:
-        ws = _registry().get_workspace_by_slug(k["workspace"] or "")
+    if snapshot:
+        # Проверка активности и точного slug остаётся на соединении снимка.
+        if "workspace" in k and not k.get("workspace") and not installation_rules:
+            raise ValueError("Укажите точный slug активного воркспейса")
+    elif name != "jwu_workspace_create" and "workspace" in k and not installation_rules:
+        ws = local_ops.by_slug(_registry(), k["workspace"] or "")
         if ws is None or ws.archived:
             raise ValueError("Укажите точный slug активного воркспейса")
+        _resolved.set(ws)
     if name.startswith("jwu_git_") and "path" in k:
         by_job = name == "jwu_git_push" and k.get("job_id") and not k["path"]
         if not by_job and not Path(k["path"] or "").is_absolute():
             raise ValueError("Нужен абсолютный путь к репозиторию")
-    if name == "jwu_git_commit" and (not k["files"] or not k["user_approved"]):
-        raise ValueError("Подтвердите точные файлы и сообщение коммита")
+    if name == "jwu_git_commit" and (not k["files"] or (
+            not k["dry_run"] and (not k["user_approved"] or not k["expected_plan"]))):
+        raise ValueError("Для превью нужны файлы, для коммита — подтверждение и expected_plan")
     if name == "jwu_git_push" and (k["force"] or not (k["dry_run"] or k["user_approved"])):
         raise ValueError("Нужно превью и согласие на обычный push без force")
     if name == "jwu_git_commit_push" and not k["dry_run"] and (
@@ -163,13 +256,22 @@ def _measure(name: str, kwargs: dict, result, ok: bool, started: float) -> None:
     try:
         from .core import toolstats
 
-        chars = len(json.dumps(result, ensure_ascii=False, default=str)) if result is not None else 0
+        if not toolstats.enabled() or _query_workspace.get() is not None:
+            return
+        chars = len(json.dumps(result, ensure_ascii=False, default=str)) if result is not None else None
         ws = (result.get("workspace") if isinstance(result, dict) else "") or kwargs.get("workspace") or ""
         inner = result.get("calls") if name == "jwu_query" and isinstance(result, dict) else None
-        toolstats.record(name, session=_request_session_name() or _SESSION_NAME or f"pid:{os.getpid()}", workspace=str(ws),
+        inner_calls = len(inner) if isinstance(inner, list) else None
+        raw_chars = None
+        if inner_calls is not None and all(isinstance(c, dict) and type(c.get("chars")) is int for c in inner):
+            raw_chars = sum(c["chars"] for c in inner)
+        resolved = _resolved.get()
+        toolstats.record(name, session=_request_session_name() or "", workspace=str(ws),
+                         workspace_id=resolved.id if resolved and resolved.slug == ws else None,
+                         database=toolstats.database_identity(db_path()),
                          ms=int((time.monotonic() - started) * 1000), chars=chars, ok=ok,
-                         inner_calls=len(inner or []), raw_chars=sum(c.get("chars", 0) for c in inner or []))
-        toolstats.start_flusher(lambda: Store(str(db_path())))
+                         inner_calls=inner_calls, raw_chars=raw_chars)
+        toolstats.start_flusher(db_path)
     except Exception:  # noqa: BLE001 — метрика не должна мешать инструменту
         pass
 
@@ -179,6 +281,7 @@ mcp.tool = _settled_tool
 # Ленивые кэши ПО воркспейсам — тут и живёт переиспользуемая сессия/соединения.
 _full: dict[int, Service] = {}    # полный сервис (Jira/Support + Bitbucket + Jenkins)
 _builds: dict[int, Service] = {}  # лёгкий сервис для сборок (Bitbucket + Jenkins, без Jira)
+_cached_readers: dict[tuple, Service] = {}
 _stores: dict[int, Store] = {}    # только память (работы/заметки/фичи), без сети
 _base_store: Store | None = None  # без скоупа: нужен, чтобы вообще найти воркспейс
 
@@ -192,32 +295,27 @@ def _registry() -> Store:
     global _base_store
     if _base_store is None:
         _ensure_db()
-        _base_store = Store(str(db_path()))
+        _base_store = local_ops.open_database(db_path())
     return _base_store
 
 
 def _resolve(workspace: Optional[str] = None) -> Workspace:
     """Воркспейс вызова: явный параметр → JWU_WORKSPACE → папка процесса → активный."""
+    current = _resolved.get() or _query_workspace.get()
+    if current is not None and (not workspace or current.slug == workspace):
+        return current
     store = _registry()
     ws_mod.migrate_legacy_config(store)  # однократный доезд старого конфига, как в CLI
     return ws_mod.resolve_workspace(store, explicit=workspace)
 
 
-def _date_arg(value: str) -> str:
-    from datetime import date as _date
-
-    value = (value or "").strip()
-    if value in ("", "today", "сегодня"):
-        return _date.today().isoformat()
-    try:
-        return _date.fromisoformat(value).isoformat()
-    except ValueError as exc:
-        raise ValueError(f"Дата {value!r}: нужна YYYY-MM-DD") from exc
-
-
 def _full_svc(workspace: Optional[str] = None) -> Service:
     """Полный сервис воркспейса с логином в Jira/Support (создаётся один раз на воркспейс)."""
     ws = _resolve(workspace)
+    if _resolved.get() and not db_path().exists():
+        raise ValueError("Сначала настройте интеграции воркспейса")
+    if _read_services.get() is not None:
+        return _read_service(ws, Service.for_workspace)
     svc = _full.get(ws.id)
     if svc is None:
         svc = _full[ws.id] = Service.for_workspace(ws)
@@ -227,10 +325,22 @@ def _full_svc(workspace: Optional[str] = None) -> Service:
 def _builds_svc(workspace: Optional[str] = None) -> Service:
     """Сервис для сборок: Bitbucket + Jenkins, без зависимости от Jira (как CLI build/builds)."""
     ws = _resolve(workspace)
+    if _resolved.get() and not db_path().exists():
+        raise ValueError("Сначала настройте интеграции воркспейса")
+    if _read_services.get() is not None:
+        return _read_service(ws, Service.builds_for_workspace)
     svc = _builds.get(ws.id)
     if svc is None:
         svc = _builds[ws.id] = Service.builds_for_workspace(ws)
     return svc
+
+
+def _read_service(ws, factory):
+    services = _read_services.get()
+    key = (db_path(), ws.id, factory)
+    if key not in services:
+        services[key] = factory(ws, read_only=True)
+    return services[key]
 
 
 def _store_only(workspace: Optional[str] = None) -> Store:
@@ -238,12 +348,7 @@ def _store_only(workspace: Optional[str] = None) -> Store:
     ws = _resolve(workspace)
     store = _stores.get(ws.id)
     if store is None:
-        store = _stores[ws.id] = Store(str(db_path()), ws.id)
-        try:   # прежняя регистрация для отдельного MCP-процесса на сессию
-            if _request_session_name() is None:
-                _session_name(store)
-        except Exception:  # noqa: BLE001
-            pass
+        store = _stores[ws.id] = local_ops.open_database(db_path(), ws.id)
     return store
 
 
@@ -280,14 +385,13 @@ def _version_warning() -> Optional[str]:
     """Сервер живёт на старом коде, а пакет уже обновлён: пора перезапустить сессию.
 
     Метаданные читаются с диска при каждом вызове, `__version__` — из памяти процесса.
-    Расхождение появляется ровно после `pipx install --force` и исчезает после
-    перезапуска Claude Code. Скилл jwu-update это видит и говорит пользователю.
+    После обновления пакета работающий процесс сохраняет прежний код до перезапуска.
     """
     running, installed = _version(), _installed_version()
     if installed in ("dev", running):
         return None
     return (f"MCP-сервер jwu работает на версии {running}, а установлена {installed}: "
-            f"перезапусти сессию Claude Code, иначе новых инструментов не будет.")
+            "перезапусти MCP-сервер jwu, чтобы загрузить новые инструменты.")
 
 
 def _with_version(payload: dict) -> dict:
@@ -330,15 +434,15 @@ def _require_jira(svc: Service) -> Service:
 def _cleanup() -> None:
     from .core import toolstats
 
-    toolstats.flush_now(lambda: Store(str(db_path())))   # метрики последней минуты
-    for svc in list(_full.values()) + list(_builds.values()):
+    toolstats.flush_now(db_path)   # метрики последней минуты
+    for svc in list(_full.values()) + list(_builds.values()) + list(_cached_readers.values()):
         try:
             svc.close()
         except Exception:  # noqa: BLE001 — гасим на завершении процесса
             pass
     for store in list(_stores.values()) + ([_base_store] if _base_store else []):
         try:
-            store.close()
+            local_ops.close(store)
         except Exception:  # noqa: BLE001
             pass
 
@@ -352,29 +456,17 @@ def _workspace_payload(store: Store, ws: Workspace, *, with_context: bool = True
     """Карточка воркспейса. ``with_context=False`` — без правил и папок: в списке ВСЕХ
     контуров они лишние (на вопрос «какие есть воркспейсы» не должны приезжать правила
     каждого проекта), там хватает счётчиков."""
-    store.use_workspace(ws.id)
-    jobs = store.list_jobs()
+    local_ops.select_workspace(store, ws.id)
     payload = {
-        "id": ws.id,
-        "slug": ws.slug,
-        "name": ws.name,
-        # provider — откуда контур берёт задачи и PR: local | jira | github.
-        # Флаги ниже производные, оставлены для совместимости со старыми скиллами.
-        "provider": ws.provider,
-        "jira_enabled": ws.jira_enabled,
-        "github_enabled": ws.github_enabled,
-        "bitbucket_enabled": ws.bitbucket_enabled,
-        "prs_enabled": ws.prs_enabled,
-        "jobs": len(jobs),
-        "jobs_active": len([j for j in jobs if j.status == "active"]),
-        "features": len(store.list_features()),
-        "rules": len(store.list_rules()),
+        **local_ops.workspace_summary(store, ws),
+        "features": len(local_ops.features(store)),
+        "rules": len(local_ops.rules(store)),
     }
     if with_context:
         # Контекст проекта одним куском: папки с тегами (где что лежит) и правила
         # текстом (как тут принято). Общие правила целиком, у остальных — только
         # заголовки; полный текст правил своего репозитория — jwu_rules(tag=…).
-        payload.update(store.workspace_context())
+        payload.update(local_ops.context(store))
     return payload
 
 
@@ -384,11 +476,8 @@ async def jwu_workspaces() -> list[dict]:
 
     Воркспейс — контур работы: свои папки, свои интеграции и свои локальные данные.
     """
-    store = _registry()
-    items = store.list_workspaces()
-    payload = [_workspace_payload(store, ws, with_context=False) for ws in items]
-    store.use_workspace(store._default_workspace_id())
-    return payload
+    with local_ops.read_database(db_path()) as store:
+        return [_workspace_payload(store, ws, with_context=False) for ws in local_ops.contexts(store)]
 
 
 @mcp.tool()
@@ -400,13 +489,12 @@ async def jwu_workspace_current() -> dict:
     выглядит как `repo#42`, таймтрекера нет). `local` — внешних задач нет, работай с
     фичами (jwu_features) и работами (jwu_jobs).
     """
-    store = _registry()
-    ws_mod.migrate_legacy_config(store)
-    try:
-        res = ws_mod.resolve(store)
-    except ws_mod.WorkspaceNotSelected as exc:
-        return {"workspace": None, "error": str(exc), "cwd": str(Path.cwd())}
-    payload = _workspace_payload(store, res.workspace)
+    with local_ops.read_database(db_path()) as store:
+        try:
+            res = ws_mod.resolve(store)
+        except ws_mod.WorkspaceNotSelected as exc:
+            return {"workspace": None, "error": str(exc), "cwd": str(Path.cwd())}
+        payload = _workspace_payload(store, res.workspace)
     payload.update({"source": res.source, "matched_path": res.matched_path,
                     "cwd": str(Path.cwd()), "jwu_version": _version(),
                     "installed_version": _installed_version()})
@@ -417,7 +505,7 @@ async def jwu_workspace_current() -> dict:
 async def jwu_version() -> dict:
     """Версия кода, на котором работает MCP-сервер, и версия установленного пакета.
 
-    Расходятся — пакет обновили, а сессия ещё на старом коде: перезапусти Claude Code
+    Если версии расходятся, перезапусти MCP-сервер jwu
     (`version_warning` говорит то же самое). Без сети.
     """
     return _with_version({"running": _version(), "installed": _installed_version()})
@@ -436,27 +524,34 @@ async def jwu_features(
     if status is not None and status not in LOCAL_FEATURE_STATUSES:
         raise ValueError(f"Недопустимый статус {status!r}. "
                          f"Допустимо: {', '.join(LOCAL_FEATURE_STATUSES)}")
-    store = _store_only(workspace)
-    return [f.model_dump() for f in store.list_features(status=status)]
+    with _snapshot(workspace) as (store, _):
+        return [f.model_dump() for f in local_ops.features(store, status=status)]
 
 
-@mcp.tool()
+@mcp.tool(annotations=_REMOTE_READ)
 async def jwu_tasks(
     view: str = "mine",
     jql: Optional[str] = None,
     workspace: Optional[str] = None,
-) -> list[dict]:
+    offset: Optional[int] = None,
+    limit: Optional[int] = None,
+) -> list[dict] | dict:
     """Список задач Jira по вью или произвольному JQL — то же, что `jwu tasks`.
 
     ХОДИТ В СЕТЬ (в отличие от jwu_jobs/jwu_changes, которые читают память).
     view: mine — задачи на мне. jql перекрывает view.
+    Jira: offset (с 0) или limit (по умолчанию 50) — одна страница кратких задач.
+    Передай next как следующий offset, пока next не null. Для mentions total и
+    next относятся к кандидатам до фильтра, даже если items пуст. Без параметров — весь список.
 
     Про упоминания: `view="mentions"` идёт по СТАРОМУ пути (JQL + дотягивание карточки
     каждого кандидата) и отдаёт ЗАДАЧИ, а не записи упоминаний. Сами упоминания —
     отдельная сущность, она копится при синке и видна на вкладке «Упоминания» дашборда.
     """
     svc = _require_jira(_full_svc(workspace))
-    return [i.model_dump() for i in svc.tasks(view, jql=jql)]
+    if offset is not None or limit is not None:
+        return svc.tasks(view, jql=jql, offset=offset, limit=limit)
+    return [i.task_payload() for i in svc.tasks(view, jql=jql)]
 
 
 @mcp.tool()
@@ -467,7 +562,8 @@ async def jwu_changes(workspace: Optional[str] = None) -> list[dict]:
     смена статуса, новые PR и коммиты, апрувы, merge-конфликты, исчезновение из выборки.
     Полезно как быстрый ответ на «что поменялось, пока меня не было».
     """
-    return [d.model_dump() for d in _store_only(workspace).pending_changes()]
+    with _snapshot(workspace) as (store, _):
+        return [d.model_dump() for d in local_ops.changes(store)]
 
 
 @mcp.tool()
@@ -502,8 +598,8 @@ async def jwu_mentions(unseen: bool = False, limit: int = 50, workspace: Optiona
     workspace — воркспейс jwu; по умолчанию определяется по рабочей папке (текущий
     можно узнать через jwu_workspace_current).
     """
-    store = _store_only(workspace)
-    items = store.unseen_mentions() if unseen else store.list_mentions(limit=limit)
+    with _snapshot(workspace) as (store, _):
+        items = local_ops.mentions(store, unseen=unseen, limit=limit)
     return [m.model_dump() for m in items[:limit]]
 
 
@@ -516,7 +612,7 @@ async def jwu_mentions_seen(ids: Optional[list[int]] = None, workspace: Optional
     можно узнать через jwu_workspace_current).
     """
     store = _store_only(workspace)
-    store.mark_mentions_seen(None if ids is None else list(ids))
+    local_ops.mark_seen(store, None if ids is None else list(ids))
     return _stamp({"ok": True, "ids": ids}, _resolve(workspace))
 
 
@@ -530,7 +626,7 @@ async def jwu_mentions_archive(older_than_days: int = 30, include_unseen: bool =
     можно узнать через jwu_workspace_current).
     """
     store = _store_only(workspace)
-    n = store.archive_mentions(older_than_days=older_than_days, seen_only=not include_unseen)
+    n = local_ops.archive_mentions(store, older_than_days=older_than_days, seen_only=not include_unseen)
     return _stamp({"removed": n}, _resolve(workspace))
 
 
@@ -545,8 +641,8 @@ async def jwu_thresholds(workspace: Optional[str] = None) -> dict:
     """
     from .core import thresholds as th_mod
 
-    store = _store_only(workspace)
-    return th_mod.load(store, store.workspace_id).as_dict()
+    with _snapshot(workspace) as (store, ws):
+        return th_mod.load(store, ws.id).as_dict()
 
 
 @mcp.tool()
@@ -556,6 +652,7 @@ async def jwu_review_queue(
     prs: Optional[list[int]] = None,
     repos: Optional[list[str]] = None,
     workspace: Optional[str] = None,
+    prepare_directory: bool = False,
 ) -> dict:
     """Очередь ревью для скилла jwu-review-queue: PR на моём ревью без тех, где мой статус
     уже APPROVED (include_approved=True — с ними), с фильтром по номерам `prs` и
@@ -564,7 +661,7 @@ async def jwu_review_queue(
     По каждому PR: project/repo/target, ключ задачи, мой статус, `reviewer_agent`
     (ревьювер репозитория из настроек, иначе reviewer-jwu-sample), файлы разделов
     `review_file` (вывод ревьювера) и `facts_file` (вывод фильтра). `dir`/`summary` —
-    каталог сводки в данных jwu (вне репозиториев), `filter_agent` — агент фильтра
+    каталог сводки в данных jwu (создаётся только с prepare_directory=True), `filter_agent` — агент фильтра
     замечаний, `skipped` — пропущенные PR с причиной.
 
     `needs_work` — PR, где мой статус уже NEEDS_WORK: в очередь сами не идут, их надо
@@ -580,11 +677,8 @@ async def jwu_review_queue(
 
     ws = _resolve(workspace)
     svc = _full_svc(workspace)
-    items = svc.prs("review", with_conflicts=False, with_builds=False)
-    result = reviewq.plan(svc.store, ws.id, ws.slug, items, svc.pr_username(),
-                          include_approved=include_approved, include_needs_work=include_needs_work,
-                          ids=prs, repos=repos, client=svc.pr_client)
-    Path(result["dir"]).mkdir(parents=True, exist_ok=True)
+    result = reviewq.queue(svc, ws, include_approved=include_approved, include_needs_work=include_needs_work,
+                           ids=prs, repos=repos, prepare_directory=prepare_directory)
     return _stamp(result, ws)
 
 
@@ -597,22 +691,20 @@ async def jwu_voice_profile(workspace: Optional[str] = None) -> dict:
     каналам (`channels`), устарел ли (`stale`). Пишут по профилю; примеры корпуса нужны,
     только если канала нет в анализе или пользователь сказал «не похоже на меня».
 
-    Любой внешний текст от имени пользователя (коммент в PR, ответ ревьюверу, коммент в
-    Jira/Support, текст задачи, инструкция для QA, коммит) пишет субагент `agent` — вызывающий скилл
-    передаёт ему факты, а не сочиняет сам. Без сети.
+    Агент редактирует готовый полный черновик. При отсутствии файла возвращается
+    нейтральный шаблон без записи на диск. Без сети.
 
     workspace — воркспейс jwu; по умолчанию определяется по рабочей папке (текущий
     можно узнать через jwu_workspace_current).
     """
     from .core import voice as voice_mod
 
-    ws = _resolve(workspace)
-    store = _store_only(workspace)
-    return _stamp({"agent": voice_mod.agent_name(store, ws.id),
-                   "profile_path": str(voice_mod.ensure_profile(ws.slug)),
-                   "profile_md": voice_mod.read_profile(ws.slug),
-                   "corpus": voice_mod.corpus_stats(ws.slug),
-                   "analysis": voice_mod.analysis_info(ws.slug)}, ws)
+    with _snapshot(workspace) as (store, ws):
+        return _stamp({"agent": voice_mod.agent_name(store, ws.id),
+                       "profile_path": str(voice_mod.profile_path(ws.slug)),
+                       "profile_md": voice_mod.read_profile(ws.slug),
+                       "corpus": voice_mod.corpus_stats(ws.slug),
+                       "analysis": voice_mod.analysis_info(ws.slug)}, ws)
 
 
 @mcp.tool()
@@ -642,9 +734,9 @@ async def jwu_voice_examples(channel: str, audience: Optional[str] = None, limit
     """
     from .core import voice as voice_mod
 
-    ws = _resolve(workspace)
-    return _stamp({"channel": channel,
-                   "examples": voice_mod.examples(ws.slug, channel, audience=audience, limit=limit)}, ws)
+    with _snapshot(workspace) as (_, ws):
+        return _stamp({"channel": channel,
+                       "examples": voice_mod.examples(ws.slug, channel, audience=audience, limit=limit)}, ws)
 
 
 @mcp.tool()
@@ -689,9 +781,8 @@ async def jwu_ssh_servers(workspace: Optional[str] = None) -> dict:
     """
     from .core import ssh as ssh_mod
 
-    ws = _resolve(workspace)
-    store = _store_only(workspace)
-    return _stamp(ssh_mod.describe(store, ws.id, ws.slug), ws)
+    with _snapshot(workspace) as (store, ws):
+        return _stamp(ssh_mod.describe(store, ws.id, ws.slug), ws)
 
 
 @mcp.tool()
@@ -728,35 +819,42 @@ async def jwu_ssh(server: str, action: Literal["logs", "status"], kind: Literal[
     return _stamp(result, ws)
 
 
-@mcp.tool()
-async def jwu_task(key: str, workspace: Optional[str] = None) -> dict:
+@mcp.tool(annotations=_REMOTE_READ)
+async def jwu_task(key: str, workspace: Optional[str] = None, brief: bool = False,
+                   comments_offset: Optional[int] = None, comments_limit: Optional[int] = None) -> dict:
     """Полная карточка задачи Jira/Support по ключу (напр. ACME-123 или SUP-7).
 
     Инстанс выбирается по префиксу ключа автоматически. Возвращает поля задачи,
     описание, все комментарии, links, dev-панель (ветки/PR), плюс локальные заметки
     (`notes`), связанные работы (`jobs`) и статусы CI-сборок по OPEN-PR (`pr_builds`).
+    При отказе см. pr_builds_status (index в pull_requests, ci_unavailable, ci_history).
+    Пустой список в pr_builds — подтверждённое отсутствие сборок. При совпадении номеров
+    ключ включает проект и репозиторий.
+
+    Jira/Support: brief=True — только основные поля без комментариев, dev и CI.
+    Вместо brief можно указать comments_offset (с 0) или comments_limit (по умолчанию
+    10) для страницы комментариев. Передавай next в comments_offset до null.
+    comments_incomplete в полной карточке означает неполную загрузку комментариев.
 
     workspace — воркспейс jwu; по умолчанию определяется по рабочей папке (текущий
     можно узнать через jwu_workspace_current).
     """
     svc = _require_jira(_full_svc(workspace))
+    if brief or comments_offset is not None or comments_limit is not None:
+        return svc.task_slice(key, brief=brief, comments_offset=comments_offset, comments_limit=comments_limit)
     issue = svc.issue(key)
     notes = svc.get_notes(key)
     jobs = svc.jobs_for_task(key)
-    pr_builds: dict[str, list] = {}
-    for pr in [p for p in issue.pull_requests if p.status == "OPEN"][:5]:
-        try:
-            pr_builds[pr.id] = svc.build_statuses_for_pr_url(pr.url)
-        except Exception:  # noqa: BLE001 — сборки не критичны для карточки
-            pr_builds[pr.id] = []
-    payload = issue.model_dump()
+    pr_builds, pr_builds_status = svc.task_builds(issue) if issue.pull_requests else ({}, {})
+    payload = issue.task_payload()
     payload["notes"] = [n.model_dump() for n in notes]
     payload["jobs"] = [job_brief(j) for j in jobs]     # журнал целиком — jwu_job_handoff(id)
     payload["pr_builds"] = {pid: [b.model_dump() for b in bs] for pid, bs in pr_builds.items()}
+    payload["pr_builds_status"] = pr_builds_status
     return payload
 
 
-@mcp.tool()
+@mcp.tool(annotations=_REMOTE_READ)
 async def jwu_prs(view: str = "review", with_conflicts: bool = True,
                   with_builds: bool = True, workspace: Optional[str] = None) -> list[dict]:
     """Список PR по роли: view = "review" (ждут моего ревью) или "mine" (мои).
@@ -765,7 +863,8 @@ async def jwu_prs(view: str = "review", with_conflicts: bool = True,
 
     with_conflicts=True добавляет статус merge-конфликта по каждому PR (чуть медленнее).
     with_builds=True добавляет статусы CI-сборок по head-коммиту (`builds` и сводный
-    `build_state`: FAILED | INPROGRESS | SUCCESSFUL | ""), ещё два запроса на PR.
+    `build_state`: FAILED | INPROGRESS | SUCCESSFUL | ""). При ci_unavailable или
+    queue_unavailable не делай вывод, что сборок нет. Ещё два запроса на PR.
 
     workspace — воркспейс jwu; по умолчанию определяется по рабочей папке (текущий
     можно узнать через jwu_workspace_current).
@@ -775,15 +874,26 @@ async def jwu_prs(view: str = "review", with_conflicts: bool = True,
                                            with_builds=with_builds)]
 
 
-@mcp.tool()
+@mcp.tool(annotations=_REMOTE_READ)
 async def jwu_pr(
     pr_id: int,
     project: Optional[str] = None,
     repo: Optional[str] = None,
     workspace: Optional[str] = None,
+    brief: bool = False,
+    page: Optional[str] = None,
+    start: int = 0,
+    limit: Optional[int] = None,
 ) -> dict:
     """Детали одного PR: статус конфликта, ревьюеры, все комментарии ревью (с file:line
     и вложенностью), коммиты, статусы сборок и связанные работы.
+
+    Только Bitbucket: brief=True — карточка без обсуждений, CI и истории;
+    page="threads" или "commits" — одна страница (limit 1–100, по умолчанию 5 или 25 соответственно).
+    Для threads лимит по activities: comments может быть пуст даже при наличии продолжения.
+    Передавай next_start как start до complete=true. При error данные неполные,
+    retry_start — повтор текущей страницы с заменой. В полном ответе проверяй pages.
+    context_start/end — границы [start,end) в строках diff активности, отсчёт с нуля.
 
     project/repo — проект и репозиторий (у Bitbucket ключ проекта и slug, у GitHub owner
     и имя репозитория); если не заданы, берутся дефолтные из конфига. Если у PR
@@ -793,9 +903,13 @@ async def jwu_pr(
     можно узнать через jwu_workspace_current).
     """
     svc = _full_svc(workspace)
+    if brief or page is not None or start or limit is not None:
+        return svc.pr_selection(project, repo, pr_id, brief=brief, page=page, start=start, limit=limit)
     detail = svc.pr_detail(project, repo, pr_id)
     jobs = svc.jobs_for_pr(pr_id, project or "", repo or "")
     payload = detail.pr.model_dump()
+    if detail.pages:
+        payload["pages"] = detail.pages
     payload["comments"] = [c.model_dump() for c in detail.comments]
     payload["commits"] = detail.commits
     # Работы — сводкой: полный журнал (сотни записей) раздувал ответ до 100 КБ.
@@ -811,6 +925,8 @@ async def jwu_pr(
     ]
     # история ревью коротко: открыто, повтор отклонённого в последнем внешнем круге (полная — jwu_pr_review_history)
     payload["review_history"] = svc.review_brief(detail.pr.project, detail.pr.repository, detail.pr.id)
+    from .core import reviewhist
+    payload["review_history_checked_at"] = reviewhist.checked_at(svc, detail.pr)
     return payload
 
 
@@ -822,12 +938,14 @@ async def jwu_pr_attachments(
     project: Optional[str] = None,
     repo: Optional[str] = None,
     workspace: Optional[str] = None,
+    low_disk_ok: bool = False,
 ) -> dict:
     """Вложения PR Bitbucket: файлы, вставленные в описание и в комментарии ревью
     (скриншоты «как выглядит» / «что сломано»). У каждого — `comment_id` якоря (пусто —
     из описания), чтобы понимать, к какой реплике относится картинка.
 
-    download=True — скачать в dest (по умолчанию <tmp>/jwu/pr/<project>-<repo>-<id>);
+    download=True — скачать в dest (по умолчанию отдельная папка workspace и PR);
+    low_disk_ok=True — только с согласия на мягкий порог, жёсткий остаётся.
     локальные пути в `downloaded[].path` — их потом читать через Read. Только Bitbucket.
 
     workspace — воркспейс jwu; по умолчанию определяется по рабочей папке (текущий
@@ -845,16 +963,14 @@ async def jwu_pr_attachments(
     }
     if download:
         dest_dir = Path(dest) if dest else svc.pr_attachments_dir(proj, rp, pr_id)
-        downloaded = svc.download_pr_attachments(proj, rp, pr_id, dest=dest_dir, detail=detail)
+        downloaded = svc.download_pr_attachments(proj, rp, pr_id, dest=dest_dir, detail=detail,
+                                                  low_disk_ok=low_disk_ok)
         payload["dest"] = str(dest_dir)
-        payload["downloaded"] = [
-            {"name": a.name, "kind": a.kind, "comment_id": a.comment_id, "path": str(p)}
-            for a, p in downloaded
-        ]
+        payload["downloaded"] = [svc.downloaded_file(a, p, pr=detail.pr) for a, p in downloaded]
     return payload
 
 
-@mcp.tool()
+@mcp.tool(annotations=_REMOTE_READ)
 async def jwu_pr_diff(
     pr_id: int,
     path: Optional[str] = None,
@@ -863,11 +979,17 @@ async def jwu_pr_diff(
     project: Optional[str] = None,
     repo: Optional[str] = None,
     workspace: Optional[str] = None,
+    include: Optional[list[str]] = None,
+    exclude: Optional[list[str]] = None,
+    context: Optional[int] = None,
+    ignore_whitespace: bool = False,
 ) -> dict:
     """Unified diff PR — ревью и ответы на замечания без локального клона репозитория.
 
-    path — только один файл (так и бери большие PR: сначала список файлов из общего
-    диффа по строкам `diff --git`, потом по файлам). max_chars — обрезать с пометкой.
+    path — один файл. include/exclude — списки glob по полному пути (* включает /),
+    обе стороны rename, exclude приоритетнее. context ≥ 0 и ignore_whitespace — Bitbucket.
+    files — выбранные файлы до max_chars, skipped — исключённые фильтром.
+    truncated_jwu — лимит вывода, truncated_upstream — обрезка провайдером (GitHub: null).
     numbered=True — дифф с номерами строк слева («старая новая │ ±текст»): правый номер
     и есть `line` для inline-коммента в jwu_pr_comment. Работает у Bitbucket и GitHub.
 
@@ -875,13 +997,34 @@ async def jwu_pr_diff(
     можно узнать через jwu_workspace_current).
     """
     svc = _full_svc(workspace)
-    text = svc.pr_diff(project, repo, pr_id, path=path, max_chars=max_chars)
-    files = [ln.split(" b/", 1)[-1] for ln in text.splitlines() if ln.startswith("diff --git ")]
-    if numbered:
-        from .core import diffmap
+    return svc.pr_diff_view(project, repo, pr_id, path=path, max_chars=max_chars,
+                            numbered=numbered, include=include, exclude=exclude,
+                            context=context, ignore_whitespace=ignore_whitespace)
 
-        text = diffmap.numbered(text)
-    return {"pr": pr_id, "path": path, "files": files, "diff": text}
+
+def _pr_issue_preview_service(workspace):
+    with _snapshot(workspace) as (_, ws):
+        if workspace != ws.slug:
+            raise ValueError("Укажите точный workspace")
+        marker = _read_services.set(_cached_readers)
+        try:
+            return _read_service(ws, Service.for_workspace)
+        finally:
+            _read_services.reset(marker)
+
+
+def _pr_publication(workspace, project, repo, expected_head, user_approved):
+    if not (workspace and project and repo and expected_head and user_approved):
+        raise ValueError("Нужны workspace, project, repo, согласованный expected_head и user_approved=True")
+    return _full_svc(workspace)
+
+
+@mcp.tool(annotations=_REMOTE_READ)
+async def jwu_pr_head(workspace: str, project: str, repo: str, pr_id: int) -> dict:
+    """Полный head открытого PR для сверки ревизии до ревью и согласования публикации."""
+    svc = _pr_issue_preview_service(workspace)
+    return dict(workspace=workspace, project=project, repo=repo, pr_id=pr_id,
+                head=svc.pr_head(project, repo, pr_id))
 
 
 @mcp.tool()
@@ -896,6 +1039,8 @@ async def jwu_pr_comment(
     project: Optional[str] = None,
     repo: Optional[str] = None,
     workspace: Optional[str] = None,
+    expected_head: str = "",
+    user_approved: bool = False,
 ) -> dict:
     """ВНЕШНЯЯ ЗАПИСЬ: комментарий в PR (Bitbucket/GitHub) — звать только после того, как
     пользователь увидел текст целиком и явно подтвердил (скилл jwu-pr-comment).
@@ -910,18 +1055,27 @@ async def jwu_pr_comment(
     версии. line_type — ручное переопределение, сверяется с диффом. В ответе
     `anchored`: false — коммент не привязался к диффу (см. `warning`).
 
-    workspace — воркспейс jwu; по умолчанию определяется по рабочей папке (текущий
-    можно узнать через jwu_workspace_current).
+    Укажи workspace, project, repo, исходный expected_head из jwu_pr_head и user_approved=True.
+    При смене HEAD повтори проверку и согласование.
     """
-    svc = _full_svc(workspace)
+    svc = _pr_publication(workspace, project, repo, expected_head, user_approved)
     result = svc.pr_comment_add(project, repo, pr_id, text, parent_id=reply_to, path=path,
-                                line=line, line_type=line_type, side=side)
+                                line=line, line_type=line_type, side=side, expected_head=expected_head)
     payload = {"pr": pr_id, "id": result.get("id", ""), "reply_to": reply_to,
                "path": path, "line": line}
     for key in ("line_type", "file_type", "anchored", "warning"):
         if key in result:
             payload[key] = result[key]
     return _stamp(payload, _resolve(workspace))
+
+
+@mcp.tool(annotations=_REMOTE_READ)
+async def jwu_pr_comment_preview(workspace: str, project: str, repo: str, pr_id: int,
+                                 comment_id: int, text: Optional[str] = None) -> dict:
+    """Превью изменения своего комментария: text — новый текст, без text — удаление.
+    Покажи действие и before/after. Для записи сохрани head и plan_id до согласования."""
+    plan = _pr_issue_preview_service(workspace).pr_comment_preview(project, repo, pr_id, comment_id, text)
+    return dict(plan, workspace=workspace, dry_run=True)
 
 
 @mcp.tool()
@@ -931,28 +1085,56 @@ async def jwu_pr_comment_delete(
     project: Optional[str] = None,
     repo: Optional[str] = None,
     workspace: Optional[str] = None,
+    expected_head: str = "",
+    user_approved: bool = False,
+    expected_plan: str = "",
 ) -> dict:
     """ВНЕШНЯЯ ЗАПИСЬ: удалить СВОЙ комментарий в PR — только после явного «да»
     пользователя (показать, какой коммент удаляем). Чужие комменты jwu не удаляет.
     Bitbucket не даёт удалить коммент, на который уже ответили.
 
-    workspace — воркспейс jwu; по умолчанию определяется по рабочей папке (текущий
-    можно узнать через jwu_workspace_current).
+    Укажи workspace, project, repo, expected_head=head, expected_plan=plan_id из
+    jwu_pr_comment_preview без text и user_approved=True.
     """
-    svc = _full_svc(workspace)
-    return _stamp({"pr": pr_id, **svc.pr_comment_delete(project, repo, pr_id, comment_id)},
+    svc = _pr_publication(workspace, project, repo, expected_head, user_approved)
+    return _stamp({"pr": pr_id, **svc.pr_comment_delete(project, repo, pr_id, comment_id,
+                                                        expected_head=expected_head, expected_plan=expected_plan)},
                   _resolve(workspace))
 
 
 @mcp.tool()
 async def jwu_pr_comment_edit(pr_id: int, comment_id: int, text: str, project: Optional[str] = None,
-                              repo: Optional[str] = None, workspace: Optional[str] = None) -> dict:
+                              repo: Optional[str] = None, workspace: Optional[str] = None,
+                              expected_head: str = "", user_approved: bool = False, expected_plan: str = "") -> dict:
     """ВНЕШНЯЯ ЗАПИСЬ: заменить текст своего коммента в PR (Bitbucket/GitHub). Ответ —
-    before/after. Только СВОЁ (иначе отказ): покажи было → стало и дождись «да»."""
-    svc = _full_svc(workspace)
-    return _stamp({"pr": pr_id, **svc.pr_comment_update(project, repo, pr_id, comment_id, text)},
+    before/after. Покажи было → стало и дождись «да». Укажи workspace, project, repo,
+    expected_head=head, expected_plan=plan_id из jwu_pr_comment_preview с тем же text и user_approved=True."""
+    svc = _pr_publication(workspace, project, repo, expected_head, user_approved)
+    return _stamp({"pr": pr_id, **svc.pr_comment_update(project, repo, pr_id, comment_id, text,
+                                                        expected_head=expected_head, expected_plan=expected_plan)},
                   _resolve(workspace))
 
+
+
+@mcp.tool(annotations=_REMOTE_READ)
+async def jwu_pr_reviewers_preview(workspace: str, project: str, repo: str, pr_id: int,
+                                  add: Optional[list[str]] = None, remove: Optional[list[str]] = None) -> dict:
+    """Показать изменение ревьюеров Bitbucket и plan_id без записи."""
+    result = _pr_issue_preview_service(workspace).pr_reviewers(
+        project, repo, pr_id, add=add or [], remove=remove or [], dry_run=True)
+    return dict(result, workspace=workspace)
+
+
+@mcp.tool()
+async def jwu_pr_reviewers(workspace: str, project: str, repo: str, pr_id: int,
+                           add: Optional[list[str]] = None, remove: Optional[list[str]] = None,
+                           dry_run: bool = True, expected_plan: str = "", user_approved: bool = False) -> dict:
+    """Bitbucket: изменить точные логины ревьюеров своего открытого PR. Покажи before/after,
+    HEAD и версию. Только после согласия передай dry_run=False, user_approved=True и
+    expected_plan=plan_id из этого превью. При неопределённом результате не повторяй PUT."""
+    return _stamp(_full_svc(workspace).pr_reviewers(
+        project, repo, pr_id, add=add or [], remove=remove or [], dry_run=dry_run,
+        expected_plan=expected_plan, user_approved=user_approved), _resolve(workspace))
 
 
 @mcp.tool()
@@ -1046,28 +1228,20 @@ def _zephyr(workspace: Optional[str], project: Optional[str] = None, *, require:
     return z
 
 
-@mcp.tool()
-async def jwu_job_push(job_id: int, repo: str = "", dry_run: bool = True, user_approved: bool = False,
-                       workspace: Optional[str] = None) -> dict:
-    """УСТАРЕЛ — то же, что jwu_git_push(job_id=…, repo=…): зови его. Оставлен, чтобы не ломать
-    сессии на старых скиллах. ВНЕШНЯЯ ЗАПИСЬ: пуш ветки рабочей копии работы, dry_run=True
-    по умолчанию."""
-    return _push_job(job_id, repo, dry_run=dry_run, user_approved=user_approved, force=False,
-                     workspace=workspace)
-
-
 def _push_job(job_id: int, repo: str, *, dry_run: bool, user_approved: bool, force: bool,
-              workspace: Optional[str]) -> dict:
+              workspace: Optional[str], expected_head: str = "", expected_remote_sha: str = "",
+              expected_destination: str = "") -> dict:
     """Пуш копии работы: папка — по работе, ветка обязана быть веткой работы. Отказ — ответом."""
     from .core import gitops, jobspace
 
     store = _store_only(workspace)
-    job = store.get_job(job_id)
+    job = local_ops.get_job(store, job_id)
     if job is None:
         raise ValueError(f"Работа #{job_id} не найдена")
     try:
         res = jobspace.push_worktree(store, job, repo, dry_run=dry_run, user_approved=user_approved,
-                                     force=force, notify=_grant_notify)
+                                     force=force, notify=_grant_notify, expected_head=expected_head,
+                                     expected_remote_sha=expected_remote_sha, expected_destination=expected_destination)
     except gitops.Blocked as b:   # отказ политики — ответом с причиной
         res = b.to_dict()
     except jobspace.JobSpaceError as exc:
@@ -1090,7 +1264,7 @@ def _git_call(path: str, workspace: Optional[str], fn) -> dict:
 
     store = _store_only(workspace)
     try:
-        ctx = gitops.context(store, path or os.getcwd(), notify=_grant_notify)
+        ctx = gitops.context(store, path or os.getcwd(), notify=_grant_notify, require_workspace=True)
         res = fn(ctx)
     except gitops.Blocked as b:
         res = b.to_dict()
@@ -1105,7 +1279,7 @@ async def jwu_git_status(path: str = "", workspace: Optional[str] = None) -> dic
     (project/repo), копия работы или основная папка, ветка, HEAD, ahead/behind, изменённые
     файлы, конфликты, идёт ли merge/rebase, целевая ветка. Только чтение.
 
-    Пишущий git — ТОЛЬКО через jwu_git_* (голый git из Bash режет хук политики)."""
+    Для обычных команд используйте jwu_git в проверенной копии."""
     from .core import gitops
 
     return _git_call(path, workspace, gitops.status)
@@ -1132,8 +1306,11 @@ async def jwu_git_log(path: str = "", n: int = 20, ref: str = "", workspace: Opt
 @mcp.tool()
 async def jwu_git_commit(message: str, path: str = "", files: Optional[list[str]] = None,
                          user_approved: bool = False, workspace: Optional[str] = None,
-                         job_id: Optional[int] = None) -> dict:
+                         job_id: Optional[int] = None, lifecycle_token: str = "", dry_run: bool = True,
+                         expected_plan: str = "") -> dict:
     """Git: add + commit. С files — точные файлы, лишнее в индексе блокирует коммит.
+    Сначала dry_run=True: покажи путь, ветку, HEAD, файлы и сообщение. После согласия повтори
+    с dry_run=False, expected_plan=plan_id, user_approved=True и исходным lifecycle_token работы.
     С job_id обязательны workspace, абсолютный путь корня копии, files и явное «да».
     Работа должна быть активна, копия, ветка и репозиторий должны совпасть с её ресурсом.
     Без job_id и files — прежнее поведение add -A. Сообщение — из jwu-commit-message.
@@ -1144,18 +1321,20 @@ async def jwu_git_commit(message: str, path: str = "", files: Optional[list[str]
     if job_id is not None and (not path.strip() or not workspace or not workspace.strip()):
         raise ValueError("Для коммита работы явно укажи path и workspace")
     return _git_call(path, workspace, lambda c: gitops.commit(
-        c, message, files=files, user_approved=user_approved, job_id=job_id))
+        c, message, files=files, user_approved=user_approved, job_id=job_id,
+        dry_run=dry_run, expected_plan=expected_plan))
 
 
 @mcp.tool()
 async def jwu_git_commit_push(workspace: str, job_id: int, path: str, files: list[str], message: str,
                               pr_id: int, pr_project: str, pr_repo: str, dry_run: bool = True,
-                              expected_plan: str = "", approval: str = "") -> dict:
+                              expected_plan: str = "", approval: str = "", lifecycle_token: str = "") -> dict:
     """ВНЕШНЯЯ ЗАПИСЬ: один коммит работы и только FF в существующую ветку своего открытого Bitbucket PR.
     Сначала dry_run=True. Покажи работу, путь, репозиторий, обе ветки, PR, SHA, файлы, сообщение и ВСЕ
-    commits (включая неопубликованные). Только по выбору «Закоммитить и запушить» повтори тот же запрос
+    commits (включая неопубликованные). При merged_target отдельно покажи ref, sha, count и merge_sha:
+    это история уже опубликованной целевой ветки. Только по выбору «Закоммитить и запушить» повтори тот же запрос
     с dry_run=False, expected_plan=plan_id и approval='commit_and_push'. Не user_approved. При grant/deny
-    общего пути нет. Только коммит — отдельно jwu_git_commit. При сбое проверь state и local_sha;
+    общего пути нет. Только коммит — отдельно jwu_git commit. При сбое проверь state и local_sha;
     не повторяй запись автоматически. Нельзя подменять инструмент обычным git push."""
     from .core import commitpush
 
@@ -1166,7 +1345,7 @@ async def jwu_git_commit_push(workspace: str, job_id: int, path: str, files: lis
 
 @mcp.tool()
 async def jwu_git_switch(branch: str, path: str = "", create: bool = False, base: str = "",
-                         user_approved: bool = False, workspace: Optional[str] = None) -> dict:
+                         user_approved: bool = False, workspace: Optional[str] = None, lifecycle_token: str = "") -> dict:
     """Git: переключиться на ветку (create — создать, base — от чего). Под политикой."""
     from .core import gitops
 
@@ -1177,7 +1356,7 @@ async def jwu_git_switch(branch: str, path: str = "", create: bool = False, base
 @mcp.tool()
 async def jwu_git_sync(path: str = "", action: str = "start", target: str = "", mode: str = "",
                        user_approved: bool = False, workspace: Optional[str] = None,
-                       files: Optional[list[str]] = None, job_id: Optional[int] = None) -> dict:
+                       files: Optional[list[str]] = None, job_id: Optional[int] = None, lifecycle_token: str = "") -> dict:
     """Git: подтянуть целевую ветку в текущую. action: start (fetch + merge|rebase origin/<target>;
     target и mode по умолчанию из политики репозитория; перед этим backup-ссылка) | continue
     (конфликты решены — завершить) | abort (отменить merge/rebase). Конфликт — ok:false и список
@@ -1204,7 +1383,8 @@ async def jwu_git_sync(path: str = "", action: str = "start", target: str = "", 
 @mcp.tool()
 async def jwu_git_local_merge(workspace: str, path: str, source: str, target: str, dry_run: bool = True,
                               expected_source: str = "", expected_target: str = "", user_approved: bool = False,
-                              expected_plan: str = "", resolutions: dict[str, str] | None = None) -> dict:
+                              expected_plan: str = "", resolutions: dict[str, str] | None = None,
+                              lifecycle_token: str = "") -> dict:
     """Влить source в target: только локальные ветки, без переключения, fetch и push.
 
     Обязательны workspace (slug или id) и абсолютный path зарегистрированного корня
@@ -1232,9 +1412,9 @@ async def jwu_git_local_merge(workspace: str, path: str, source: str, target: st
         try:
             db = db_path()
             ensure_db_available(db)
-            with Store(db) as store:
+            with local_ops.open_database(db) as store:
                 ws = ws_mod.resolve_workspace(store, explicit=workspace)
-                store.use_workspace(ws.id)
+                local_ops.select_workspace(store, ws.id)
                 try:
                     result = localmerge.local_merge(
                         store, path, source, target, dry_run=dry_run,
@@ -1251,18 +1431,8 @@ async def jwu_git_local_merge(workspace: str, path: str, source: str, target: st
 
 
 @mcp.tool()
-async def jwu_git_stash(path: str = "", action: str = "push", message: str = "", user_approved: bool = False,
-                        workspace: Optional[str] = None) -> dict:
-    """Git: stash push (с неотслеживаемыми) | pop | apply | list. Под политикой."""
-    from .core import gitops
-
-    return _git_call(path, workspace,
-                     lambda c: gitops.stash(c, action, message=message, user_approved=user_approved))
-
-
-@mcp.tool()
 async def jwu_git_discard(path: str = "", files: Optional[list[str]] = None, untracked: bool = False,
-                          user_approved: bool = False, workspace: Optional[str] = None) -> dict:
+                          user_approved: bool = False, workspace: Optional[str] = None, lifecycle_token: str = "") -> dict:
     """Git: выкинуть несохранённое (files — только эти; untracked — и неотслеживаемые файлы).
     Перед этим backup-ссылка (неотслеживаемые в неё не попадают). Обычно ask — после «да»."""
     from .core import gitops
@@ -1274,7 +1444,7 @@ async def jwu_git_discard(path: str = "", files: Optional[list[str]] = None, unt
 @mcp.tool()
 async def jwu_git_history(action: str, path: str = "", message: str = "", ref: str = "",
                           keep_changes: bool = True, user_approved: bool = False,
-                          workspace: Optional[str] = None) -> dict:
+                          workspace: Optional[str] = None, lifecycle_token: str = "") -> dict:
     """Git: переписать НЕзапушенную историю. action: amend (последний коммит + текущие правки;
     message — новое сообщение) | reset (ветку на ref; keep_changes — правки остаются в дереве).
     Запушенное не переписывает (нужен был бы force) — откажет. Перед этим backup-ссылка."""
@@ -1291,29 +1461,14 @@ async def jwu_git_history(action: str, path: str = "", message: str = "", ref: s
 
 
 @mcp.tool()
-async def jwu_git_squash(message: str = "", path: str = "", onto: str = "", dry_run: bool = False,
-                         user_approved: bool = False, workspace: Optional[str] = None) -> dict:
-    """Git: склеить коммиты ветки в один. База — точка ответвления от целевой ветки репозитория
-    (после мержей целевой — сдвигается, чужое не попадёт) или onto. Сначала dry_run: база,
-    коммиты, файлы, сколько уже на origin — покажи пользователю вместе с черновиком сообщения
-    (jwu-commit-message) и спроси «да»; потом message + user_approved=True. Под политикой как
-    history. Перед сквошем — backup-ссылка и видимая ветка backup/<ветка>-<время> (её удаляет
-    пользователь); после — сверка дерева, разошлось — откат и ошибка. Было на origin — пуш
-    только jwu_git_push(force=True) после отдельного «да». Вернуть как было — jwu_git_undo(backup)."""
-    from .core import gitops
-
-    return _git_call(path, workspace, lambda c: gitops.squash(c, message, onto=onto, dry_run=dry_run,
-                                                              user_approved=user_approved))
-
-
-@mcp.tool()
 async def jwu_git_push(path: str = "", force: bool = False, dry_run: bool = False, user_approved: bool = False,
                        job_id: Optional[int] = None, repo: str = "",
                        workspace: Optional[str] = None, pr_id: Optional[int] = None, pr_project: str = "",
                        pr_repo: str = "", expected_head: str = "", expected_remote_sha: str = "",
-                       expected_destination: str = "") -> dict:
+                       expected_destination: str = "", lifecycle_token: str = "") -> dict:
     """ВНЕШНЯЯ ЗАПИСЬ: отдельный пуш текущей ветки в одноимённую на origin. Совместный путь — jwu_git_commit_push.
-    dry_run — что уйдёт (ветка, новые коммиты); показать и спросить «да», потом dry_run=False.
+    Сначала dry_run=True. Показать ветку, коммиты и назначение, спросить «да», потом dry_run=False
+    с expected_head, expected_remote_sha и expected_destination из превью (также для новой ветки).
     job_id — пуш ветки рабочей копии работы: папку jwu найдёт сам и проверит, что ветка — та,
     что у работы (repo — какая копия, если их несколько); path тогда не нужен.
     pr_id + job_id — отправить только fast-forward в существующую исходную ветку связанного открытого
@@ -1334,7 +1489,7 @@ async def jwu_git_push(path: str = "", force: bool = False, dry_run: bool = Fals
         if ws.provider != "jira" or not ws.prs_enabled:
             raise ValueError("Нужен воркспейс с включённым Bitbucket")
         store = _store_only(workspace)
-        job = store.get_job(job_id)
+        job = local_ops.get_job(store, job_id)
         if job is None:
             raise ValueError(f"Работа #{job_id} не найдена")
         bb = _builds_svc(workspace).bitbucket
@@ -1350,29 +1505,22 @@ async def jwu_git_push(path: str = "", force: bool = False, dry_run: bool = Fals
         except jobspace.JobSpaceError as exc:
             raise ValueError(str(exc)) from exc
         return _stamp(result, ws)
-    if pr_project or pr_repo or expected_head or expected_remote_sha or expected_destination:
+    if pr_project or pr_repo:
         raise ValueError("Параметры пуша в PR требуют pr_id")
+    snapshot = dict(expected_head=expected_head, expected_remote_sha=expected_remote_sha,
+                    expected_destination=expected_destination)
     if job_id is not None:
         return _push_job(int(job_id), repo, dry_run=dry_run, user_approved=user_approved, force=force,
-                         workspace=workspace)
+                         workspace=workspace, **snapshot)
     return _git_call(path, workspace,
-                     lambda c: gitops.push(c, force=force, dry_run=dry_run, user_approved=user_approved))
-
-
-@mcp.tool()
-async def jwu_git_branch_delete(branch: str, path: str = "", remote: bool = False, user_approved: bool = False,
-                                workspace: Optional[str] = None) -> dict:
-    """Git: удалить ветку (remote — и на origin, ВНЕШНЯЯ запись). Перед этим backup-ссылка. Под политикой."""
-    from .core import gitops
-
-    return _git_call(path, workspace,
-                     lambda c: gitops.delete_branch(c, branch, remote=remote, user_approved=user_approved))
+                     lambda c: gitops.push(c, force=force, dry_run=dry_run, user_approved=user_approved, **snapshot))
 
 
 @mcp.tool()
 async def jwu_git_worktree_remove(path: str, delete_branch: bool = True, user_approved: bool = False,
                                   workspace: Optional[str] = None, job_id: Optional[int] = None,
-                                  resource_id: Optional[int] = None, preview_token: str = "") -> dict:
+                                  resource_id: Optional[int] = None, preview_token: str = "",
+                                  lifecycle_token: str = "") -> dict:
     """Git: убрать рабочую копию (git worktree) — вместо голого `git worktree remove/prune`.
 
     path — копия: только в <репо>/.claude/worktrees/ (копии субагентов с isolation: "worktree")
@@ -1390,11 +1538,14 @@ async def jwu_git_worktree_remove(path: str, delete_branch: bool = True, user_ap
 
     Для собственной зарегистрированной копии активной или закрытой работы: точные workspace (slug), job_id,
     resource_id и канонический абсолютный path. Сначала вызови без preview_token; покажи путь,
-    ветку, HEAD, весь local_losses (в том числе ignored), git_admin_paths и notice. После явного «да» повтори
+    ветку, HEAD, весь local_losses (в том числе ignored), git_admin_paths и notice. Если владелец прямо
+    поручил уборку этой работы и заранее разрешил удаление чистой собственной копии без потерь,
+    повторное «да» не нужно. При риске потерь нужно отдельное решение. После согласия повтори
     с возвращённым preview_token и user_approved=True; deny и grant действуют. «Нет» — не повторяй.
     Этот режим не делает бэкап: удаляет только показанную копию, сохраняет ветку и снимает
     её регистрацию только после проверки Git. Статус работы не меняется. Для новой копии активной
-    работы отдельно вызови jwu_job_worktree."""
+    работы отдельно вызови jwu_job_worktree. После закрытия назначенной работы превью и удаление
+    доступны только закрывшей её сессии с точным lifecycle_token закрытой работы."""
     import os
 
     from .core import gitops
@@ -1402,9 +1553,12 @@ async def jwu_git_worktree_remove(path: str, delete_branch: bool = True, user_ap
     job_mode = job_id is not None or resource_id is not None or bool(preview_token)
     store = _job_write_store(workspace) if job_mode else _store_only(workspace)
     try:
+        from .opencode_cleanup import check_sessions
+        caller = _executor_session()
         res = gitops.worktree_remove(store, path if job_mode else (path or os.getcwd()), delete_branch=delete_branch,
                                      user_approved=user_approved, notify=_grant_notify, job_id=job_id,
-                                     resource_id=resource_id, preview_token=preview_token)
+                                     resource_id=resource_id, preview_token=preview_token,
+                                     check_paths=lambda paths: check_sessions(caller, paths))
     except gitops.Blocked as b:
         res = b.to_dict()
     except (gitops.GitOpError, ValueError) as exc:
@@ -1413,18 +1567,8 @@ async def jwu_git_worktree_remove(path: str, delete_branch: bool = True, user_ap
 
 
 @mcp.tool()
-async def jwu_git_tag(name: str, path: str = "", message: str = "", push: bool = False,
-                      user_approved: bool = False, workspace: Optional[str] = None) -> dict:
-    """Git: тег на HEAD (message — аннотированный; push — запушить, ВНЕШНЯЯ запись). Обычно grant."""
-    from .core import gitops
-
-    return _git_call(path, workspace,
-                     lambda c: gitops.tag(c, name, message=message, push_tag=push, user_approved=user_approved))
-
-
-@mcp.tool()
 async def jwu_git_undo(path: str = "", ref: str = "", user_approved: bool = False,
-                       workspace: Optional[str] = None) -> dict:
+                       workspace: Optional[str] = None, lifecycle_token: str = "") -> dict:
     """Git: откат к backup-ссылке jwu (снимаются перед sync/discard/amend/reset/squash/undo).
     Без ref — список ссылок. С ref — вернуть ветку и дерево; всегда после «да» (user_approved)."""
     from .core import gitops
@@ -1433,12 +1577,14 @@ async def jwu_git_undo(path: str = "", ref: str = "", user_approved: bool = Fals
 
 
 @mcp.tool()
-async def jwu_git_grant_wait(grant_id: int, timeout: int = 240, workspace: Optional[str] = None) -> dict:
+async def jwu_git_grant_wait(grant_id: int, timeout: int = 150, workspace: Optional[str] = None) -> dict:
     """Git: ждать ответа пользователя на запрос допуска (grant_id из отказа «нужен допуск»).
 
     Смотрит раз в несколько секунд и возвращается сразу, как только пользователь ответил кнопкой
     в боте или `jwu git grant` — до timeout секунд (не больше 240). status: granted — повтори
-    заблокированный вызов; denied — отказал; expired — запрос истёк; dropped — бот не ответил;
+    только тот же заблокированный вызов после сверки; used — допуск израсходован, сверь result и
+    фактическое состояние без повтора. denied — отказал; expired — время вышло;
+    revoked — канал отключён политикой; dropped — бот не ответил;
     pending — время вызова вышло, запрос жив (expires_in — сколько ещё), вызови снова. Сам
     допуск не выдаёт — только ждёт."""
     from .core import gitpolicy
@@ -1451,109 +1597,58 @@ async def jwu_git_grant_wait(grant_id: int, timeout: int = 240, workspace: Optio
 
 
 @mcp.tool()
-async def jwu_git_policy(path: str = "", workspace: Optional[str] = None, branch: str = "") -> dict:
+async def jwu_git_policy(path: str = "", workspace: Optional[str] = None, branch: str = "", server: str = "") -> dict:
     """Git: политика для репозитория в path и ветки branch (короткое имя; по умолчанию текущая) — какой уровень у каждой
     операции (allow | ask | grant | deny) и каким правилом решено, плюс ожидающие допуски.
+    Для правил отправки на конкретный сервер передайте его имя в server.
     Только чтение: менять политику и выдавать допуски агент НЕ может (это делает пользователь
     сам: jwu git policy edit / jwu git grant)."""
     from .core import gitpolicy
 
     def run(c):
         target = branch or c.branch
-        table = {op: gitpolicy.decide(c.policy, op, remote=c.remote, branch=target, where=c.where).to_dict()
+        table = {op: gitpolicy.decide(c.policy, op, remote=c.remote, branch=target, where=c.where, server=server).to_dict()
                  for op in gitpolicy.OPS}
         return {"ok": True, "repo": c.remote, "branch": target, "where": c.where,
                 "guard": gitpolicy.guard_on(c.policy, c.remote),
                 "ops": {op: {"level": d["level"], "rule": d["rule"]} for op, d in table.items()},
-                "pending_grants": gitpolicy.pending_grants(c.store)}
+                "pending_grants": gitpolicy.pending_for_context(c)}
 
     return _git_call(path, workspace, run)
 
 
 @mcp.tool()
+async def jwu_git_patches_preview(workspace: str) -> dict:
+    """Точный список просроченных патчей workspace с подтверждённой принадлежностью. Без удаления."""
+    from .core.gitops import patch_cleanup
+    with local_ops.read_workspace(db_path(), workspace, exact=True) as (store, _):
+        return patch_cleanup(store)
+
+
+@mcp.tool()
+async def jwu_git_patches_remove(workspace: str, preview_token: str, user_approved: bool = False) -> dict:
+    """Удалить патчи только после отдельного согласия на весь список jwu_git_patches_preview."""
+    from .core.gitops import patch_cleanup
+    if not user_approved or not preview_token:
+        raise ValueError("Нужны превью и отдельное подтверждение списка патчей")
+    return patch_cleanup(_job_write_store(workspace), preview_token=preview_token, user_approved=True)
+
+
+@mcp.tool()
 async def jwu_sweep(apply: bool = False, groups: Optional[list[str]] = None, force: bool = False,
                     user_approved: bool = False, workspace: Optional[str] = None) -> dict:
-    """Инвентаризация по всем контурам. closed_jobs, orphan_docker, orphan_worktrees и temp — только отчёт.
+    """Инвентаризация только выбранного workspace. В omitted перечислены пропуски.
+    Для глобального отчёта о неподтверждённых объектах владелец использует локальный CLI.
 
-    Сверка записей одной работы — jwu_job_reconcile. sweep может применить только административные
-    группы dead_sessions/dead_workers после отдельного согласия на них.
+    Все группы только для чтения. Если docker_inventory.complete=false, смотри errors:
+    пустой список не доказывает отсутствие ресурсов. Для остановки внешнего процесса — jwu_worker_stop с превью.
     """
     from .core import sweep
 
-    store = _store_only(workspace)
-    plan = sweep.scan(store)
-    if not apply:
-        return _stamp(plan, _resolve(workspace))
-    if not user_approved:
-        raise ValueError("Уборка — только после «да» пользователя на показанный список.")
-    return _stamp({"plan": plan, **sweep.apply(store, groups or list(sweep.GROUPS), force=force, plan=plan)},
-                  _resolve(workspace))
-
-
-@mcp.tool()
-async def jwu_worker_start(name: str, task: str, cwd: str, jobs: Optional[list[int]] = None,
-                           permission_mode: str = "", user_approved: bool = False,
-                           workspace: Optional[str] = None) -> dict:
-    """Оркестратор: поднять воркер — фоновую сессию Claude (Remote Control) с именем и заданием.
-
-    ТОЛЬКО по прямой команде пользователя («возьми X воркеру») и ровно столько воркеров, сколько
-    он сказал — user_approved=True. name — по делу и уникальное («PROJ-1 · выгрузка»), task —
-    задание (шапку «кто ты, как отчитываться» jwu добавит сам), cwd — папка репозитория задачи,
-    jobs — работы воркера (задание запишется в их журнал, kind=brief). Перед запуском текущая
-    сессия должна быть оркестратором: `jwu worker orchestrator --name <своё имя>` (Bash).
-    Возвращает запись воркера со ссылкой url на его сессию (может быть пустой — появится в list)."""
-    from .core import workers
-
-    if not user_approved:
-        raise ValueError("Воркер — только по команде пользователя: user_approved=True после его «возьми … воркеру».")
-    store = _store_only(workspace)
-    ws = _resolve(workspace)
-    info = workers.start(store, name, task, cwd=cwd, jobs=jobs or [], workspace=ws.slug,
-                         permission_mode=permission_mode)
-    for job_id in jobs or []:
-        store.add_job_record(job_id, f"Задание воркеру «{info['name']}»:\n{task.strip()}", kind="brief")
-    info["url"] = workers.wait_url(store, info["name"])
-    return _stamp(info, ws)
-
-
-@mcp.tool()
-async def jwu_worker_list(workspace: Optional[str] = None) -> dict:
-    """Воркеры и их состояние (без сети): state — starting | working | waiting (ждёт пользователя)
-    | stuck | done | silent (не отчитывался > 30 мин) | dead (процесса нет, а «готово» не было);
-    note — что сейчас, url — ссылка на сессию, jobs — работы. Порядок: ждущие и упавшие — первыми."""
-    from .core import workers
-
-    store = _store_only(workspace)
-    items = workers.list_workers(store)
-    return _stamp({"workers": items, "summary": workers.summary(items),
-                   "orchestrator": workers.orchestrator(store)}, _resolve(workspace))
-
-
-@mcp.tool()
-async def jwu_worker_report(state: str, note: str = "", jobs: Optional[list[int]] = None, name: str = "",
-                            workspace: Optional[str] = None) -> dict:
-    """Воркер: отчёт о себе — state working | waiting (перед вопросом пользователю) | stuck | done
-    (все задачи закрыты), note — что сейчас одной строкой, jobs — добавить свои работы.
-    name по умолчанию — имя этой сессии (JWU_SESSION_NAME)."""
-    from .core import workers
-
-    who = name or os.environ.get("JWU_SESSION_NAME", "")
-    if not who:
-        raise ValueError("Эта сессия не воркер (нет JWU_SESSION_NAME) — передай name.")
-    return _stamp(workers.report(_store_only(workspace), who, state, note, jobs=jobs or []), _resolve(workspace))
-
-
-@mcp.tool()
-async def jwu_worker_stop(name: str, force: bool = False, user_approved: bool = False,
-                          workspace: Optional[str] = None) -> dict:
-    """Оркестратор: остановить воркер и убрать его запись. Когда воркер сказал «готово» и его
-    работы закрыты — можно без вопроса (user_approved=True ставит оркестратор по скиллу); с
-    открытыми работами — только force=True после явного «да» пользователя (работы уйдут в паузу)."""
-    from .core import workers
-
-    if not user_approved:
-        raise ValueError("Остановка воркера — по правилу скилла или после «да» пользователя: user_approved=True.")
-    return _stamp(workers.stop(_store_only(workspace), name, force=force), _resolve(workspace))
+    if apply or force or user_approved:
+        raise ValueError("Sweep — только отчёт. Остановка и освобождение требуют отдельных превью.")
+    with _snapshot(workspace) as (store, ws):
+        return _stamp(sweep.scan(store, scoped=True), ws)
 
 
 @mcp.tool()
@@ -1565,14 +1660,11 @@ async def jwu_job_reviewer(repo: str = "", workspace: Optional[str] = None) -> d
     from .core import reviewq
     from .core import voice as voice_mod
 
-    store = _store_only(workspace)
-    ws_id = store.workspace_id
-    raw = (store.workspace_settings(ws_id).get("job.review.max_iterations") or "").strip()
-    return _stamp({"repo": repo, "reviewer": reviewq.reviewer_for(store, ws_id, repo) if repo else reviewq.DEFAULT_REVIEWER,
-                   "max_iterations": int(raw) if raw.isdigit() and int(raw) > 0 else 3,
-                   "voice_agent": (store.workspace_settings(ws_id).get(voice_mod.AGENT_SETTING) or "").strip()
-                   or voice_mod.DEFAULT_AGENT},
-                  _resolve(workspace))
+    with _snapshot(workspace) as (store, ws):
+        raw = (local_ops.settings(store, ws.id).get("job.review.max_iterations") or "").strip()
+        return _stamp({"repo": repo, "reviewer": reviewq.reviewer_for(store, ws.id, repo) if repo else reviewq.DEFAULT_REVIEWER,
+                       "max_iterations": int(raw) if raw.isdigit() and int(raw) > 0 else 3,
+                       "voice_agent": voice_mod.agent_name(store, ws.id)}, ws)
 
 
 @mcp.tool()
@@ -1587,7 +1679,7 @@ async def jwu_zephyr_context(issue_key: str, project: Optional[str] = None,
     store = _store_only(workspace)
     cases = z.for_issue(issue_key)
     try:
-        guides.get_guide(store, store.workspace_id, zephyr.RULES_GUIDE)
+        guides.get_guide(store, local_ops.workspace_id(store), zephyr.RULES_GUIDE)
         rules = zephyr.RULES_GUIDE
     except guides.GuideError:
         rules = ""
@@ -1596,7 +1688,7 @@ async def jwu_zephyr_context(issue_key: str, project: Optional[str] = None,
         "cases": [{"key": c.get("key"), "name": c.get("name"), "folder": c.get("folder"),
                    "status": c.get("status"), "url": z.case_url(c.get("key", ""))} for c in cases],
         "suggested_folders": z.suggest_folder(issue_key),
-        "fields": z.fields(), "agent": zephyr.agent(store, store.workspace_id), "rules_guide": rules,
+        "fields": z.fields(), "agent": zephyr.agent(store, local_ops.workspace_id(store)), "rules_guide": rules,
     }, _resolve(workspace))
 
 
@@ -1695,6 +1787,24 @@ async def jwu_confluence_search(cql: str, limit: int = 25, workspace: Optional[s
     return _stamp({"cql": cql, "results": svc.confluence().search(cql, limit=limit)}, _resolve(workspace))
 
 
+@mcp.tool(annotations=_REMOTE_READ)
+async def jwu_confluence_create_preview(workspace: str, title: str, body: str, parent_id: Optional[str] = None,
+                                        space: Optional[str] = None, fmt: str = "storage") -> dict:
+    """Проверить создание страницы Confluence без публикации."""
+    result = _pr_issue_preview_service(workspace).confluence_create(
+        title=title, body=body, parent_id=parent_id, space=space, fmt=fmt, dry_run=True)
+    return dict(result, workspace=workspace)
+
+
+@mcp.tool(annotations=_REMOTE_READ)
+async def jwu_confluence_update_preview(workspace: str, page_id: str, title: Optional[str] = None,
+                                        body: Optional[str] = None, fmt: str = "storage", message: str = "") -> dict:
+    """Показать изменения и текущую version страницы Confluence без публикации."""
+    result = _pr_issue_preview_service(workspace).confluence_update(
+        page_id, title=title, body=body, fmt=fmt, message=message, dry_run=True)
+    return dict(result, workspace=workspace)
+
+
 @mcp.tool()
 async def jwu_confluence_create(title: str, body: str, parent_id: Optional[str] = None,
                                 space: Optional[str] = None, fmt: str = "storage",
@@ -1712,14 +1822,15 @@ async def jwu_confluence_create(title: str, body: str, parent_id: Optional[str] 
 @mcp.tool()
 async def jwu_confluence_update(page_id: str, title: Optional[str] = None, body: Optional[str] = None,
                                 fmt: str = "storage", message: str = "", dry_run: bool = True,
-                                workspace: Optional[str] = None) -> dict:
+                                workspace: Optional[str] = None, expected_version: Optional[int] = None) -> dict:
     """ВНЕШНЯЯ ЗАПИСЬ: новая версия страницы Confluence — заголовок и/или текст целиком
     (None — оставить). Текст заменяется ПОЛНОСТЬЮ: сначала прочитай jwu_confluence_page и
     правь его. dry_run=True — превью (версия, было/стало по заголовку и объёму); после «да»
-    — dry_run=False. message — комментарий к версии. Удаления страниц в jwu НЕТ."""
+    — dry_run=False и expected_version из поля version показанного превью. При расхождении
+    запросить новое согласие. message — комментарий к версии. Удаления страниц в jwu НЕТ."""
     svc = _full_svc(workspace)
     return _stamp(svc.confluence_update(page_id, title=title, body=body, fmt=fmt, message=message,
-                                        dry_run=dry_run), _resolve(workspace))
+                                        dry_run=dry_run, expected_version=expected_version), _resolve(workspace))
 
 
 @mcp.tool()
@@ -1743,10 +1854,24 @@ async def jwu_video_frames(path: str, every: float = 5, start: Optional[str] = N
     return res.as_dict()
 
 
+@mcp.tool(annotations=_REMOTE_READ)
+async def jwu_pr_create_preview(workspace: str, target: str, source: str, title: str = "",
+                                description: str = "", from_job: Optional[int] = None,
+                                reviewers: Optional[list[str]] = None, project: Optional[str] = None,
+                                repo: Optional[str] = None) -> dict:
+    """Собрать черновик PR без создания и привязки. Не подтверждает права на запись."""
+    if not source.strip():
+        raise ValueError("Укажите source явно")
+    result = _pr_issue_preview_service(workspace).create_pr_for_job(
+        project, repo, source=source, target=target, title=title, description=description,
+        reviewers=list(reviewers or []), from_job=from_job, dry_run=True)
+    return dict(result, workspace=workspace, dry_run=True)
+
+
 @mcp.tool()
 async def jwu_pr_create(
     target: str,
-    title: str,
+    title: str = "",
     source: Optional[str] = None,
     description: str = "",
     from_job: Optional[int] = None,
@@ -1754,32 +1879,31 @@ async def jwu_pr_create(
     project: Optional[str] = None,
     repo: Optional[str] = None,
     workspace: Optional[str] = None,
+    lifecycle_token: str = "",
+    expected_plan: str = "",
 ) -> dict:
     """ВНЕШНЯЯ ЗАПИСЬ: создать PR (Bitbucket/GitHub) из уже запушенной ветки. Только после
     того, как пользователь увидел заголовок, описание, ветки и ревьюверов и сказал «да».
 
-    source — ветка-источник (по умолчанию текущая ветка папки процесса); from_job —
-    взять заголовок/описание из журнала работы (title/description перекрывают).
+    from_job — взять заголовок/описание из журнала работы (title/description перекрывают).
+    Если хотя бы одно поле берётся из работы, передай expected_plan=plan_id из jwu_pr_create_preview.
+    Для назначенной работы нужен исходный lifecycle_token из осмотра до согласования.
+    В общем MCP и для работы без копии явно укажи source. При job_linked=False PR уже создан: проверь
+    привязку, не повторяй создание.
 
     workspace — воркспейс jwu; по умолчанию определяется по рабочей папке (текущий
     можно узнать через jwu_workspace_current).
     """
+    if os.environ.get("JWU_MCP_SHARED") == "1" and not (source or "").strip():
+        raise ValueError("В общем MCP укажите source явно")
+    if from_job is not None and not workspace:
+        raise ValueError("Для from_job нужен явный workspace")
+    ws = _resolve(workspace)
     svc = _full_svc(workspace)
-    branch = source or gitinfo.head_state(Path.cwd())[0]
-    if not branch:
-        raise ValueError("Не понять ветку-источник: передай source")
-    if from_job is not None:
-        job_title, job_body = svc.pr_draft_from_job(from_job)
-        title = title or job_title
-        description = description or job_body
-    pull = svc.pr_create(project, repo, source=branch, target=target, title=title,
-                         description=description, reviewers=list(reviewers or []))
-    if from_job is not None:   # PR из работы — сразу к ней: её круги ревью попадут в историю PR
-        try:
-            svc.store.link_job_pr(from_job, pull.id, pull.project, pull.repository)
-        except Exception:  # noqa: BLE001
-            pass
-    return _stamp(pull.model_dump(), _resolve(workspace))
+    result = svc.create_pr_for_job(project, repo, source=source, target=target, title=title,
+                                   description=description, reviewers=list(reviewers or []),
+                                   from_job=from_job, dry_run=False, expected_plan=expected_plan)
+    return _stamp(result, ws)
 
 
 @mcp.tool()
@@ -1804,6 +1928,8 @@ async def jwu_pr_review(
     project: Optional[str] = None,
     repo: Optional[str] = None,
     workspace: Optional[str] = None,
+    expected_head: str = "",
+    user_approved: bool = False,
 ) -> dict:
     """ВНЕШНЯЯ ЗАПИСЬ: мой статус ревью на чужом PR — APPROVED | NEEDS_WORK | UNAPPROVED.
     Только после явного подтверждения пользователя; обычно после ревью субагентом
@@ -1813,19 +1939,25 @@ async def jwu_pr_review(
     статус без текста, поэтому текст отправляется отдельным общим комментарием.
     UNAPPROVED (снять апрув) есть только у Bitbucket.
 
-    workspace — воркспейс jwu; по умолчанию определяется по рабочей папке (текущий
-    можно узнать через jwu_workspace_current).
+    Укажи workspace, project, repo, исходный expected_head из jwu_pr_head и user_approved=True.
+    При смене HEAD повтори проверку и согласование.
     """
-    svc = _full_svc(workspace)
-    result = svc.pr_review(project, repo, pr_id, status, body=text)
+    svc = _pr_publication(workspace, project, repo, expected_head, user_approved)
+    ws = _resolve(workspace)
+    result = svc.pr_review(project, repo, pr_id, status, body=text, expected_head=expected_head)
     comment_id = None
+    partial = {}
     if text.strip() and svc.bitbucket is not None:
-        comment_id = svc.pr_comment_add(project, repo, pr_id, text).get("id")
+        try:
+            comment_id = svc.pr_comment_add(project, repo, pr_id, text, expected_head=expected_head).get("id")
+        except Exception:
+            partial = {"comment_confirmed": False, "warning": "Статус выставлен, комментарий не подтверждён. "
+                       "Сверьте HEAD и ленту PR, не повторяйте отзыв."}
     return _stamp({"pr": pr_id, "status": status.upper().replace("-", "_"),
-                   "comment_id": comment_id, "result": result}, _resolve(workspace))
+                   "comment_id": comment_id, "result": result, **partial}, ws)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_REMOTE_READ)
 async def jwu_pr_tasks(
     pr_id: int,
     project: Optional[str] = None,
@@ -1856,7 +1988,7 @@ async def jwu_pr_task_add(
     workspace: Optional[str] = None,
 ) -> dict:
     """ВНЕШНЯЯ ЗАПИСЬ в Bitbucket: повесить задачу на коммент PR. Звать только после
-    явного подтверждения пользователя (скилл jwu-pr-task).
+    явного подтверждения пользователя.
 
     text — ТЕКСТ ЗАДАЧИ ФОРМУЛИРУЕТ ПОЛЬЗОВАТЕЛЬ, не придумывай его сам; до 10 слов,
     длиннее инструмент отказывает. comment_id — коммент-якорь (любой, включая свой);
@@ -1889,7 +2021,7 @@ async def jwu_pr_task_done(
     return [_stamp(t.model_dump(), _resolve(workspace)) for t in tasks]
 
 
-@mcp.tool()
+@mcp.tool(annotations=_REMOTE_READ)
 async def jwu_builds(
     pr_id: int,
     project: Optional[str] = None,
@@ -1907,7 +2039,8 @@ async def jwu_builds(
     ветки стоит в очереди Jenkins, autotests — состояние автотестов PR от аддона (state:
     not_started | queued | running | passed | failed | aborted | unknown, summary — по-русски;
     null — источника нет), queue_error — очередь Jenkins не читается (нет прав у токена).
-    Не зависит от трекера задач. project/repo — по умолчанию из конфига воркспейса.
+    ci_history и ci_warning при недоступности источника показывают прошлые сведения с возрастом.
+    Они не подтверждают текущее состояние. project/repo — по умолчанию из конфига воркспейса.
 
     workspace — воркспейс jwu; по умолчанию определяется по рабочей папке (текущий
     можно узнать через jwu_workspace_current).
@@ -1920,6 +2053,7 @@ async def jwu_builds(
 @mcp.tool()
 async def jwu_pr_autotests_run(
     pr_id: int,
+    expected_head: str,
     project: Optional[str] = None,
     repo: Optional[str] = None,
     options: Optional[dict] = None,
@@ -1928,7 +2062,8 @@ async def jwu_pr_autotests_run(
 ) -> dict:
     """ВНЕШНЯЯ ЗАПИСЬ: запустить автотесты PR (кнопка «Run autotests» и т.п.) через аддон.
 
-    Только после «да» пользователя: user_approved=True. Сначала посмотри jwu_builds —
+    Только после «да» пользователя: user_approved=True, expected_head — полный SHA согласованной
+    ревизии PR. При смене ревизии снова покажи PR, SHA и параметры. Сначала посмотри jwu_builds —
     autotests в queued/running значит, что уже ждут или идут, второй запуск не нужен.
     options — параметры источника (что принимает аддон, напр. {"maxfail": 10}); без них —
     как по умолчанию у кнопки. Аддона, умеющего запуск, нет — ошибка.
@@ -1936,7 +2071,7 @@ async def jwu_pr_autotests_run(
     if not user_approved:
         raise ValueError("Запуск автотестов — внешнее действие: спроси пользователя и повтори с user_approved=True")
     svc = _builds_svc(workspace)
-    return _stamp(svc.run_autotests(project, repo, pr_id, options), _resolve(workspace))
+    return _stamp(svc.run_autotests(project, repo, pr_id, options, expected_head=expected_head), _resolve(workspace))
 
 
 def _review_call(fn, *args, **kwargs):
@@ -1954,7 +2089,7 @@ async def jwu_pr_review_history(
     project: Optional[str] = None,
     repo: Optional[str] = None,
     max_chars: int = 5000,
-    fetch_comments: bool = True,
+    fetch_comments: bool = False,
     workspace: Optional[str] = None,
 ) -> dict:
     """История ревью PR для нового круга: отклонено и почему · было исправлено, но подняли снова ·
@@ -1963,10 +2098,16 @@ async def jwu_pr_review_history(
     Источники: local — наше ревью (записи kind=review в работах по PR), external — внешнее
     (треды PR на строку кода или с задачами; круги, добавленные jwu_review_add). Одна проблема
     в разных кругах сведена в одну (F<id> — номер для jwu_review_fate). Звать ПОСЛЕ своего
-    независимого прохода, а не до: иначе ревьюер заякорится на старом. fetch_comments=False —
-    без сети, только локальная история. counts — проблемы по состояниям, rejected_repeats —
+    независимого прохода, а не до: иначе ревьюер заякорится на старом. По умолчанию только
+    ранее импортированная история. fetch_comments=True обновляет локальные связи и историю
+    из журналов и комментариев. counts — проблемы по состояниям, rejected_repeats —
     сколько раз отклонённое поднимали снова.
     """
+    if not fetch_comments:
+        from .core.reviewhist import cached_history
+
+        return _review_call(cached_history, db_path(), workspace, project, repo, pr_id, max_chars,
+                            exact=os.environ.get("JWU_MCP_SHARED") == "1")
     svc = _full_svc(workspace)
     return _stamp(_review_call(svc.pr_review_history, project, repo, pr_id, fetch_comments=fetch_comments,
                                max_chars=max_chars), _resolve(workspace))
@@ -1998,7 +2139,7 @@ async def jwu_review_add(
     svc = _full_svc(workspace)
     default_project, default_repo = svc.default_pr_ref()
     ref_pr = reviewhist.PRRef(pr_id, project or default_project, repo or default_repo)
-    return _review_call(reviewhist.add_round, svc.store, ref_pr, side=side, label=label, findings=findings,
+    return _review_call(reviewhist.record_round, svc, ref_pr, side=side, label=label, findings=findings,
                         commit=commit, verdict=verdict, ref=ref, full_pass=full_pass)
 
 
@@ -2011,7 +2152,8 @@ async def jwu_review_misses(days: int = 30, workspace: Optional[str] = None) -> 
     правит пользователь. markdown — как есть."""
     from .core import reviewhist
 
-    return _stamp(reviewhist.misses(_store_only(workspace), days), _resolve(workspace))
+    with _snapshot(workspace) as (store, ws):
+        return _stamp(reviewhist.misses(store, days), ws)
 
 
 @mcp.tool()
@@ -2067,6 +2209,7 @@ async def jwu_attachments(
     kinds: Optional[list[str]] = None,
     dest: Optional[str] = None,
     workspace: Optional[str] = None,
+    low_disk_ok: bool = False,
 ) -> dict:
     """Вложения задачи: список с видами и счётчиками; с download=True — скачать в tmp.
     У каждого вложения `referenced_by` — где оно вставлено в текст: "description" и/или
@@ -2074,7 +2217,8 @@ async def jwu_attachments(
 
     kinds — какие виды качать (image|log|doc|archive|video); по умолчанию все, кроме видео:
     видео качается только явно (kinds=["video"]) — оно тяжёлое. Смотреть его — через
-    jwu_video_frames(path). dest — каталог (по умолчанию <tmp>/jwu/<KEY>). При download
+    jwu_video_frames(path). dest — каталог (по умолчанию отдельная папка workspace и задачи).
+    low_disk_ok=True — только с согласия на мягкий порог, жёсткий остаётся. При download
     возвращает локальные пути в `downloaded[].path` — их потом читать через Read.
 
     workspace — воркспейс jwu; по умолчанию определяется по рабочей папке (текущий
@@ -2093,13 +2237,28 @@ async def jwu_attachments(
     }
     if download:
         dest_dir = Path(dest) if dest else svc.attachments_dir(key)
-        downloaded = svc.download_attachments(key, kinds=kinds or None, dest=dest_dir, issue=issue)
+        downloaded = svc.download_attachments(key, kinds=kinds or None, dest=dest_dir, issue=issue,
+                                              low_disk_ok=low_disk_ok)
         payload["dest"] = str(dest_dir)
-        payload["downloaded"] = [
-            {"filename": att.filename, "kind": att.kind, "path": str(p)}
-            for att, p in downloaded
-        ]
+        payload["downloaded"] = [svc.downloaded_file(att, p, key=key) for att, p in downloaded]
     return payload
+
+
+@mcp.tool()
+async def jwu_job_inspect(workspace: str, job_id: int) -> dict:
+    """Локальный осмотр работы без записи и сети. Не выдаёт права. Сверь executor_state,
+    checkout, pending и доступ к ресурсам. Исходный lifecycle_token нужен для защищённых
+    операций с назначенной работой. Не передавай его другим исполнителям."""
+    from .core.job_inspect import inspect_job
+
+    session = _executor_session()
+    def run():
+        with local_ops.read_workspace(db_path(), workspace, exact=True) as (store, ws):
+            return ws, inspect_job(store, job_id, session=session)
+
+    ws, result = await asyncio.to_thread(run)
+    _resolved.set(ws)
+    return result
 
 
 @mcp.tool()
@@ -2112,30 +2271,37 @@ async def jwu_jobs(
     tz: Optional[str] = None,
     full: bool = False,
     workspace: Optional[str] = None,
+    job_id: Optional[int] = None,
+    summary: bool = False,
 ) -> list[dict]:
     """Список работ (jobs) воркспейса — по задаче / PR / статусу / локальной фиче. Без сети.
 
     По умолчанию кратко: без журнала, с числом записей (records_count), последней записью
-    (last) и итогом (summary). Журнал одной работы — jwu_job_handoff(id); full=True — журналы
-    всех найденных (дорого: на работу бывает по 5–10 тыс. символов).
+    (last) и итогом (summary). Для одной работы передайте job_id (номер внутри workspace)
+    без фильтров: вернётся список из одной работы или пустой. С full=True — весь её журнал.
+    Без job_id full=True возвращает журналы всех найденных работ. Для одной работы
+    summary=True возвращает resume: результат, проверки, блокеры и следующий шаг.
     lifecycle_token — версия конкретной работы для закрытия или возобновления, сохраняйте до подтверждения. Done не переоткрывается.
 
     feature — id или ключ локальной фичи (HOMEJWU-1); нужен там, где Jira не подключена.
     on — YYYY-MM-DD («today» — сегодня): работы с записями за этот день по МЕСТНОМУ времени
     (tz — другой пояс, напр. МСК), с итогом и записями дня — для трекинга и итогов дня."""
-    store = _store_only(workspace)
-    if on:
-        from .core import timechain
-
-        day = _date_arg(on)
-        return store.jobs_on(day, timechain.resolve_tz(tz) if tz else None)
-    feature_id = None
-    if feature:
-        row = store.get_feature(feature)
-        if row is None:
-            raise ValueError(f"Фича {feature!r} не найдена в этом воркспейсе")
-        feature_id = row.id
-    jobs = store.list_jobs(task_key=task, pr_id=pr, status=status, feature_id=feature_id)
+    if summary and (job_id is None or full):
+        raise ValueError("summary требует job_id без full")
+    with _snapshot(workspace) as (store, _):
+        if job_id is not None:
+            if job_id <= 0 or any(value is not None for value in (task, pr, status, feature, on, tz)):
+                raise ValueError("Укажите положительный job_id без фильтров списка")
+            job = local_ops.get_job(store, job_id)
+            if summary and job:
+                return [local_ops.resume_card(store, job)]
+            jobs = [job] if job else []
+        elif on:
+            return local_ops.jobs_on(store, on, tz)[1]
+        elif not full:
+            return local_ops.job_briefs(store, task=task, pr=pr, status=status, feature=feature)
+        else:
+            jobs = local_ops.jobs(store, task=task, pr=pr, status=status, feature=feature)
     return [j.model_dump() if full else job_brief(j) for j in jobs]
 
 
@@ -2160,25 +2326,21 @@ def _plan_call(fn, *args, **kwargs):
 @mcp.tool()
 async def jwu_plan(key: Optional[str] = None, workspace: Optional[str] = None) -> dict:
     """План целиком (key = PLAN-3): дерево шагов с состояниями, кто делает, где лежит, чем
-    проверено, чего ждёт; правила плана и последние события. Поле markdown — готовая сводка,
-    выводи её как есть. Без key — список планов воркспейса (ключ, заголовок, статус, x/y)."""
+    проверено, чего ждёт; правила плана и последние события. Для jwu_plan_progress передай
+    scope_digest из этого ответа как expected_scope. Поле markdown — готовая сводка,
+    используй plan_label выбранного шага. Без key — список планов. done/total — статистика завершения."""
     plans = _plans()
-    store = _store_only(workspace)
-    if key:
-        return _stamp(_plan_call(plans.view, store, key), _resolve(workspace))
-    rows = []
-    for p in plans.list_plans(store):
-        done, total = plans._counts(store, p, plans.steps(store, p))
-        rows.append({**p.to_dict(), "done": done, "total": total})
-    return _stamp({"plans": rows}, _resolve(workspace))
+    with _snapshot(workspace) as (store, ws):
+        data = _plan_call(plans.view, store, key) if key else {"plans": plans.summaries(store)}
+        return _stamp(data, ws)
 
 
 @mcp.tool()
 async def jwu_plan_now(key: Optional[str] = None, workspace: Optional[str] = None) -> dict:
     """Ответ на «чо там / что по плану / что дальше»: по каждому активному плану (или по key) —
-    что идёт, что ждёт владельца, что стоит и почему, что можно брать. markdown — как есть."""
-    store = _store_only(workspace)
-    return _stamp(_plan_call(_plans().now, store, key), _resolve(workspace))
+    что идёт, что ждёт владельца, что стоит и почему, что можно брать. Для ответа используй plan_label."""
+    with _snapshot(workspace) as (store, ws):
+        return _stamp(_plan_call(_plans().now, store, key), ws)
 
 
 @mcp.tool()
@@ -2186,8 +2348,74 @@ async def jwu_plan_next(plan: Optional[str] = None, slots: int = 3, workspace: O
     """Какие шаги можно брать прямо сейчас: открыты, ничего не ждут (зависимости сделаны,
     ожидания сняты), не владельцу, без открытых подшагов, файлы не пересекаются с идущими.
     Есть план в фокусе — без plan только из него. slots — сколько вернуть."""
-    store = _store_only(workspace)
-    return _stamp({"next": _plan_call(_plans().next_steps, store, plan, slots)}, _resolve(workspace))
+    with _snapshot(workspace) as (store, ws):
+        return _stamp({"next": _plan_call(_plans().next_steps, store, plan, slots)}, ws)
+
+
+def _progress_session():
+    caller = _request_session_name()
+    if not caller:
+        raise ValueError("Нужны метаданные чата MCP")
+    return caller
+
+
+@mcp.tool()
+async def jwu_plan_progress(workspace: str, step: str, expected_scope: str, status: Optional[str] = None,
+                            evidence: Optional[list[dict]] = None, access: str = "") -> dict:
+    """Только назначенный исполнитель в чате Build согласованного плана без повторного согласования
+    продвигает открытый шаг (doing/review/done) и добавляет проверенные доказательства {kind, text, ref}.
+    Первое разрешение на шаг запрашивает MCP через форму, если владелец заранее
+    не разрешил локальный прогресс в профиле Build. Не дублируй форму вопросом.
+    Только по отдельному поручению владельца при потере чата: access=revoke отзывает право
+    на один шаг, access=reassign передаёт его текущему чату. Обязательна отдельная форма,
+    без status и evidence. Назначения связанных работ не меняются.
+    При отмене или отсутствии формы остановись. Goal сессии не меняется.
+    Прочитай jwu_plan(key, workspace) и передай scope_digest как expected_scope. При блокере
+    не закрывай шаг. Для needs tests:api укажи kind=tests и ref=job:61:api с номером
+    работы и именем набора. Изменение условий согласуй отдельно."""
+    import asyncio
+    from mcp.types import ClientCapabilities
+    from pydantic import BaseModel, Field
+
+    caller = _progress_session()
+    plans = _plans()
+    if access and (status is not None or evidence is not None):
+        raise ValueError("Для отзыва или передачи права не передавайте status и evidence")
+    if not workspace or (not access and status is None and not evidence):
+        raise ValueError("Нужны точный workspace и статус или доказательство")
+    with _snapshot(workspace) as (store, ws):
+        if ws.slug != workspace:
+            raise ValueError("Укажите точный slug в workspace")
+        preview = plans.progress_preview(store, step, caller, expected_scope=expected_scope, access=access)
+    include_listed = False
+    # Only the owner's server profile can pre-authorize first use. Never override
+    # revocation, a previous binding, or a request to transfer access.
+    local_first_use = (preview is not None and not access and preview.available[0][2] == 0
+                       and os.environ.get("JWU_MCP_SHARED") == "1"
+                       and os.environ.get("JWU_LOCAL_PLAN_PROGRESS") == "1")
+    if preview and not local_first_use:
+        ctx = mcp.get_context()
+        if not ctx.session.check_client_capability(ClientCapabilities(elicitation={"form": {}})):
+            raise ValueError("Для согласования прогресса нужна форма MCP")
+
+        class Decision(BaseModel):
+            approve: bool = Field(title="Разрешить прогресс указанного шага", strict=True)
+
+        class Selection(Decision):
+            include_listed: bool = Field(False, title="Также разрешить все перечисленные шаги", strict=True)
+
+        class ChangeAccess(BaseModel):
+            approve: bool = Field(title=("Отозвать и передать право этому чату" if access == "reassign"
+                                         else "Отозвать право без передачи"), strict=True)
+
+        schema = ChangeAccess if access else Selection if len(preview.available) > 1 else Decision
+        answer = await asyncio.wait_for(ctx.elicit(preview.message, schema), timeout=150)
+        if answer.action != "accept" or not answer.data.approve:
+            raise ValueError("Прогресс не согласован")
+        include_listed = getattr(answer.data, "include_listed", False)
+    return plans.record_session_progress(_job_write_store(workspace), step, caller, workspace=workspace,
+                                         expected_scope=expected_scope, status=status, evidence=evidence,
+                                         approved=preview, include_listed=include_listed)
 
 
 @mcp.tool()
@@ -2200,7 +2428,7 @@ async def jwu_plan_create(title: str, goal: str = "", rules: Optional[list[str]]
     tests|build, ui = browser|screenshot); focus — план в фокусе, остальные ждут."""
     store = _store_only(workspace)
     plan = _plan_call(_plans().create_plan, store, title, goal, rules=rules, needs=needs, priority=priority,
-                      focus=focus, by=_SESSION_NAME)
+                      focus=focus, by=_request_session_name() or "")
     return _stamp(plan.to_dict(), _resolve(workspace))
 
 
@@ -2208,12 +2436,19 @@ async def jwu_plan_create(title: str, goal: str = "", rules: Optional[list[str]]
 async def jwu_plan_edit(plan: str, title: Optional[str] = None, goal: Optional[str] = None,
                         status: Optional[str] = None, priority: Optional[int] = None,
                         focus: Optional[bool] = None, rules: Optional[list[str]] = None,
-                        needs: Optional[list[str]] = None, workspace: Optional[str] = None) -> dict:
+                        needs: Optional[list[str]] = None, workspace: Optional[str] = None,
+                        preview_token: str = "", user_approved: bool = False) -> dict:
     """Изменить план: заголовок, цель, статус (active | paused | done | dropped), приоритет,
-    фокус, правила, needs. Переданное заменяет прежнее целиком."""
+    фокус, правила, needs. Переданное заменяет прежнее целиком. При отмене с зависимостями
+    покажи affected_labels, после согласия сохранить блокировки повтори с preview_token и user_approved=True."""
     store = _store_only(workspace)
+    if status == "dropped" and not user_approved:
+        preview = _plan_call(_plans().cancellation_preview, store, plan)
+        if preview["affected"]:
+            return _stamp({**preview, "applied": False}, _resolve(workspace))
     p = _plan_call(_plans().edit_plan, store, plan, title=title, goal=goal, status=status, priority=priority,
-                   focus=focus, rules=rules, needs=needs, by=_SESSION_NAME)
+                   focus=focus, rules=rules, needs=needs, by=_request_session_name() or "",
+                   preview_token=preview_token, user_approved=user_approved)
     return _stamp(p.to_dict(), _resolve(workspace))
 
 
@@ -2227,14 +2462,27 @@ async def jwu_plan_step_add(plan: str, title: str, detail: str = "", key: str = 
     пусто — следующий номер). parent — подшаг чего. after — шаги, которые должны быть
     сделаны раньше («4б» или «PLAN-2/5» из другого плана; круг — отказ). waits — чего ещё
     ждёт: [{kind: question|owner|external|resource, text}]. together_with — вливать вместе.
-    executor — main | owner | agent:<имя>. needs — доказательства для «готово» этого шага."""
+    executor — main | owner | agent:<имя>. needs — доказательства для «готово» этого шага,
+    например tests:api для явного набора с suite_id=api."""
     plans = _plans()
     store = _store_only(workspace)
     st = _plan_call(plans.add_step, store, plan, title, detail=detail, key=key, parent=parent, after=after,
                     waits=waits, together_with=together_with, executor=executor, model=model, est=est,
-                    needs=needs, by=_SESSION_NAME)
+                    needs=needs, by=_request_session_name() or "")
     p = plans.get_plan(store, plan)
     return _stamp(plans.step_dict(store, p, st), _resolve(workspace))
+
+
+@mcp.tool()
+async def jwu_plan_review_link(step: str, job_id: int, decision: str, workspace: str,
+                               dry_run: bool = True, preview_token: str = "", user_approved: bool = False) -> dict:
+    """Сверить сомнительную связь шага с работой: confirm или reject. Старые тесты не засчитываются.
+    После согласия на превью: dry_run=False, preview_token и user_approved=True."""
+    from .core.link_review import link_review_store
+
+    with link_review_store(workspace, apply=not dry_run) as store:
+        return _plan_call(_plans().review_link, store, step, job_id, decision,
+                          apply=not dry_run, preview_token=preview_token, user_approved=user_approved, by=_request_session_name() or "")
 
 
 @mcp.tool()
@@ -2256,37 +2504,56 @@ async def jwu_plan_step(
     spent: Optional[str] = None,
     force: bool = False,
     workspace: Optional[str] = None,
+    expected_scope: Optional[str] = None,
+    preview_token: str = "",
+    user_approved: bool = False,
 ) -> dict:
     """Шаг плана: прочитать (только step) или изменить — с проверкой правил jwu.
 
+    Для обычного прогресса используй jwu_plan_progress в назначенном чате Build.
+    Изменение условий согласуй отдельно. Для записи по expected_scope используй jwu_plan_progress.
+    При отмене с зависимостями покажи affected_labels и после согласия сохранить блокировки
+    повтори с preview_token и user_approved=True.
     step — «PLAN-3/4а». status: todo | doing | review | done | dropped (blocked и
     waiting_owner jwu вычисляет сам). Правила: в doing — когда всё из after сделано и
     ожидания сняты; в done — только с доказательством (evidence: [{kind, text, ref}], kind —
     tests | build | stand | browser | screenshot | review | owner; ref — абсолютный путь к
-    файлу, коммит, job:<id> с записью test-pass или http-ссылка; проверяется) и с пустым
+    файлу, коммит, job:<id> (для tests — последний прогон test-pass с последней известной
+    ревизией работы) или http-ссылка; проверяется) и с пустым
     leftovers (остаток — сначала новыми шагами). links — {jobs: [id], commits, files, issue,
     worktree, migrations}: работы шага, файлы (по ним jwu_plan_next разводит параллельные
     шаги). where — none | branch | main | stand | prod. Откат сделанного шага, на котором
     уже строят, — только force=True. В ответе freed — шаги, которые освободились."""
     plans = _plans()
-    store = _store_only(workspace)
     changing = any(v is not None for v in (status, evidence, links, leftovers, where, add_after, remove_after,
                                            add_waits, resolve_waits, executor, title, detail, est, spent))
     if not changing:
-        p, st = _plan_call(plans.get_step, store, step)
-        data = plans.step_dict(store, p, st)
-        data["rules"] = p.rules
-        data["events"] = plans.events(store, p, step=st, limit=10)
-        return _stamp(data, _resolve(workspace))
+        with _snapshot(workspace) as (store, ws):
+            p, st = _plan_call(plans.get_step, store, step)
+            data = plans.step_dict(store, p, st)
+            data["rules"] = p.rules
+            data["events"] = plans.events(store, p, step=st, limit=10)
+            return _stamp(data, ws)
+    if expected_scope is not None:
+        raise ValueError("Для записи по согласованному снимку используйте jwu_plan_progress")
+    store = _store_only(workspace)
+    if status == "dropped" and not user_approved:
+        preview = _plan_call(plans.cancellation_preview, store, step)
+        if preview["affected"]:
+            return _stamp({**preview, "applied": False}, _resolve(workspace))
     res = _plan_call(plans.update_step, store, step, status=status, evidence=evidence, links=links,
+                     preview_token=preview_token, user_approved=user_approved,
                      leftovers=leftovers, where=where, add_after=add_after, remove_after=remove_after,
                      add_waits=add_waits, resolve_waits=resolve_waits, executor=executor, title=title,
-                     detail=detail, est=est, spent=spent, force=force, by=_SESSION_NAME)
+                     detail=detail, est=est, spent=spent, force=force, by=_request_session_name() or "", expected_scope=expected_scope)
     data = plans.step_dict(store, res.plan, res.step)
     data["freed"] = res.freed
+    if res.freed:
+        data["freed_labels"] = [plans.describe_step(store, ref, res.plan) for ref in res.freed]
     if res.hanging:
         data["hanging"] = res.hanging
-        data["note"] = ("на отменённом шаге держатся " + ", ".join(res.hanging)
+        labels = [plans.describe_step(store, ref, res.plan) for ref in res.hanging]
+        data["note"] = ("на отменённом шаге держатся " + "; ".join(labels)
                         + " — спроси владельца: снять зависимость (remove_after) или отменить и их")
     return _stamp(data, _resolve(workspace))
 
@@ -2294,6 +2561,12 @@ async def jwu_plan_step(
 def _tool(name: str):
     """MCP-инструмент по имени — для Code Mode (core.codemode зовёт те же функции)."""
     return globals()[name]
+
+
+def _query_allowlist():
+    # A client may restrict reads further, never add methods to the core API.
+    raw = os.environ.get("JWU_QUERY_TOOLS")
+    return None if raw is None else _query_tools.intersection(raw.split(","))
 
 
 @mcp.tool()
@@ -2308,10 +2581,18 @@ async def jwu_query(code: str, workspace: Optional[str] = None) -> dict:
     импорта и записи; запись — отдельными инструментами после «да». В ответе — calls: какие
     вызовы сделаны и сколько весили.
     """
-    from .core import codemode
-
-    _resolve(workspace)
-    return _stamp(await codemode.run(code, _tool, workspace), _resolve(workspace))
+    with _snapshot(workspace) as (_, ws):
+        slug = ws.slug
+    token = _query_workspace.set(ws)
+    services = {}
+    readers = _read_services.set(services)
+    try:
+        return _stamp(await codemode.run(code, _tool, slug, allowed=_query_allowlist()), ws)
+    finally:
+        _read_services.reset(readers)
+        _query_workspace.reset(token)
+        for svc in services.values():
+            svc.close()
 
 
 @mcp.tool()
@@ -2319,7 +2600,7 @@ async def jwu_query_help() -> dict:
     """Шпаргалка Code Mode: методы jwu.* для jwu_query, сигнатуры, лимиты и пример."""
     from .core import codemode
 
-    return {"markdown": codemode.help_md(_tool)}
+    return {"markdown": codemode.help_md(_tool, allowed=_query_allowlist())}
 
 
 # --------------------------------------------------------------------------- #
@@ -2425,7 +2706,7 @@ async def jwu_workspace_add_path(
         norm, warning = ws_mod.add_path(store, ws, path, label, tags=list(tags or []))
     except ws_mod.WorkspaceError as exc:
         raise ValueError(str(exc))
-    payload = _workspace_payload(store, store.get_workspace(ws.id) or ws)
+    payload = _workspace_payload(store, local_ops.workspace(store, ws.id) or ws)
     payload.update({"added_path": norm, "warning": warning})
     return payload
 
@@ -2439,10 +2720,10 @@ async def jwu_workspace_remove_path(
     store = _registry()
     ws = _resolve(workspace)
     norm = ws_mod.normalize_path(path)
-    removed = store.remove_workspace_path(norm, ws.id)
+    removed = local_ops.remove_path(store, norm, ws.id)
     if not removed:
         raise ValueError(f"Папка {norm} не привязана к воркспейсу «{ws.slug}»")
-    payload = _workspace_payload(store, store.get_workspace(ws.id) or ws)
+    payload = _workspace_payload(store, local_ops.workspace(store, ws.id) or ws)
     payload["removed_path"] = norm
     return payload
 
@@ -2457,15 +2738,10 @@ async def jwu_workspace_paths(
     Основной код проекта находится ИМЕННО в этих папках — ищи и правь в них, а не
     где придётся. tag — фильтр: «legacy-бэкенд», «новая-версия», «фронт» и т.п.
     """
-    store = _registry()
-    ws = _resolve(workspace)
-    rows = store.workspace_paths(ws.id, tag=tag)
-    return {
-        "workspace": ws.slug,
-        "tag": tag,
-        "paths": [p.model_dump() for p in rows],
-        "known_tags": store.all_tags(ws.id),
-    }
+    with _snapshot(workspace) as (store, ws):
+        return {"workspace": ws.slug, "tag": tag,
+                "paths": [p.model_dump() for p in local_ops.paths(store, ws.id, tag=tag)],
+                "known_tags": local_ops.tags(store, ws.id)}
 
 
 @mcp.tool()
@@ -2485,18 +2761,12 @@ async def jwu_workspace_tag(
     store = _registry()
     ws = _resolve(workspace)
     norm = ws_mod.normalize_path(path)
-    row = next((p for p in store.workspace_paths(ws.id) if p.path == norm), None)
+    row = next((p for p in local_ops.paths(store, ws.id) if p.path == norm), None)
     if row is None:
         raise ValueError(
             f"Папка {norm} не привязана к воркспейсу «{ws.slug}» — сначала jwu_workspace_add_path"
         )
-    if replace is not None:
-        tags = store.set_path_tags(row.id, list(replace))
-    else:
-        if add:
-            store.add_path_tags(row.id, list(add))
-        tags = (store.remove_path_tags(row.id, list(remove)) if remove
-                else store._path_tags([row.id]).get(row.id, []))
+    tags = local_ops.tag_path(store, row, replace, add, remove)
     return {"path": norm, "tags": tags, "workspace": ws.slug}
 
 
@@ -2519,20 +2789,17 @@ async def jwu_rules(
     if kind is not None and kind not in WORKSPACE_RULE_KINDS:
         raise ValueError(f"Недопустимый тип {kind!r}. "
                          f"Допустимо: {', '.join(WORKSPACE_RULE_KINDS)}")
-    store = _store_only(workspace)
-    if kind is not None:
-        rows = store.list_rules(kind=kind, tag=tag, include_global=True)
-        body = "\n".join(f"- #{r.id} {'[установка] ' if r.scope == 'global' else ''}{r.title}"
-                         + (f"\n      {r.text}" if r.text else "")
-                          for r in rows) or "правил такого типа нет"
-        return {"workspace": _resolve(workspace).slug, "kind": kind, "tag": tag,
-                "rules_md": body, "known_tags": store.all_tags(store.workspace_id)}
-    return {
-        "workspace": _resolve(workspace).slug,
-        "tag": tag,
-        "rules_md": store.rules_markdown(tag=tag) or "правил в этом воркспейсе нет",
-        "known_tags": store.all_tags(store.workspace_id),
-    }
+    with _snapshot(workspace) as (store, ws):
+        result = {"workspace": ws.slug, "tag": tag, "known_tags": local_ops.tags(store, ws.id)}
+        if kind is None:
+            result["rules_md"] = local_ops.rules_markdown(store, tag) or "правил в этом воркспейсе нет"
+        else:
+            rows = local_ops.rules(store, kind=kind, tag=tag, include_global=True)
+            result["kind"] = kind
+            result["rules_md"] = "\n".join(
+                f"- #{r.id} {'[установка] ' if r.scope == 'global' else ''}{r.title}"
+                + (f"\n      {r.text}" if r.text else "") for r in rows) or "правил такого типа нет"
+        return result
 
 
 def _rule_store(workspace: Optional[str], global_: bool) -> Store:
@@ -2579,7 +2846,7 @@ async def jwu_rule_add(
         raise ValueError(f"Недопустимый тип {kind!r}. "
                          f"Допустимо: {', '.join(WORKSPACE_RULE_KINDS)}")
     store = _rule_store(workspace, global_)
-    return store.add_rule(title, text=text, kind=kind, tag=tag, global_=global_).model_dump()
+    return local_ops.add_rule(store, title, text=text, kind=kind, tag=tag, global_=global_).model_dump()
 
 
 @mcp.tool()
@@ -2606,10 +2873,10 @@ async def jwu_rule_edit(
         raise ValueError(f"Недопустимый тип {kind!r}. "
                          f"Допустимо: {', '.join(WORKSPACE_RULE_KINDS)}")
     store = _rule_store(workspace, global_)
-    if store.get_rule(rule_id, global_=global_) is None:
+    if local_ops.rule(store, rule_id, global_=global_) is None:
         raise ValueError(f"Правило #{rule_id} не найдено в указанной области")
-    store.update_rule(rule_id, title=title, text=text, kind=kind, tag=tag, global_=global_)
-    return store.get_rule(rule_id, global_=global_).model_dump()
+    local_ops.update_rule(store, rule_id, title=title, text=text, kind=kind, tag=tag, global_=global_)
+    return local_ops.rule(store, rule_id, global_=global_).model_dump()
 
 
 @mcp.tool()
@@ -2625,10 +2892,10 @@ async def jwu_rule_rm(rule_id: int, user_approved: bool = False,
                          "формулировку. Покажи ему title и text, спроси «сохранить правило?» и "
                          "вызови снова с user_approved=True. Сам не решай.")
     store = _rule_store(workspace, global_)
-    rule = store.get_rule(rule_id, global_=global_)
+    rule = local_ops.rule(store, rule_id, global_=global_)
     if rule is None:
         raise ValueError(f"Правило #{rule_id} не найдено в указанной области")
-    store.delete_rule(rule_id, global_=global_)
+    local_ops.delete_rule(store, rule_id, global_=global_)
     return {"removed": rule.model_dump()}
 
 
@@ -2643,7 +2910,7 @@ async def jwu_workspace_use(workspace: str) -> dict:
     store = _registry()
     ws = ws_mod.find_workspace(store, workspace)
     if ws is None:
-        known = ", ".join(w.slug for w in store.list_workspaces()) or "—"
+        known = ", ".join(w.slug for w in local_ops.contexts(store)) or "—"
         raise ValueError(f"Воркспейс {workspace!r} не найден. Известные: {known}")
     ws_mod.set_active(store, ws)
     return _workspace_payload(store, ws)
@@ -2661,7 +2928,7 @@ async def jwu_feature_add(
     Ключ (напр. HOMEJWU-1) генерируется автоматически и годится как префикс ветки.
     """
     ws = _resolve(workspace)
-    return _stamp(_store_only(workspace).create_feature(
+    return _stamp(local_ops.create_feature(_store_only(workspace),
         title, description=description, priority=priority).model_dump(), ws)
 
 
@@ -2679,10 +2946,10 @@ async def jwu_feature_status(
         raise ValueError(f"Недопустимый статус {status!r}. "
                          f"Допустимо: {', '.join(LOCAL_FEATURE_STATUSES)}")
     store = _store_only(workspace)
-    row = store.get_feature(feature)
+    row = local_ops.feature(store, feature)
     if row is None:
         raise ValueError(f"Фича {feature!r} не найдена в этом воркспейсе")
-    store.update_feature(row.id, status=status)
+    local_ops.update_feature(store, row.id, status=status)
     return {"ok": True, "key": row.key, "status": status}
 
 
@@ -2696,13 +2963,14 @@ async def jwu_note(key: str, text: str, kind: str = "context", pin: bool = False
     jwu_task, jwu_pr, jwu_context, handoff — без поиска работы.
     """
     ws = _resolve(workspace)
-    return _stamp(_store_only(workspace).add_note(key, text, kind=kind, pinned=pin).model_dump(), ws)
+    return _stamp(local_ops.add_note(_store_only(workspace), key, text, kind=kind, pinned=pin).model_dump(), ws)
 
 
 @mcp.tool()
 async def jwu_notes(key: str, workspace: Optional[str] = None) -> list[dict]:
     """Заметки-контекст по ключу (задача, PR PROJ/repo#42, ветка). Без сети."""
-    return [n.model_dump() for n in _store_only(workspace).get_notes(key)]
+    with _snapshot(workspace) as (store, _):
+        return [n.model_dump() for n in local_ops.notes(store, key)]
 
 
 @mcp.tool()
@@ -2714,10 +2982,14 @@ async def jwu_context(key: str, workspace: Optional[str] = None) -> dict:
     Зови первым, когда открываешь задачу/PR в новой сессии: обычно этого хватает, чтобы
     понять «где мы», а jwu_job_handoff нужен уже для продолжения конкретной работы.
     """
+    with _snapshot(workspace) as (store, _):
+        return _local_context(store, key)
+
+
+def _local_context(store, key):
     import re as _re
 
-    store = _store_only(workspace)
-    notes = store.get_notes(key)
+    notes = local_ops.notes(store, key)
     payload: dict = {
         "key": key,
         "status": next((n.text for n in reversed(notes) if n.kind == "status" and n.pinned), ""),
@@ -2726,19 +2998,21 @@ async def jwu_context(key: str, workspace: Optional[str] = None) -> dict:
     match = _re.match(r"^(?P<project>[^/#]+)/(?P<repo>[^#]+)#(?P<id>\d+)$", key)
     if match:
         pr_id = int(match.group("id"))
-        jobs = store.jobs_for_pr(pr_id, match.group("project"), match.group("repo"))
-        snap = next((p for p in store.latest_prs(None)
+        jobs = local_ops.pr_jobs(store, pr_id, match.group("project"), match.group("repo"))
+        snap = next((p for p in local_ops.prs(store)
                      if p.id == pr_id and p.project == match.group("project") and p.repository == match.group("repo")), None)
         if snap is not None:
             payload["pr"] = {
                 "title": snap.title, "state": snap.state, "conflicted": snap.conflicted,
+                "ci_history": snap.ci_history, "ci_warning": snap.ci_warning,
                 "build_state": snap.build_state, "tasks_open": snap.tasks_open,
+                "ci_unavailable": snap.ci_unavailable, "queue_unavailable": snap.queue_unavailable,
                 "reviewers": [{"name": r.display_name or r.name, "status": r.status} for r in snap.reviewers],
                 "updated": snap.updated,
             }
     else:
-        jobs = store.jobs_for_task(key)
-        snap_issue = next((i for i in store.latest_issues(None) if i.key == key), None)
+        jobs = local_ops.jobs(store, task=key)
+        snap_issue = next((i for i in local_ops.issues(store) if i.key == key), None)
         if snap_issue is not None:
             payload["task"] = {"summary": snap_issue.summary, "status": snap_issue.status,
                                "assignee": snap_issue.assignee, "updated": snap_issue.updated}
@@ -2776,12 +3050,12 @@ async def jwu_feature_edit(
     Передавай только те поля, что меняешь. Смена статуса — отдельный jwu_feature_status.
     """
     store = _store_only(workspace)
-    feature = store.get_feature(ref)
+    feature = local_ops.feature(store, ref)
     if feature is None:
         raise ValueError(f"Фича {ref!r} не найдена в этом воркспейсе")
-    store.update_feature(feature.id, title=title, description=description,
+    local_ops.update_feature(store, feature.id, title=title, description=description,
                          priority=priority)
-    return _stamp(store.get_feature(feature.id).model_dump(), _resolve(workspace))
+    return _stamp(local_ops.feature(store, feature.id).model_dump(), _resolve(workspace))
 
 
 @mcp.tool()
@@ -2792,11 +3066,11 @@ async def jwu_feature_rm(ref: str, workspace: Optional[str] = None) -> dict:
     не актуальна, честнее сменить статус на cancelled (jwu_feature_status).
     """
     store = _store_only(workspace)
-    feature = store.get_feature(ref)
+    feature = local_ops.feature(store, ref)
     if feature is None:
         raise ValueError(f"Фича {ref!r} не найдена в этом воркспейсе")
-    linked = store.list_jobs(feature_id=feature.id)
-    store.delete_feature(feature.id)
+    linked = local_ops.feature_jobs(store, feature.id)
+    local_ops.delete_feature(store, feature.id)
     return _stamp({"removed": feature.model_dump(), "jobs_unanchored": len(linked)},
                   _resolve(workspace))
 
@@ -2816,90 +3090,21 @@ async def jwu_job_start(
     Без обоих работа заводится без якоря — тогда обязателен title. step — шаг плана
     («PLAN-3/4а»), который делает эта работа: работа привяжется к нему (plan_step в ответе)."""
     store = _job_write_store(workspace)
-    if step:
-        from .core import plans as plans_mod
-
-        try:
-            plans_mod.get_step(store, step)
-        except plans_mod.PlanError as exc:
-            raise ValueError(str(exc)) from exc
-    if task_key and feature:
-        raise ValueError("Нужно что-то одно: task_key ИЛИ feature")
-    feature_row = None
-    if feature:
-        feature_row = store.get_feature(feature)
-        if feature_row is None:
-            raise ValueError(f"Фича {feature!r} не найдена в этом воркспейсе")
-    if not task_key and not feature_row and not title:
-        raise ValueError("Работе без якоря нужен title, иначе её не опознать")
-    existing = (store.jobs_for_task(task_key) if task_key
-                else store.list_jobs(feature_id=feature_row.id) if feature_row else [])
-    job = store.create_job(task_key, title,
-                           feature_id=feature_row.id if feature_row else None)
     from .core import jobspace
 
+    context = local_ops.context(store)
+    job, existing, display = local_ops.start_job(store, task_key=task_key, title=title, feature=feature,
+                                                 step=step, by=_request_session_name() or "")
     payload = job.model_dump()
     payload["docker"] = jobspace.docker_names(job)    # метка и compose-проект стенда — брать как есть
-    payload["existing_jobs"] = [
-        {"id": j.id, "status": j.status, "title": j.title} for j in existing
-    ]
+    payload["existing_jobs"] = existing
     # Контекст проекта приезжает ровно в момент старта работы: даже если скилл пропустил
     # шаг с jwu_workspace_current, папки с тегами и правила окажутся в контексте ДО правок.
     if step:
-        plans_mod.link_job(store, step, job.id, by=_SESSION_NAME)
         payload["plan_step"] = step
-    payload.update(store.workspace_context())
+        payload.update(display)
+    payload.update(context)
     return _with_version(_stamp(payload, _resolve(workspace)))
-
-
-def _journal_git(cmd: list[str]) -> tuple[int, str]:
-    from .core import bounded_process
-
-    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
-    env.update(GIT_OPTIONAL_LOCKS="0", GIT_NO_LAZY_FETCH="1", GIT_NO_REPLACE_OBJECTS="1",
-               GIT_TERMINAL_PROMPT="0")
-    try:
-        code, stdout, stderr = bounded_process.run(cmd, env=env)
-    except (OSError, subprocess.TimeoutExpired):
-        return 2, ""
-    return (2 if stderr else code), os.fsdecode(stdout)
-
-
-def _journal_rebase_branch(admin: Path, branch: str) -> bool:
-    """During a real rebase, Git records the named branch in its per-copy state."""
-    states = [p for p in (admin / "rebase-merge", admin / "rebase-apply") if p.exists() or p.is_symlink()]
-    if len(states) != 1:
-        return False
-    state = states[0]
-    files = [state / name for name in ("head-name", "onto", "orig-head")]
-    if (state.is_symlink() or not state.is_dir()
-            or any(p.is_symlink() or not p.is_file() for p in files)
-            or (state.name == "rebase-apply" and not (state / "rebasing").is_file())):
-        return False
-    expected = os.fsencode(f"refs/heads/{branch}\n")
-    try:
-        with files[0].open("rb") as fd:
-            return fd.read(len(expected) + 1) == expected
-    except OSError:
-        return False
-
-
-def _journal_checkout_state(path: Path, copy: dict) -> tuple[str, str]:
-    from .core import linked_worktree
-
-    registered = Path(copy["ref"])
-    if path.is_symlink() or path.resolve() != registered.resolve():
-        raise ValueError("cwd не является корнем зарегистрированной рабочей копии этой работы")
-    source, expected_branch = Path(copy["meta"]["repo"]), copy["meta"]["branch"]
-    identity = linked_worktree.identify(_journal_git, registered, source=source, detached=True)
-    if identity.main != source.resolve():
-        raise ValueError("cwd не связан с основным репозиторием этой работы")
-    if identity.branch != expected_branch and (
-        identity.branch or not _journal_rebase_branch(identity.admin, expected_branch)
-    ):
-        raise ValueError("cwd не подтверждает зарегистрированную ветку этой работы")
-    # Do not present a rebase's detached HEAD as an attached branch.
-    return identity.branch, identity.head[:12]
 
 
 @mcp.tool()
@@ -2910,11 +3115,19 @@ async def jwu_job_add(
     status: Optional[str] = None,
     cwd: Optional[str] = None,
     workspace: Optional[str] = None,
+    suite_id: str = "",
+    resolves_id: Optional[int] = None,
+    supersedes_id: Optional[int] = None,
+    lifecycle_token: str = "",
 ) -> dict:
     """Добавить запись в работу (фаза/пункт/замечание/баг/прогон тестов и т.п.).
 
     kind — один из: phase, note, decision, remark, constraint, warning, bug,
-    bug-resolved, test-pass, test-fail, todo, review, summary. status — опц. (напр. "done" у фаз).
+    bug-resolved, test-pass, test-fail, todo, blocker, next, review, summary. Для test-pass/test-fail можно
+    указать suite_id (например api для требования tests:api и ссылки job:61:api). status — "done" у фаз;
+    resolves_id закрывает todo или blocker, supersedes_id заменяет decision или next.
+    Укажи номер записи того же типа в этой работе.
+    для bug-resolved укажи status="bug:<ID записи bug>" (обязательно при нескольких багах).
     summary — одна строка простыми словами, что сделано за шаг («перенёс правку в 10.8,
     починил тесты»): без хешей, путей и номеров сборок. Её показывает сводка дня в Telegram
     и берёт трекинг времени — ставь в конце каждого законченного куска работы.
@@ -2930,32 +3143,10 @@ async def jwu_job_add(
         raise ValueError("Метка владельца записывается только при штатном взятии работы")
     if kind not in JOB_RECORD_KINDS:
         raise ValueError(f"Недопустимый kind {kind!r}. Допустимо: {', '.join(JOB_RECORD_KINDS)}")
-    store = _job_write_store(workspace)
-    uid = store.job_uid(job_id)
-    if uid is None:
-        raise ValueError(f"Работа #{job_id} не найдена")
-    branch, commit = "", ""
-    copy = None
-    if cwd is not None:
-        path = Path(cwd)
-        if not path.is_absolute() or not path.is_dir():
-            raise ValueError("cwd должен быть существующим абсолютным путём")
-        # Only a genuinely empty slot may fall back to workspace roots.
-        # Pending or ambiguous slots raise before reading Git.
-        copy = store.job_worktree(job_id)
-        if copy is not None:
-            branch, commit = _journal_checkout_state(path, copy)
-        else:
-            root = path.resolve()
-            allowed = store.workspace_paths(store.workspace_id)
-            if root not in {Path(p.path).resolve() for p in allowed} or gitinfo.find_repo_root(root) != root:
-                raise ValueError("cwd не является подтверждённым корнем репозитория этой работы")
-            branch, commit = gitinfo.head_state(root)
-    # Do not hold the writer lock over Git; recheck the job and slot before inserting.
-    with store.job_write():
-        if store.job_uid(job_id) != uid or (cwd is not None and store.job_worktree(job_id) != copy):
-            raise ValueError(f"Работа #{job_id} или её рабочая копия изменилась; повторите проверку")
-        rec = store._insert_job_record(job_id, text, kind=kind, status=status, branch=branch, commit=commit)
+    from .core.jobgit import add_record
+
+    rec = add_record(_job_write_store(workspace), job_id, text, kind=kind, status=status, cwd=cwd, suite_id=suite_id,
+                     resolves_id=resolves_id, supersedes_id=supersedes_id)
     return _stamp(rec.model_dump(), _resolve(workspace))
 
 
@@ -2965,9 +3156,10 @@ async def jwu_job_handoff(
     offline: bool = False,
     save: bool = False,
     workspace: Optional[str] = None,
+    lifecycle_token: str = "",
 ) -> dict:
     """Передача работы другой сессии: самодостаточный markdown-промпт (поле `markdown`)
-    по логу работы — задача, ветка и коммит по последней записи, что сделано / что
+    по логу работы — задача, ветка и коммит из проверенной копии или истории, что сделано / что
     осталось, запреты и решения, состояние PR (блокеры, открытые задачи на комментах,
     замечания без ответа), правила воркспейса и шаги «как продолжить».
 
@@ -2977,35 +3169,42 @@ async def jwu_job_handoff(
     workspace — воркспейс jwu; по умолчанию определяется по рабочей папке (текущий
     можно узнать через jwu_workspace_current).
     """
-    store = _store_only(workspace)
-    job = store.get_job(job_id)
-    if job is None:
-        raise ValueError(f"Работа #{job_id} не найдена")
+    from .core.job_summary import safe_text
+
     svc = None
     if not offline:
         try:
             svc = _full_svc(workspace)
         except Exception:  # noqa: BLE001 — нет доступов: соберём из памяти
             svc = None
-    data = handoff.collect(store, job, svc=svc, offline=offline or svc is None)
+    if save:
+        store = _job_write_store(workspace)
+        ws = _resolve(workspace)
+        data = local_ops.handoff_data(store, job_id, svc)
+        keys = local_ops.save_handoff(store, data)
+    else:
+        with _snapshot(workspace) as (store, ws):
+            data = local_ops.handoff_data(store, job_id, svc)
+        keys = []
+    job = data.job
     payload = _stamp({
         "job_id": job.id, "anchor": job.anchor, "branch": data.branch, "commit": data.commit,
         "issue_source": data.issue_source,
-        "open_tasks": [t.model_dump() for p in data.prs for t in p.open_tasks],
+        "open_tasks": [{**t.model_dump(), "text": safe_text(t.text)} for p in data.prs for t in p.open_tasks],
         "markdown": handoff.render(data),
-    }, _resolve(workspace))
-    payload["context_notes"] = store.save_job_handoff(data) if save else []
+    }, ws)
+    payload["context_notes"] = keys
     return payload
 
 
 @mcp.tool()
 async def jwu_job_link(job_id: int, pr: int, project: str = "", repo: str = "",
-                       workspace: Optional[str] = None) -> dict:
+                       workspace: Optional[str] = None, lifecycle_token: str = "") -> dict:
     """Привязать PR к работе (project — ключ проекта Bitbucket, repo — slug)."""
     store = _job_write_store(workspace)
-    if store.get_job(job_id) is None:
+    if local_ops.get_job(store, job_id) is None:
         raise ValueError(f"Работа #{job_id} не найдена")
-    store.link_job_pr(job_id, pr, project=project, repo=repo)
+    local_ops.link_pr(store, job_id, pr, project=project, repo=repo)
     return _stamp({"ok": True, "job_id": job_id, "pr": pr, "project": project, "repo": repo},
                   _resolve(workspace))
 
@@ -3013,22 +3212,14 @@ async def jwu_job_link(job_id: int, pr: int, project: str = "", repo: str = "",
 @mcp.tool()
 async def jwu_job_status(job_id: int, status: str, workspace: Optional[str] = None,
                          lifecycle_token: str = "") -> dict:
-    """Сменить статус работы: active | done | paused | cancelled. Done — конечный статус. Для active и done нужен исходный lifecycle_token из jwu_jobs."""
-    if status not in _JOB_STATUSES:
-        raise ValueError(f"Недопустимый статус {status!r}. Допустимо: {', '.join(_JOB_STATUSES)}")
+    """Сменить статус работы: active | done | paused | cancelled. Done — конечный статус. Нужен исходный lifecycle_token из jwu_jobs."""
+    if status not in JOB_STATUSES:
+        raise ValueError(f"Недопустимый статус {status!r}. Допустимо: {', '.join(JOB_STATUSES)}")
     store = _job_write_store(workspace)
-    keys: list[str] = []
-    already_closed = False
-    if status == "done":
-        already_closed, keys = store.close_job(job_id, lifecycle_token=lifecycle_token)
-    elif status == "active":
-        store.set_job_status(job_id, status, lifecycle_token=lifecycle_token)
-    else:
-        if store.get_job(job_id) is None:
-            raise ValueError(f"Работа #{job_id} не найдена")
-        store.set_job_status(job_id, status)
+    written, keys = local_ops.transition(store, job_id, status, lifecycle_token=lifecycle_token,
+                                         session=_executor_session())
     payload = {"ok": True, "job_id": job_id, "status": status, "context_notes": keys}
-    if already_closed:
+    if status == "done" and not written:
         payload["already_closed"] = True
     return _stamp(payload, _resolve(workspace))
 
@@ -3040,9 +3231,10 @@ async def jwu_job_close(job_id: int, summary: str, cleanup: bool = False,
                         lifecycle_token: str = "") -> dict:
     """Закрыть работу в явно указанном workspace, сохранив ресурсы. Уборка — только по отдельному выбору.
 
-    summary — одна строка для трекинга. cleanup=True для активной работы отклоняется:
-    точная уборка выполняется отдельно в доверенном локальном CLI.
+    summary — одна строка для трекинга. Передавайте cleanup=False. Для уборки отдельно
+    сверьте jwu_job_resources, полномочия и точное превью соответствующей операции.
     Для обычного закрытия передайте lifecycle_token из снимка jwu_jobs до согласования.
+    При порученной уборке после закрытия возьмите версию закрытой работы для jwu_closed_cleanup_step.
     При потере ответа повторите исходный запрос с тем же токеном. already_closed сообщает
     только о существующем статусе done: итог, журнал и заметки этим вызовом не менялись.
     """
@@ -3052,7 +3244,7 @@ async def jwu_job_close(job_id: int, summary: str, cleanup: bool = False,
         raise ValueError("summary обязателен: одна строка простыми словами, что сделано")
     store = _job_write_store(workspace)
     if cleanup:
-        job = store.get_job(job_id)
+        job = local_ops.get_job(store, job_id)
         if job is None:
             raise ValueError(f"Работа #{job_id} не найдена")
         if job.status != "done":
@@ -3060,7 +3252,8 @@ async def jwu_job_close(job_id: int, summary: str, cleanup: bool = False,
         already_closed, keys = True, []
     else:
         try:
-            already_closed, keys = store.close_job(job_id, summary=summary, lifecycle_token=lifecycle_token)
+            already_closed, keys = local_ops.close_job(store, job_id, summary=summary, lifecycle_token=lifecycle_token,
+                                                      session=_executor_session())
         except JobSpaceError as exc:
             raise ValueError(str(exc)) from exc
     payload = {"ok": True, "job_id": job_id, "closed": True, "context_notes": keys, "cleanup": None}
@@ -3070,20 +3263,28 @@ async def jwu_job_close(job_id: int, summary: str, cleanup: bool = False,
 
 
 @mcp.tool()
-async def jwu_job_reopen(job_id: int, workspace: Optional[str] = None, lifecycle_token: str = "") -> dict:
-    """Вернуть cancelled или paused в active с исходным lifecycle_token из jwu_jobs. Done переоткрыть нельзя. Повтор с тем же токеном не дописывает журнал."""
+async def jwu_job_reopen(job_id: int, workspace: Optional[str] = None, lifecycle_token: str = "",
+                         assign_current: bool = False) -> dict:
+    """Вернуть cancelled или paused в active с исходным lifecycle_token из jwu_jobs.
+    Для работы с назначением после явного выбора «Возобновить и назначить этому чату»
+    передай assign_current=True. Исполнитель берётся из метаданных вызова.
+    Действующее назначение другого чата заменить нельзя. Done переоткрыть нельзя."""
     store = _job_write_store(workspace)
-    was = store.reopen_job(job_id, lifecycle_token=lifecycle_token)
+    was = local_ops.reopen_job(store, job_id, lifecycle_token=lifecycle_token,
+                               session=_executor_session(), assign_current=assign_current)
     return _stamp({"ok": True, "job_id": job_id, "was": was}, _resolve(workspace))
 
 
 @mcp.tool()
 async def jwu_job_worktree(job_id: int, repo: str, branch: str = "", base: str = "",
                            low_disk_ok: bool = False, workspace: Optional[str] = None,
-                           user_approved: bool = False) -> dict:
+                           user_approved: bool = False, lifecycle_token: str = "") -> dict:
     """Рабочая копия (git worktree) репозитория для работы — ТОЛЬКО когда будут правки кода.
 
-    Копия ложится в общую папку воркспейса (jobs.dir) с номером работы в имени
+    Для той же ветки открытого PR автоматически используется проверенная чистая копия завершённой работы.
+    При единственном pending=worktree_registration и next_check=verify_registration либо после отказа из-за занятой ветки назначенный чат
+    может сверить её тем же вызовом с исходной веткой, репозиторием и lifecycle_token.
+    Новая копия ложится в общую папку воркспейса (jobs.dir) с номером работы в имени
     (<repo>-job<id>-<ключ>). На работу не более одной копии по всем репозиториям.
     Точный повтор вернёт проверенную копию (created=False); другая — отказ. Перед созданием
     проверяется свободное место; мало — ошибка с подсказкой, что убрать. branch — ветка
@@ -3101,12 +3302,13 @@ async def jwu_job_worktree(job_id: int, repo: str, branch: str = "", base: str =
     from .core import gitops, jobspace
 
     store = _job_write_store(workspace)
-    job = store.get_job(job_id)
+    job = local_ops.get_job(store, job_id)
     if job is None:
         raise ValueError(f"Работа #{job_id} не найдена")
     try:
         res = jobspace.add_worktree(store, job, repo, branch=branch, base=base, low_disk_ok=low_disk_ok,
-                                    user_approved=user_approved, shared_mcp=True, notify=_grant_notify)
+                                    user_approved=user_approved, shared_mcp=True, notify=_grant_notify,
+                                    session=_executor_session())
     except gitops.Blocked as exc:
         return _stamp(exc.to_dict(), _resolve(workspace))
     except jobspace.JobSpaceError as exc:
@@ -3118,7 +3320,8 @@ async def jwu_job_worktree(job_id: int, repo: str, branch: str = "", base: str =
 async def jwu_job_worktree_rebind(job_id: int, path: str, branch: str, workspace: str, dry_run: bool = True,
                                   expected_branch: str = "", expected_head: str = "",
                                   user_approved: bool = False, expected_state: str = "",
-                                  pr_id: Optional[int] = None, pr_project: str = "", pr_repo: str = "") -> dict:
+                                  pr_id: Optional[int] = None, pr_project: str = "", pr_repo: str = "",
+                                  lifecycle_token: str = "") -> dict:
     """Перепривязать существующую копию активной работы к уже открытой ветке.
 
     Только запись Jwu: не меняет Git refs, индекс и файлы, не пушит. Укажи абсолютный
@@ -3141,11 +3344,11 @@ async def jwu_job_worktree_rebind(job_id: int, path: str, branch: str, workspace
         db = db_path()
         ensure_db_available(db)
         with ExitStack() as owned:
-            store = owned.enter_context(Store(db))
-            ws = store.get_workspace_by_slug(workspace)
+            store = owned.enter_context(local_ops.open_database(db))
+            ws = local_ops.by_slug(store, workspace)
             if ws is None:
                 raise ValueError("Укажите точный slug в workspace")
-            store.use_workspace(ws.id)
+            local_ops.select_workspace(store, ws.id)
             ws_mod.migrate_legacy_config(store)
             bb = None
 
@@ -3173,13 +3376,15 @@ async def jwu_job_worktree_rebind(job_id: int, path: str, branch: str, workspace
 
 @mcp.tool()
 async def jwu_job_resource(job_id: int, kind: str, ref: str, workspace: Optional[str] = None,
-                           relation: Optional[str] = None) -> dict:
+                           relation: Optional[str] = None, lifecycle_token: str = "") -> dict:
     """Записать ресурс в реестр работы; закрытие его не удаляет.
 
     relation: owned (создан работой) или attached (подключённый). Укажите workspace явно.
 
     kind: container | volume | network | image | compose | path | worktree. Для path/worktree
-    ref — канонический абсолютный путь. Для worktree принимается только существующая связанная
+    укажи канонический абсолютный путь. Для своего контейнера предпочтителен полный ID;
+    при регистрации по имени Jwu запомнит ID обнаруженного контейнера.
+    Для worktree принимается только существующая связанная
     копия исходного репозитория, зарегистрированного в этом воркспейсе. Действует общий лимит работы. Docker-ресурсы
     ВСЕГДА создавай с меткой ``label`` (compose: ``-p <compose_project>``) из ответа
     jwu_job_start / jwu_job_resources — строки бери как есть, из номера работы их не собирай
@@ -3190,50 +3395,107 @@ async def jwu_job_resource(job_id: int, kind: str, ref: str, workspace: Optional
     if kind not in jobspace.RESOURCE_KINDS:
         raise ValueError(f"kind: {', '.join(jobspace.RESOURCE_KINDS)}")
     store = _job_write_store(workspace)
-    job = store.get_job(job_id)
+    job = local_ops.get_job(store, job_id)
     if job is None:
         raise ValueError(f"Работа #{job_id} не найдена")
     try:
-        rid = jobspace.register_resource(store, job_id, kind, ref, shared_mcp=True, relation=relation)
+        rid = jobspace.register_resource(store, job_id, kind, ref, shared_mcp=True, relation=relation,
+                                         session=_executor_session())
     except jobspace.JobSpaceError as exc:
         raise ValueError(str(exc)) from exc
     return _stamp({"ok": True, "id": rid, **jobspace.docker_names(job)}, _resolve(workspace))
 
 
 @mcp.tool()
-async def jwu_job_resources(job_id: int, workspace: Optional[str] = None) -> dict:
-    """Сохранённые записи о ресурсах работы, её Docker-метка и имя compose-проекта."""
-    from .core import resource_inventory
+async def jwu_job_resources(job_id: int, workspace: Optional[str] = None,
+                            inspect_resource_id: Optional[int] = None) -> dict:
+    """Реестр работы, Docker-метка и проект. Для закрытой работы cleanup_candidates — ID для
+    проверки через next, без разрешения на удаление. shared=null требует живой проверки Docker.
+    inspect_resource_id — проверить фактическое состояние одного своего ресурса закрытой работы
+    по регистрации, включая уже убранный. Без выдачи прав. cleanup_scope привязывает план к остатку."""
+    from .core import closed_cleanup, cleanup_recovery, resource_inventory
 
-    store = _store_only(workspace)
-    job = store.get_job(job_id)
-    if job is None:
-        raise ValueError(f"Работа #{job_id} не найдена")
-    return _stamp(resource_inventory.inventory(store, job), _resolve(workspace))
+    def read():
+        with _snapshot(workspace) as (store, ws):
+            job = local_ops.get_job(store, job_id)
+            if job is None:
+                raise ValueError(f"Работа #{job_id} не найдена")
+            result = resource_inventory.inventory(store, job)
+            if job.status == "done":
+                result["cleanup_candidates"] = [r["id"] for r in closed_cleanup.candidates(result["items"])]
+                result["cleanup_scope"] = cleanup_recovery.scope(store, job)
+            if inspect_resource_id is not None:
+                result["observation"] = cleanup_recovery.inspect_resource(store, job, inspect_resource_id)
+            return _stamp(result, ws)
+    return read() if inspect_resource_id is None else await asyncio.to_thread(read)
 
 
 @mcp.tool()
-async def jwu_job_reconcile(job_id: int, workspace: str, resource_ids: list[int], dry_run: bool = True) -> dict:
-    """Сверить точные ID одной работы после внешней уборки. Не удаляет файлы, Git и Docker."""
+async def jwu_closed_cleanup_step(job_id: int, workspace: str, lifecycle_token: str, action: str = "next",
+                                  resource_id: Optional[int] = None, dry_run: bool = True, preview_token: str = "",
+                                  order: Optional[list[int]] = None, expected_scope: str = "") -> dict:
+    """Полная уборка только по прямому поручению, только закрывшим чатом. До уборки перенеси
+    текущий чат из копии в основную папку. Передай версию закрытой работы. Сначала action=next:
+    получи следующий шаг. Если он заблокирован, сверь остаток и проверь независимый resource_id
+    из alternative_ids через next. При can_apply=true передай ровно action, resource_id, preview_token из ответа
+    с dry_run=false. После каждого шага снова next. stop останавливает Compose; purge удаляет собственные
+    ресурсы, включая именованные и анонимные тома, образы, временные данные и ignored; reconcile
+    сверяет исчезнувшие объекты и порты. Без force и удаления ветки. Не архивируй до complete=true.
+    Штатно работай без субагентов. Если штатная уборка встала, передай весь остаток
+    jwu-job-cleaner до завершения. Для первого шага его плана с ID order и
+    expected_scope из cleanup_scope запроси action=follow без resource_id, проверь план и повтори
+    с теми же order, expected_scope, dry_run=false, preview_token. За проход выполняется один доступный
+    шаг или группа свободных портов. Превью одноразовое. Далее сам сверяй остаток и применяй next
+    с resource_id только из плана. Не вызывай помощника после успешных шагов.
+    При новом препятствии продолжай с тем же помощником. Превью не даёт разрешения на уборку."""
+    from .core import closed_cleanup
+    from .opencode_cleanup import check_sessions
+
+    caller = _executor_session()
+    if not caller or not lifecycle_token:
+        raise ValueError("Нужен закрывший чат и версия закрытой работы")
+    def run():
+        with local_ops.scoped_workspace(db_path(), workspace, write=True, exact=True) as (store, ws):
+            if action == "follow":
+                from .core import cleanup_recovery
+                if resource_id is not None:
+                    raise ValueError("Для follow используйте только order")
+                return _stamp(cleanup_recovery.follow(
+                    store, job_id, caller, order, expected_scope, dry_run=dry_run, preview_token=preview_token,
+                    check_paths=lambda paths: check_sessions(caller, paths)), ws)
+            if order is not None or expected_scope:
+                raise ValueError("План помощника требует action=follow")
+            result = closed_cleanup.cleanup(store, job_id, caller, action=action, resource_id=resource_id,
+                                            dry_run=dry_run, preview_token=preview_token,
+                                            check_paths=lambda paths: check_sessions(caller, paths))
+            return _stamp(result, ws)
+    return await asyncio.to_thread(run)
+
+
+@mcp.tool()
+async def jwu_job_reconcile(job_id: int, workspace: str, resource_ids: list[int], dry_run: bool = True,
+                            lifecycle_token: str = "", preview_token: str = "") -> dict:
+    """Сверить регистрации после внешней уборки. Без удаления файлов, Git и Docker.
+    Только при can_apply и согласии на planned повторите исходные ID, lifecycle_token,
+    preview_token с dry_run=False. При изменениях требуется новое согласование."""
     from .core import resource_inventory
     from .core.jobspace import JobSpaceError
 
-    scoped = _job_write_store(workspace)
-    ws = _resolve(workspace)
-
     def run():
         try:
-            with Store(scoped.path, scoped.workspace_id) as store:
-                return resource_inventory.reconcile(store, job_id, resource_ids, apply=not dry_run)
+            with local_ops.scoped_workspace(db_path(), workspace, write=not dry_run, exact=True) as (store, ws):
+                return _stamp(resource_inventory.reconcile(store, job_id, resource_ids, apply=not dry_run,
+                                                           preview_token=preview_token), ws)
         except JobSpaceError as exc:
             raise ValueError(str(exc)) from exc
 
-    return _stamp(await asyncio.to_thread(run), ws)
+    return await asyncio.to_thread(run)
 
 
 
 @mcp.tool()
-async def jwu_job_ports(job_id: int, names: list[str], workspace: Optional[str] = None) -> dict:
+async def jwu_job_ports(job_id: int, names: list[str], workspace: Optional[str] = None,
+                        lifecycle_token: str = "") -> dict:
     """Свободные порты для стенда работы: names — роли («db», «redis», «web», «kafka») → порт.
 
     Укажите workspace явно. Повторный вызов отдаёт те же порты. Резервы сохраняются при закрытии; проверенный резерв
@@ -3243,87 +3505,47 @@ async def jwu_job_ports(job_id: int, names: list[str], workspace: Optional[str] 
     from .core import jobspace
 
     store = _job_write_store(workspace)
-    job = store.get_job(job_id)
+    job = local_ops.get_job(store, job_id)
     if job is None:
         raise ValueError(f"Работа #{job_id} не найдена")
     try:
-        ports = jobspace.allocate_ports(store, job_id, names)
+        ports = jobspace.allocate_ports(store, job_id, names, session=_executor_session())
     except jobspace.JobSpaceError as exc:
         raise ValueError(str(exc)) from exc
     return _stamp({"ports": ports, "docker": jobspace.docker_names(job)}, _resolve(workspace))
 
 
-# Запасное имя только для харнессов с отдельным MCP-процессом на чат.
-_SESSION_NAME = ""
-
-
 def _request_session_name() -> str | None:
     """Имя из метаданных запроса общего MCP. ID должен подставлять харнесс."""
-    import hashlib
-    import re
+    from .core.job_access import session_key
 
     try:
         meta = mcp.get_context().request_context.meta
     except (ValueError, LookupError):
         return None
     fields = meta.model_dump() if meta is not None else {}
-    for key, prefix in (("ai.opencode/sessionID", "oc"), ("jwu/sessionID", "mcp")):
+    for key, client in (("ai.opencode/sessionID", "opencode"), ("jwu/sessionID", "mcp")):
         if key not in fields:
             continue
-        value = fields[key]
-        if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,160}", value):
-            raise ValueError("Некорректный ID сессии MCP")
-        return prefix + "-" + hashlib.sha256(value.encode()).hexdigest()[:24]
+        return session_key(client, fields[key])
     return None
 
 
-def _session_name(store: "Store", explicit: str = "") -> str:
-    global _SESSION_NAME
-    from .core import todo as todo_mod
+def _executor_session() -> str:
+    caller = _request_session_name()
+    if caller or os.environ.get("JWU_MCP_SHARED") == "1":
+        return caller or ""
+    return os.environ.get("JWU_SESSION_NAME", "").strip()
 
+
+def _session_name(store: "Store", explicit: str = "") -> str:
+    """Контекст одного вызова. Никогда не запоминаем имя от предыдущего запроса."""
     caller = _request_session_name()
     if caller is not None:
         if explicit.strip() and explicit.strip() != caller:
             raise ValueError("Нельзя использовать имя другого чата")
-        todo_mod.heartbeat(store, caller, pid=os.getpid(), cwd=str(Path.cwd()))
         return caller
-    if explicit.strip():
-        _SESSION_NAME = explicit.strip()
-    if not _SESSION_NAME:   # воркер оркестратора: имя на доске = имя сессии для сообщений
-        _SESSION_NAME = os.environ.get("JWU_SESSION_NAME", "").strip()
-    if not _SESSION_NAME:
-        _SESSION_NAME = todo_mod.random_session_name(todo_mod.active_session_names(store))
-    _start_heartbeat(store.path)
-    return _SESSION_NAME
-
-
-_HEARTBEAT_STARTED = False
-
-
-def _start_heartbeat(db_file: str) -> None:
-    """Раз в минуту отмечать сессию в БД — доска видит, жива ли она (свой поток, своё соединение)."""
-    global _HEARTBEAT_STARTED
-    if _HEARTBEAT_STARTED:
-        return
-    _HEARTBEAT_STARTED = True
-    import threading
-    import time as _time
-
-    from .core import todo as todo_mod
-
-    def loop() -> None:
-        while True:
-            try:
-                own = Store(db_file)
-                try:
-                    todo_mod.heartbeat(own, _SESSION_NAME, pid=os.getpid(), cwd=str(Path.cwd()))
-                finally:
-                    own.close()
-            except Exception:  # noqa: BLE001 — отметка не критична
-                pass
-            _time.sleep(60)
-
-    threading.Thread(target=loop, name="jwu-session-heartbeat", daemon=True).start()
+    return explicit.strip() or os.environ.get("JWU_SESSION_NAME", "").strip()
 
 
 @mcp.tool()
@@ -3331,17 +3553,18 @@ async def jwu_todo(session: str = "", refresh: Optional[bool] = None,
                    workspace: Optional[str] = None) -> dict:
     """Доска «что делать» из кеша (без сети): нумерованные пункты по группам.
 
-    Группы: simple — мой PR с конфликтом/красной сборкой без замечаний людей; build — мой PR без
+    При настроенных группах sections задаёт порядок разделов, item.sections — все разделы
+    карточки. Повторный показ имеет тот же ключ, номер и revision. Для взятия укажи ключ один раз.
+    group — действие: prs и tasks — остальные свои PR и задачи; simple — мой PR
+    с конфликтом/красной сборкой без замечаний людей; build — мой PR без
     сборки на последнем коммите и не в очереди CI (там, где CI сборки присылает) — запустить
     сборку/тесты; demo — задачи в статусах Dev at stand / Demo (настройка todo.statuses.demo):
     подготовить и провести демо, с PR и апрувами; fixes — правки
     (needs work, открытые задачи PR, возврат с QA; конфликт и сборка там тоже); todo —
     несделанные задачи на мне (не начата / в работе, без открытого PR); review — чужие PR
     ждут моего ревью. У пункта taken — уже взят (работа, кем, сколько назад).
-    session — НЕ спрашивай у пользователя: пусто — у сессии уже есть (или придумается) имя
-    вроде «Shiny-Gold», оно вернётся в поле session. Передавай, только если пользователь сам
-    попросил назвать сессию иначе. Номера запоминаются за сессией,
-    так что jwu_todo_take(numbers) берёт ровно то, что показано. markdown — готовый вывод:
+    session — необязательная метка внешнего исполнителя только для этого вызова.
+    При взятии передай keys и revisions из этого показа. markdown — готовый вывод:
     показывай его КАК ЕСТЬ — с приоритетом и статусом у каждого пункта и в этом порядке
     (в работе выше не начатого, дальше по приоритету); не переписывай и не сокращай.
     В общем MCP с ID чата имя берётся из запроса, refresh=False по умолчанию. Обновить —
@@ -3378,22 +3601,18 @@ async def _todo(session: str, refresh: Optional[bool], workspace: Optional[str])
             points = todo_mod.refresh_dirty(store, _full_svc(workspace))
         except Exception as exc:  # noqa: BLE001 — нет сети/кредов: доска из кеша, как раньше
             points = {"refreshed": [], "failed": [], "error": str(exc)}
-    board = todo_mod.build(store, store.workspace_id, login, session=session)
+    path, ws_id = local_ops.binding(store)
+    board = todo_mod.build(store, ws_id, login, session=session)
     refreshed = None
-    if refresh or (refresh is None and board.stale):
-        path, ws_id = store.path, store.workspace_id
-
+    if refresh or (refresh is None and board.stale and not board.syncing_since):
         def _refresh() -> dict:   # своё соединение: sqlite не любит чужие потоки
-            own = Store(path, ws_id)
-            try:
+            with local_ops.open_database(path, ws_id) as own:
                 return todo_mod.refresh(own)
-            finally:
-                own.close()
 
         refreshed = await asyncio.to_thread(_refresh)
-        board = todo_mod.build(store, store.workspace_id, login, session=session)
+        board = todo_mod.build(store, ws_id, login, session=session)
     try:
-        disk = jobspace.check_space(store, store.workspace_id, with_docker=False).summary()
+        disk = jobspace.check_space(store, ws_id, with_docker=False).summary()
     except OSError:
         disk = ""
     return _stamp({**board.to_dict(), "disk": disk, "refreshed": refreshed, "points": points,
@@ -3403,51 +3622,37 @@ async def _todo(session: str, refresh: Optional[bool], workspace: Optional[str])
 
 
 @mcp.tool()
-async def jwu_todo_release(session: str, workspace: Optional[str] = None) -> dict:
-    """Освободить работы другой сессии, которая молчит (💤 на доске): они уходят в паузу, а
-    их задачи снова свободны. Только по просьбе пользователя («освободи Brave-Fox»)."""
-    from .core import todo as todo_mod
-
-    store = _store_only(workspace)
-    alive = todo_mod.sessions(store).get(session, {}).get("alive")
-    if alive:
-        raise ValueError(f"Сессия «{session}» жива — её работы не трогаю. Пусть закроет сама.")
-    return _stamp({"released": todo_mod.release(store, session)}, _resolve(workspace))
-
-
-@mcp.tool()
 async def jwu_todo_take(numbers: Optional[list[int]] = None, group: str = "", session: str = "",
                         for_worker: str = "", keys: Optional[list[str]] = None,
-                        workspace: Optional[str] = None) -> dict:
-    """Взять пункты доски в работу этой сессией: по номерам из её последнего jwu_todo или всю группу.
-
-    Заводит работы атомарно (две сессии одно не возьмут): цель в заголовке («Конфликт и
-    красная сборка PR #42», «Правки по ревью PR #43», «Сделать задачу», «Ревью PR #…»),
-    PR привязан, запись «Взято сессией «…»». Уже взятое — в skipped с кем и когда.
-    group: simple | build | fixes | demo | todo | review — свободные пункты группы целиком.
-    Дальше по каждой взятой работе — jwu-continue-job (работа уже есть), по очереди.
-    for_worker — оркестратор берёт пункты для воркера с этим именем (работы помечаются им,
-    имя самой сессии не меняется; номера — по доске, показанной этой сессии).
-    keys — ключи пунктов по тем же номерам, как их видел пользователь (["PROJ-1", "P/r#42"]):
-    передавай всегда, когда берёшь по номерам. Номер теперь значит другое — пункт в skipped
-    с причиной, ничего не берётся вместо него.
+                        workspace: Optional[str] = None, revisions: Optional[list[str]] = None) -> dict:
+    """Взять перечисленные keys с соответствующими revisions из одного показа jwu_todo.
+    Во время общей синхронизации выбранные задачи и связанные PR обновляются отдельно.
+    Номера существуют в сообщении: при неоднозначности уточни ключ. numbers только для подписи.
+    Для группы перечисли показанные свободные строки. В общем MCP group и for_worker запрещены.
+    Сверь taken и skipped. Взятая работа уже создана; пропуск не заменяй ручным стартом.
     """
     from .core import todo as todo_mod
     from .core.service import _read_identity
 
     if group and group not in todo_mod.groups():
         raise ValueError(f"group: {', '.join(todo_mod.groups())}")
+    todo_mod.validate_selection(numbers or [], keys or [], revisions or [], group)
     if _request_session_name() is not None:
         if for_worker.strip():
             raise ValueError("В общем MCP можно брать только для своего чата")
-        if group or not numbers or len(numbers) != len(keys or []) or not all(k.strip() for k in keys):
-            raise ValueError("Передайте пары numbers и keys из снимка своего чата")
+        if group:
+            raise ValueError("Передайте keys и revisions из снимка своего чата")
     store = _store_only(workspace)
     caller = _session_name(store, session)
     session = for_worker.strip() or caller
-    result = todo_mod.take(store, store.workspace_id, _read_identity(store).get("user", ""),
-                           numbers=numbers or [], group=group, session=session, shown_by=caller,
-                           keys=keys or [])
+    path, ws_id = local_ops.binding(store)
+    def take_selected():
+        # A point read during sync must not block the shared MCP event loop.
+        with local_ops.open_database(path, ws_id) as own:
+            return todo_mod.take(own, ws_id, _read_identity(own).get("user", ""),
+                                 numbers=numbers or [], group=group, session=session, shown_by=caller,
+                                 keys=keys or [], revisions=revisions or [])
+    result = await asyncio.to_thread(take_selected)
     return _stamp({**result, "session": session}, _resolve(workspace))
 
 
@@ -3457,8 +3662,8 @@ async def jwu_guides(workspace: Optional[str] = None) -> dict:
     """Список инструкций: свои воркспейса и общие для всех (имя, заголовок, тег)."""
     from .core import guides as g
 
-    store = _store_only(workspace)
-    return _stamp({"guides": [i.brief() for i in g.list_guides(store, store.workspace_id)]}, _resolve(workspace))
+    with _snapshot(workspace) as (store, ws):
+        return _stamp({"guides": [i.brief() for i in g.list_guides(store, ws.id)]}, ws)
 
 
 @mcp.tool()
@@ -3467,9 +3672,9 @@ async def jwu_guide(name: str, workspace: Optional[str] = None) -> dict:
     или когда поднимаешь стенд / ставишь инструмент. Выполняй по шагам, как написано."""
     from .core import guides as g
 
-    store = _store_only(workspace)
     try:
-        return _stamp(g.get_guide(store, store.workspace_id, name).to_dict(), _resolve(workspace))
+        with _snapshot(workspace) as (store, ws):
+            return _stamp(g.get_guide(store, ws.id, name).to_dict(), ws)
     except g.GuideError as exc:
         raise ValueError(str(exc)) from exc
 
@@ -3490,7 +3695,7 @@ async def jwu_guide_save(name: str, title: str, text: str, tag: str = "", scope:
         raise ValueError("scope: workspace | global")
     store = _store_only(workspace)
     try:
-        item = g.save_guide(store, store.workspace_id, g.Guide(name=name, title=title, text=text, tag=tag, scope=scope))
+        item = g.save_guide(store, local_ops.workspace_id(store), g.Guide(name=name, title=title, text=text, tag=tag, scope=scope))
     except g.GuideError as exc:
         raise ValueError(str(exc)) from exc
     return _stamp(item.brief(), _resolve(workspace))
@@ -3498,9 +3703,19 @@ async def jwu_guide_save(name: str, title: str, text: str, tag: str = "", scope:
 
 
 @mcp.tool()
-async def jwu_disk(path: Optional[str] = None, workspace: Optional[str] = None) -> dict:
+async def jwu_workspace_delete_preview(workspace: str) -> dict:
+    """Только состав удаления и препятствия. Запись доступна владельцу отдельно через CLI/TUI."""
+    from .core import workspace_removal
+
+    with local_ops.read_workspace(db_path(), workspace, exact=True) as (store, ws):
+        return workspace_removal.preview(store, ws.id)
+
+
+@mcp.tool()
+async def jwu_disk(path: Optional[str] = None, workspace: Optional[str] = None, details: bool = False) -> dict:
     """Свободное место (папка рабочих копий или path), docker и неубранное у закрытых работ.
 
+    details=True — размеры копий по работам, объём снимков и общих резервных копий без удаления.
     ok=False — места меньше мягкого порога (disk.min_free_gb, 20 ГБ): НЕ создавай копий, не
     поднимай стенд и не собирай образы — сначала скажи пользователю и предложи убрать
     (leftovers, docker «можно освободить»). hard_ok=True — копию можно создать и так, если
@@ -3508,10 +3723,13 @@ async def jwu_disk(path: Optional[str] = None, workspace: Optional[str] = None) 
     ниже жёсткого порога (disk.hard_min_free_gb, 14 ГБ), обхода нет. Docker и агент виснут
     на полном диске.
     """
-    from .core import jobspace
+    from .core import disk_usage, jobspace
 
-    store = _store_only(workspace)
-    return _stamp(jobspace.check_space(store, store.workspace_id, path).to_dict(), _resolve(workspace))
+    with _snapshot(workspace) as (store, ws):
+        result = jobspace.check_space(store, ws.id, path).to_dict()
+        if details:
+            result["usage"] = disk_usage.breakdown(store)
+        return _stamp(result, ws)
 
 @mcp.tool()
 async def jwu_worklog(
@@ -3571,6 +3789,7 @@ async def jwu_worklog_chain(
     tz: Optional[str] = None,
     dry_run: bool = True,
     workspace: Optional[str] = None,
+    reconcile_id: Optional[str] = None,
 ) -> dict:
     """Ворклоги ЦЕПОЧКОЙ: каждый начинается ровно там, где закончился предыдущий.
 
@@ -3580,7 +3799,13 @@ async def jwu_worklog_chain(
     план: по строке «с · по · длительность», итог, `overlaps` (пересечения с уже
     затреканным за день) и `existing_ends_at` (где кончается затреканное). Показать план
     пользователю, и только после «да» — dry_run=False: ВНЕШНЯЯ запись в Jira по
-    порядку, стоп на первой ошибке (`failed`, записанное — в `written`).
+    порядку, стоп на первой ошибке (`failed`, новые записи — в `written`).
+    `checks`: confirmed — уже записано, пропускается; new — к записи. При failed,
+    unknown или existing не повторяй отправку. Сверь в Jira автора, задачу, начало,
+    длительность, комментарий и ID (matches, worklog_id). Отсутствие совпадения
+    не доказывает отказ. После ручной сверки отдельно согласуй новый план остатка.
+    Для одного unknown передай исходный пункт и reconcile_id из Jira. Сначала dry_run=True,
+    после согласия dry_run=False подтвердит только точное совпадение в локальном журнале без POST.
     """
     from datetime import date as _date
 
@@ -3592,9 +3817,11 @@ async def jwu_worklog_chain(
         # план — только чтение: общий бюджет, чтобы медленная Jira не вешала сессию минутами
         if dry_run:
             with http.deadline(WORKLOG_PLAN_BUDGET, "План ворклогов: Jira"):
-                res = svc.worklog_chain(items, start=start, day=day, tz=tz or "", dry_run=True)
+                res = svc.worklog_chain(items, start=start, day=day, tz=tz or "", dry_run=True,
+                                        reconcile_id=reconcile_id)
         else:
-            res = svc.worklog_chain(items, start=start, day=day, tz=tz or "", dry_run=False)
+            res = svc.worklog_chain(items, start=start, day=day, tz=tz or "", dry_run=False,
+                                    reconcile_id=reconcile_id)
     except http.DeadlineExceeded as exc:
         raise ValueError(str(exc)) from exc
     return _stamp(res, _resolve(workspace))
@@ -3607,7 +3834,7 @@ WORKLOG_PLAN_BUDGET = 60   # секунд на все запросы плана 
 async def jwu_auth_refresh(workspace: Optional[str] = None) -> dict:
     """Переподключиться к Jira/Support/Bitbucket свежими кредами и проверить доступ.
 
-    Сервер живёт всю сессию Claude Code и держит соединения открытыми, поэтому креды,
+    MCP-сервер держит соединения открытыми, поэтому креды,
     прочитанные при первом обращении, живут вместе с ним. Протухшую СЕССИЮ Jira клиент
     переустанавливает сам; а вот если пользователь поменял пароль или PAT (`jwu configure`),
     сервер об этом не узнает — соединения нужно пересоздать этим инструментом.
@@ -3618,8 +3845,9 @@ async def jwu_auth_refresh(workspace: Optional[str] = None) -> dict:
     и никаких секретов не показывает.
     """
     ws = _resolve(workspace)
-    for cache in (_full, _builds):
-        svc = cache.pop(ws.id, None)
+    expired = [_full.pop(ws.id, None), _builds.pop(ws.id, None)]
+    expired.extend(_cached_readers.pop(k) for k in list(_cached_readers) if k[:2] == (db_path(), ws.id))
+    for svc in expired:
         if svc is not None:
             try:
                 svc.close()
@@ -3653,6 +3881,21 @@ async def jwu_worklogs(
     return svc.my_worklogs_on(targets, on)
 
 
+@mcp.tool(annotations=_REMOTE_READ)
+async def jwu_comment_preview(workspace: str, key: str, text: str) -> dict:
+    """Показать комментарий Jira/Support и аудиторию без отправки."""
+    svc = _require_jira(_pr_issue_preview_service(workspace))
+    return _issue_comment_preview(key, text, svc.key_is_client_facing(key))
+
+
+def _issue_comment_preview(key, text, to_client):
+    return {"ok": False, "dry_run": True, "key": key, "text": text,
+            "client_facing": to_client,
+            "hint": ("Задача Support: текст увидит клиент — показать его пользователю "
+                     "дословно и получить согласие на отправку КЛИЕНТУ"
+                     if to_client else "Показать текст пользователю и получить подтверждение")}
+
+
 @mcp.tool()
 async def jwu_comment(
     key: str,
@@ -3675,12 +3918,7 @@ async def jwu_comment(
     svc = _require_jira(_full_svc(workspace))
     to_client = svc.key_is_client_facing(key)
     if dry_run:
-        return {"ok": False, "dry_run": True, "key": key, "text": text,
-                "client_facing": to_client,
-                "hint": ("Задача Support: текст увидит клиент — показать его пользователю "
-                         "дословно и получить согласие на отправку КЛИЕНТУ"
-                         if to_client else
-                         "Показать текст пользователю и получить подтверждение")}
+        return _issue_comment_preview(key, text, to_client)
     result = svc.add_comment(key, text, client_facing=client_facing)
     return {"ok": True, "key": key, "id": result.get("id", ""), "client_facing": to_client}
 
@@ -3702,10 +3940,10 @@ async def jwu_branches(key: Optional[str] = None, all_branches: bool = False,
     """
     from .core import branches as br
 
-    store = _store_only(workspace)
-    items = br.collect(br.workspace_roots(store), key=key, all_branches=all_branches)
-    items = items[: max(1, int(limit))]
-    status = store.status_notes([b.branch for b in items])
+    with _snapshot(workspace) as (store, _):
+        items = br.collect(br.workspace_roots(store), key=key, all_branches=all_branches)
+        items = items[: max(1, int(limit))]
+        status = local_ops.status_notes(store, [b.branch for b in items])
     return [{**b.as_dict(), "note": status.get(b.branch, ""), "summary": br.summary_line(b)}
             for b in items]
 
@@ -3736,7 +3974,7 @@ async def jwu_task_branches(
 
 
 @mcp.tool()
-async def jwu_issue_create_meta(project: str, workspace: Optional[str] = None) -> dict:
+async def jwu_issue_create_meta(project: str, workspace: Optional[str] = None, issuetype: str = "") -> dict:
     """Что можно создать в проекте: типы задач и обязательные поля (createmeta). Без записи.
 
     Читающий инструмент: показывает, какие типы задач доступны в проекте и какие поля
@@ -3745,22 +3983,39 @@ async def jwu_issue_create_meta(project: str, workspace: Optional[str] = None) -
     на создание в нём.
     """
     svc = _require_jira(_full_svc(workspace))
-    meta = svc.tasks_client.create_meta(project) if svc.tasks_client else {}
+    meta = svc.issue_create_meta(project, issuetype)
     return {
         "project": meta.get("key", "") or project,
         "issue_types": [
             {
                 "name": t.get("name", ""),
                 "subtask": bool(t.get("subtask")),
+                "complete": "summary" in (t.get("fields") or {}),
+                "custom_fields": {fid: {k: f.get(k) for k in ("name", "schema", "required", "allowedValues")}
+                                  for fid, f in (t.get("fields") or {}).items() if fid.startswith("customfield_")},
                 "required": [
                     f.get("name", fid)
                     for fid, f in (t.get("fields") or {}).items()
                     if f.get("required") and fid not in ("project", "issuetype", "reporter")
                 ],
             }
-            for t in (meta.get("issuetypes") or [])
+            for t in (meta.get("issuetypes") or []) if not issuetype or t["name"].casefold() == issuetype.casefold()
         ],
     }
+
+
+@mcp.tool(annotations=_REMOTE_READ)
+async def jwu_issue_create_preview(
+    workspace: str, project: str, summary: str, description: Optional[str] = None, issuetype: str = "Task",
+    priority: Optional[str] = None, assignee: Optional[str] = None, labels: Optional[list[str]] = None,
+    components: Optional[list[str]] = None, fix_versions: Optional[list[str]] = None, parent: Optional[str] = None,
+    from_job: Optional[int] = None, custom_fields: Optional[dict[str, str]] = None,
+) -> dict:
+    """Проверить поля задачи Jira/Support, получить check.plan_id без создания."""
+    return _require_jira(_pr_issue_preview_service(workspace)).create_issue(
+        project, summary, description=description, issuetype=issuetype, priority=priority,
+        assignee=assignee, labels=labels, components=components, fix_versions=fix_versions,
+        parent=parent, from_job=from_job, custom_fields=custom_fields, dry_run=True)
 
 
 @mcp.tool()
@@ -3778,6 +4033,8 @@ async def jwu_issue_create(
     from_job: Optional[int] = None,
     dry_run: bool = True,
     workspace: Optional[str] = None,
+    custom_fields: Optional[dict[str, str]] = None,
+    expected_plan: str = "",
 ) -> dict:
     """ВНЕШНЯЯ ЗАПИСЬ: создать задачу в Jira/Support. Только по явному подтверждению.
 
@@ -3785,7 +4042,8 @@ async def jwu_issue_create(
     обязателен: сначала dry_run=True (по умолчанию) — вернётся итоговый payload и
     результат проверки по createmeta, ничего не отправляя; ПОКАЗАТЬ этот текст
     пользователю целиком, дождаться явного «да» и только потом повторить вызов с
-    dry_run=False. Без подтверждения пользователя dry_run=False НЕ вызывать.
+    dry_run=False, expected_plan=check.plan_id. Без подтверждения пользователя dry_run=False НЕ вызывать.
+    custom_fields: ID customfield_N → логин, ключ задачи, значение опции или текст.
 
     Поля Jira Server: description — обычный wiki-текст (не ADF), assignee и другие
     пользователи задаются логином, issuetype/priority/components/fixVersions — именами.
@@ -3805,6 +4063,7 @@ async def jwu_issue_create(
         description=description, issuetype=issuetype, priority=priority,
         assignee=assignee, labels=labels, components=components,
         fix_versions=fix_versions, parent=parent, from_job=from_job, dry_run=dry_run,
+        custom_fields=custom_fields, expected_plan=expected_plan,
     )
 
 
@@ -3856,33 +4115,42 @@ async def jwu_issue_transition(
     return {"ok": True, **svc.transition(key, target)}
 
 
+@mcp.tool(annotations=_REMOTE_READ)
+async def jwu_issue_attach_preview(workspace: str, key: str, paths: list[str]) -> dict:
+    """Показать размеры, SHA-256 и аудиторию вложений Jira/Support без загрузки. Сохрани plan_id."""
+    return _issue_attach_preview(_require_jira(_pr_issue_preview_service(workspace)), key, paths)
+
+
+def _issue_attach_preview(svc, key, paths):
+    from .core.attachment_snapshot import capture
+
+    plan, _, _ = capture(svc, key, paths)
+    return {"ok": False, "dry_run": True, **plan,
+            "hint": "Показать список пользователю и получить подтверждение"}
+
+
 @mcp.tool()
 async def jwu_issue_attach(
     key: str,
     paths: list[str],
     dry_run: bool = True,
     workspace: Optional[str] = None,
+    expected_plan: str = "",
 ) -> dict:
     """ВНЕШНЯЯ ЗАПИСЬ: приложить файлы к задаче. Только по явному подтверждению.
 
     Вложение видно всем, у кого есть доступ к задаче (в Support — клиенту), и удалить его
     через jwu нельзя. Сначала dry_run=True (по умолчанию) — вернётся список файлов с
-    размерами; показать его пользователю, дождаться «да», потом dry_run=False.
+    размерами и SHA-256; показать его пользователю, дождаться «да», потом dry_run=False
+    и expected_plan=plan_id из превью.
 
     ВАЖНО: har-файлы, логи и выгрузки часто содержат токены, куки и персональные данные.
     Прежде чем прикладывать — скажи пользователю, что именно уедет в задачу.
     """
     svc = _require_jira(_full_svc(workspace))
     if dry_run:
-        files = []
-        for name in paths:
-            path = Path(name).expanduser()
-            files.append({"path": str(path), "exists": path.is_file(),
-                          "size": path.stat().st_size if path.is_file() else 0})
-        return {"ok": False, "dry_run": True, "key": key, "files": files,
-                "client_facing": svc.key_is_client_facing(key),
-                "hint": "Показать список пользователю и получить подтверждение"}
-    return {"ok": True, "key": key, "attachments": svc.add_attachment(key, paths)}
+        return _issue_attach_preview(svc, key, paths)
+    return {"ok": True, "key": key, "attachments": svc.add_attachment(key, paths, expected_plan=expected_plan)}
 
 
 @mcp.tool()
@@ -3918,14 +4186,20 @@ async def jwu_addons() -> dict:
 
 @mcp.tool()
 async def jwu_resolve_workspace(directory: str) -> dict:
-    """Определить воркспейс по абсолютному каталогу клиента, без активного воркспейса по умолчанию."""
+    """Определить workspace по пути клиента. chat_target доступен только при доверенной
+    настройке клиента и сервера. Перед передачей клиент сверяет права, чат и компонент.
+    Назначение не даёт полномочий. Не пересылай при неопределённом результате доставки."""
+    with local_ops.read_database(db_path()) as store:
+        return _resolve_directory(store, directory)
+
+
+def _resolve_directory(store, directory):
     from .core import gitops
 
     path = Path(directory).expanduser()
     if not path.is_absolute() or not path.is_dir():
         return {"source": "invalid_directory"}
     path = path.resolve()
-    store = _registry()
     try:
         copy = gitops.registered_component(store, path)
         if copy:
@@ -3933,7 +4207,7 @@ async def jwu_resolve_workspace(directory: str) -> dict:
             hit = ws_mod.workspace_for_path(store, repo, strict=True)
             if not hit or hit[0].id != owner:
                 return {"source": "ambiguous"}
-            direct = [r for r in store.all_workspace_paths() if path.is_relative_to(r.path)]
+            direct = [r for r in local_ops.all_paths(store) if path.is_relative_to(r.path)]
             if direct and max(direct, key=lambda r: len(Path(r.path).parts)).workspace_id != owner:
                 return {"source": "ambiguous"}
         else:
@@ -3943,7 +4217,7 @@ async def jwu_resolve_workspace(directory: str) -> dict:
     if not hit or hit[0].archived:
         return {"source": "unbound"}
     ws, root = hit
-    binding = next((row for row in store.workspace_paths(ws.id) if row.path == root), None)
+    binding = next((row for row in local_ops.paths(store, ws.id) if row.path == root), None)
     result = {"source": "cwd", "directory": str(path), "matched_path": root,
               "workspace": ws.slug, "provider": ws.provider,
               "tags": binding.tags if binding else [], "version": _version()}
@@ -3952,30 +4226,50 @@ async def jwu_resolve_workspace(directory: str) -> dict:
     elif binding:
         repo_root = gitinfo.find_repo_root(path)
         result["component_path"] = str(repo_root) if repo_root and repo_root.is_relative_to(root) else root
+    if "component_path" in result:
+        from .core.chat_targets import trusted_target
+        target = trusted_target(store, result["component_path"])
+        if target:
+            result["chat_target"] = target
     return result
 
 
 @mcp.tool()
 async def jwu_project_rules(workspace: Optional[str] = None, tag: str = "", offset: int = 0,
-                            tags: Optional[list[str]] = None, global_only: bool = False) -> dict:
+                            tags: Optional[list[str]] = None, global_only: bool = False,
+                            component_path: Optional[str] = None) -> dict:
     """Правила установки, воркспейса и подтверждённых tag или tags; дочитай next_offset.
 
     До определения воркспейса передай global_only=True без workspace и тегов.
+    Для просмотра назначения укажи точный component_path из jwu_resolve_workspace.
     """
     if offset < 0:
         raise ValueError("offset должен быть неотрицательным")
-    if (tag and tags is not None) or (global_only and (tag or tags)):
+    target = None
+    if (tag and tags is not None) or (global_only and (tag or tags or component_path is not None)):
         raise ValueError("Укажите tag или tags; для правил установки теги не нужны")
     if not global_only and not workspace:
         raise ValueError("Укажите воркспейс или global_only=True")
-    store = _rule_store(workspace, global_only)
-    rules = store.list_rules(tag=tag if tags is None else tags, include_global=True,
-                             global_only=global_only)
+    if global_only:
+        if workspace is not None:
+            raise ValueError("У правила установки не указывайте workspace")
+        with local_ops.read_database(db_path()) as store:
+            rules = local_ops.rules(store, global_only=True)
+    else:
+        with _snapshot(workspace) as (store, _):
+            if component_path is not None:
+                resolved = _resolve_directory(store, component_path)
+                if resolved.get("workspace") != workspace or resolved.get("component_path") != component_path:
+                    raise ValueError("Проверьте исходный компонент и workspace")
+                target = resolved.get("chat_target")
+            rules = local_ops.rules(store, tag=tag if tags is None else tags, include_global=True)
     rows = sorted(rules, key=lambda r: (r.scope != "global", r.id))[offset:offset + 21]
     result = {"workspace": workspace, "tag": tag, "rules": [r.model_dump() for r in rows[:20]],
               "next_offset": offset + 20 if len(rows) > 20 else None}
     if tags is not None:
         result["tags"] = tags
+    if target:
+        result["chat_target"] = target
     return result
 
 
@@ -4010,9 +4304,11 @@ async def jwu_job_handoff_preview(workspace: str, job_id: int, offline: bool = F
 
 
 @mcp.tool()
-async def jwu_job_reconcile_preview(workspace: str, job_id: int, resource_ids: list[int]) -> dict:
-    """Превью сверки ресурсов работы без записи."""
-    return await jwu_job_reconcile(job_id=job_id, resource_ids=resource_ids, workspace=workspace, dry_run=True)
+async def jwu_job_reconcile_preview(workspace: str, job_id: int, resource_ids: list[int],
+                                    lifecycle_token: str = "") -> dict:
+    """Превью без записи. Передайте исходный lifecycle_token для проверки полномочий."""
+    return await jwu_job_reconcile(job_id=job_id, resource_ids=resource_ids, workspace=workspace,
+                                   lifecycle_token=lifecycle_token, dry_run=True)
 
 
 @mcp.tool()
@@ -4026,15 +4322,13 @@ async def jwu_voice_profile_read(workspace: str) -> dict:
     """Прочитать существующий профиль без создания файла."""
     from .core import voice
 
-    store = _store_only(workspace)
-    slug = _resolve(workspace).slug
-    path = voice.profile_path(slug)
-    if path.is_symlink() or path.parent.is_symlink():
-        raise ValueError("Путь профиля не должен быть символической ссылкой")
-    exists = path.is_file()
-    return {"exists": exists, "profile_md": path.read_text(encoding="utf-8") if exists else "",
-            "profile_path": str(path), "corpus": voice.corpus_stats(slug),
-            "agent": store.workspace_settings(store.workspace_id).get(voice.AGENT_SETTING) or voice.DEFAULT_AGENT}
+    with local_ops.read_workspace(db_path(), workspace, exact=True) as (store, ws):
+        path = voice.profile_path(ws.slug)
+        text = voice.read_profile(ws.slug)
+        exists = path.is_file()
+        return {"exists": exists, "profile_md": text if exists else "",
+                "profile_path": str(path), "corpus": voice.corpus_stats(ws.slug),
+                "agent": voice.agent_name(store, ws.id)}
 
 
 @mcp.tool()
@@ -4043,12 +4337,29 @@ async def jwu_pr_review_history_cached(workspace: str, project: str, repo: str, 
     """История только из локального кеша, без импорта, обновления связей и сети."""
     from .core import reviewhist
 
-    store = _store_only(workspace)
-    if not project.strip() or not repo.strip() or pr_id <= 0:
+    if not workspace.strip() or not project.strip() or not repo.strip() or pr_id <= 0:
         raise ValueError("Нужен точный PR")
-    result = reviewhist.history(store, reviewhist.PRRef(pr_id, project, repo),
-                               max_chars=max_chars, ensure=False)
-    return {**result, "cached": True, "project": project, "repo": repo, "pr_id": pr_id}
+    return reviewhist.cached_history(db_path(), workspace, project, repo, pr_id, max_chars, exact=True)
+
+
+@mcp.tool()
+async def jwu_cleanup_instructions() -> dict:
+    """Общая памятка очистки всех workspace. Только в назначенном чате OpenCode."""
+    from .core import cleanup_instructions
+
+    with local_ops.read_database(db_path()) as store:
+        cleanup_instructions.require_chat(store, _request_session_name())
+        return {"instructions": cleanup_instructions.read(store)}
+
+
+@mcp.tool()
+async def jwu_cleanup_instructions_set(instructions: str, previous: str) -> dict:
+    """По просьбе пользователя замени общую памятку очистки в назначенном чате OpenCode.
+    previous — полный текст из jwu_cleanup_instructions. Права на удаление не меняются.
+    """
+    from .core import cleanup_instructions
+
+    return cleanup_instructions.update(_registry(), instructions, previous, caller=_request_session_name())
 
 
 @mcp.tool()
@@ -4063,8 +4374,20 @@ async def jwu_board_identity() -> dict:
 def _load_addon_mcp() -> None:
     from .core import addons
 
-    for addon in addons.active():
+    for addon in addons.registration_order():
+        if not addon.has("register_mcp"):
+            continue
+        if addon.name == addons.CLAUDE_WORKERS:
+            # Keep the same wrapped callables for jwu_query and direct Python callers.
+            for fn in addon.module.register_mcp(mcp, snapshot=_snapshot, write=lambda ws: _job_write_store(ws)):
+                globals()[fn.__name__] = fn
+            continue
+        before = {t.name for t in mcp._tool_manager.list_tools()}
         addon.call("register_mcp", mcp)
+        if not addon.active:
+            for tool in mcp._tool_manager.list_tools():
+                if tool.name not in before:
+                    mcp.remove_tool(tool.name)
 
 
 _load_addon_mcp()

@@ -88,6 +88,23 @@ def test_legacy_db_migrates_into_work_workspace(tmp_path):
         store.close()
 
 
+def test_job_resources_schema_matches_after_legacy_upgrade(tmp_path):
+    def resource_schema(path):
+        store = Store(path)
+        try:
+            return dict(store.conn.execute(
+                "SELECT name, sql FROM sqlite_master WHERE tbl_name = 'job_resources'"
+            ))
+        finally:
+            store.close()
+
+    legacy = tmp_path / "legacy.db"
+    _make_legacy_db(legacy)
+    fresh = resource_schema(tmp_path / "fresh.db")
+    assert {"job_resources", "idx_job_resources_job"} <= fresh.keys()
+    assert resource_schema(legacy) == fresh
+
+
 def test_migration_is_idempotent_and_does_not_duplicate_workspace(tmp_path):
     db = tmp_path / "state.db"
     _make_legacy_db(db)
@@ -229,7 +246,10 @@ def test_delete_workspace_removes_its_data_only(two_workspaces):
     job = store.create_job("", "домашняя")
     store.add_job_record(job.id, "запись")
 
-    store.delete_workspace(home_id)
+    from jwu.core.workspace_removal import preview
+    assert preview(store, home_id)["blocked"]
+    store.set_job_status(job.id, "cancelled", lifecycle_token=job.lifecycle_token)
+    store.delete_workspace(home_id, user_approved=True, preview_token=preview(store, home_id)["preview_token"])
     store.use_workspace(work_id)
     assert [j.title for j in store.list_jobs()] == ["рабочая"]
     assert store.conn.execute("SELECT COUNT(*) FROM job_records").fetchone()[0] == 0

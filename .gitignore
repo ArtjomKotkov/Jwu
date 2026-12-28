@@ -21,9 +21,26 @@ htmlcov/
 *.sqlite
 *.sqlite3
 config.toml
-/.openclaw/tmp/
+/.*/tmp/
 /memory/
 .env
+.env.*
+!.env.example
+*.sqlite3-*
+*.sqlite-*
+*.db.*
+*.jsonl
+*.key
+*.pem
+*.p12
+*.har
+/.openclaw/
+/.hermes/
+/.claude/
+/.opencode/
+/media/inbound/
+/opencode.json
+/opencode.jsonc
 
 # IDE / ОС
 .idea/

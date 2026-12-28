@@ -1,6 +1,7 @@
 """Single-file scratch reports allocated by Jwu, never adopted from a caller's path."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -26,8 +27,13 @@ _EVIDENCE_KINDS = {"test-pass", "test-fail", "review", "decision", "summary", "w
 
 def _owner(store, job_id: int, session: str):
     from .jobcleanup import _job, _owner as cleanup_owner
+    from .job_access import require_write
 
     job = _job(store, job_id)
+    try:
+        require_write(store, job_id)
+    except ValueError as exc:
+        raise Keep(str(exc)) from exc
     claim = cleanup_owner(job, session)
     if job.status != "active" or claim is None:
         raise Keep("Нужен подтверждённый владелец активной работы")
@@ -157,6 +163,7 @@ def start(store, job_id: int, session: str, purpose: str) -> dict:
         try:
             info = path.lstat()
             meta = {"relation": "owned", "purpose": purpose, "claim": claim,
+                    "generation": hashlib.sha256(job.lifecycle_token.encode()).hexdigest(),
                     "directory": _inode(info), "allocated_directory": _stamp(info),
                     "file": _inode(os.fstat(fd))}
         finally:
@@ -168,7 +175,12 @@ def start(store, job_id: int, session: str, purpose: str) -> dict:
 def ready(store, job_id: int, session: str, resource_id: int, ids: list[int]) -> dict:
     job, claim = _owner(store, job_id, session)
     res = next((r for r in store.job_resources(job_id) if r["id"] == resource_id and r["kind"] == "report"), None)
-    if res is None or res["meta"].get("claim") != claim:
+    generation = hashlib.sha256(job.lifecycle_token.encode()).hexdigest()
+    if (res is None or res["meta"].get("claim") != claim
+            or res["meta"].get("generation", generation) != generation
+            or ("generation" not in res["meta"] and store.conn.execute(
+                "SELECT 1 FROM jobs WHERE id=? AND previous_lifecycle_token!=''", (job.uid,)
+            ).fetchone())):
         raise Keep("Нужен временный отчёт, выделенный этому владельцу работы")
     check_evidence(job, res, ids)
     state = _read_state(job, res, check_idle=True)
@@ -211,7 +223,13 @@ def check_ready(store, job, res: dict, ids: list[int]) -> None:
 
 def snapshot(store, job, res: dict, claim: int) -> dict:
     sealed = res["meta"].get("ready")
-    if res["meta"].get("claim") != claim or not sealed:
+    # Cleanup already authenticated the current executor. A sealed report can
+    # outlive its author; validate its original claim within this job only.
+    original = res["meta"].get("claim")
+    if (not claim or not sealed or type(original) is not int or
+            (original != -job.uid and not any(
+                r.id == original and r.kind == "note" and re.fullmatch(r"Взято сессией\s*«[^»]+»(?::[^\n]*)?", r.text)
+                for r in job.records))):
         raise Keep("отчёт ещё используется или владелец не зафиксировал готовность и записи журнала")
     check_ready(store, job, res, sealed["records"])
     state = _read_state(job, res, check_idle=True)
