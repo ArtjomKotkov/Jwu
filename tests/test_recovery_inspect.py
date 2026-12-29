@@ -48,9 +48,12 @@ def test_fetch_head_is_bound_without_exposing_its_contents(copy):
     root, repo, store, job = copy
     admin = repo / ".git/worktrees" / root.name
     first = inspect.checkout_snapshot(store, job)
+    tree = store.job_worktree(job.id)
+    previous = inspect.require_clean_tree(tree)
     (admin / "FETCH_HEAD").write_text("private-origin\n")
     observed = inspect.checkout_snapshot(store, job)
     assert observed["state"] == "verified" and observed["digest"] != first["digest"]
+    assert inspect.require_clean_tree(tree) != previous
     assert "private-origin" not in str(observed)
 
 

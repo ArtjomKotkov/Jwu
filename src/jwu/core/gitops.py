@@ -1687,7 +1687,9 @@ def worktree_remove(store: "Store", path: str, *, delete_branch: bool = True, us
     if job_id is not None or resource_id is not None or preview_token:
         if type(job_id) is not int or job_id < 1 or type(resource_id) is not int or resource_id < 1:
             raise GitOpError("Для удаления копии работы укажите её точные job_id, resource_id и абсолютный path")
-        return _remove_job_worktree(store, path, job_id, resource_id, preview_token, user_approved, runner, notify, check_paths)
+        with ExitStack() as locks:
+            return _remove_job_worktree(store, path, job_id, resource_id, preview_token, user_approved,
+                                        runner, notify, check_paths, locks)
     target = Path(path).expanduser().absolute()
     try:
         real_target = target.resolve()
@@ -1967,7 +1969,7 @@ def _check_idle(identity: linked_worktree.Identity, *, retired_host="") -> None:
 
 
 def _remove_job_worktree(store: "Store", path: str, job_id: int, resource_id: int, preview_token: str,
-                         user_approved: bool, runner: Runner, notify: Optional[Notify], check_paths=None) -> dict:
+                         user_approved: bool, runner: Runner, notify: Optional[Notify], check_paths, locks) -> dict:
     from . import jobspace
 
     try:
@@ -1999,7 +2001,13 @@ def _remove_job_worktree(store: "Store", path: str, job_id: int, resource_id: in
         if (ctx.root, ctx.branch, ctx.head) != (path, identity.branch, identity.head):
             raise GitOpError("Рабочая копия изменилась — нужно новое превью")
         ctx.job_id, ctx.where = job_id, "job"
-        def verify_idle():
+        def verify_idle(*, hold_ports=None):
+            if target.previous_stand:
+                from . import jobremoval
+                try:
+                    jobremoval.check_previous_stand(target.previous_stand, hold_ports)
+                except jobremoval.Keep as exc:
+                    raise GitOpError(str(exc)) from exc
             if job.status == "done":
                 from . import compose_purge, jobcleanup
                 for res in store.job_resources(job_id, include_removed=True):
@@ -2012,7 +2020,7 @@ def _remove_job_worktree(store: "Store", path: str, job_id: int, resource_id: in
                             raise GitOpError(str(exc)) from exc
             _check_idle(identity)
         digest, losses, admin_paths, needs_force = _job_removal_snapshot(ctx, identity, closed=job.status == "done")
-        verify_idle()
+        verify_idle(hold_ports=locks)
         policy = gp.decide(ctx.policy, "worktree", remote=ctx.remote, branch=ctx.branch, where=ctx.where,
                            server=ctx.server)
         token = hashlib.sha256(json.dumps(["job-worktree-remove-v3", asdict(target), digest,

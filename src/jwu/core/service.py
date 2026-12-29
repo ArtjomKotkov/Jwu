@@ -2791,13 +2791,18 @@ class Service:
         """
         refreshed: list[str] = []
         failed: list[dict] = []
-        known = {(pr.project, pr.repository, pr.id): pr for pr in self.store.latest_prs()}
+        known = {}
+        if any(e.get("kind") == "branch" for e in items):
+            known = {(pr.project, pr.repository, pr.id): pr for view in ("mine", "review")
+                     for pr in self.store.latest_prs(view)}
         run_id = self.store.start_sync_run(["point"])
         count = 0
 
         def one_pr(ref: tuple) -> None:
             nonlocal count
-            pr = self._require_prs().pr(ref[0], ref[1], ref[2])
+            pr = self._require_prs().pr(*ref, with_merge=False)
+            if (pr.project, pr.repository, pr.id) != ref:
+                raise ValueError("Ответ относится к другому PR")
             if pr.project and pr.repository:
                 self._fill_merge_status(pr)
                 self._fill_builds(pr)
@@ -2817,12 +2822,15 @@ class Service:
                 elif entry.get("kind") == "branch":
                     slug = (entry.get("remote") or "").casefold()
                     refs = [ref for ref, pr in known.items()
-                            if f"{ref[0]}/{ref[1]}".casefold() == slug and pr.source_branch == entry.get("branch")
+                            if f"{ref[0]}/{ref[1]}".casefold() == slug
+                            and entry.get("branch") in (pr.source_branch, pr.target_branch)
                             and (not pr.state or pr.state.upper() == "OPEN")]
                     for ref in refs:
                         one_pr(ref)
                 elif entry.get("kind") == "issue" and self.tasks_client is not None:
                     issue = self.issue(entry["key"])
+                    if issue.key != entry["key"]:
+                        raise ValueError("Ответ относится к другой задаче")
                     self.store.save_issue_snapshot(run_id, issue, self.store.latest_views(key=entry["key"]))
                     refreshed.append(issue.key)
                     count += 1

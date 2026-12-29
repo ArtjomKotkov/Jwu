@@ -284,7 +284,7 @@ def _path_dependency(res, row) -> str:
     return ""
 
 
-def check_dependencies(store, job, res: dict) -> None:
+def check_dependencies(store, job, res: dict, *, previous_stand=None) -> None:
     """Also runs under the registry writer lock; never probe Docker here."""
     from ..builtin.claude_workers import pending_launch
 
@@ -296,12 +296,21 @@ def check_dependencies(store, job, res: dict) -> None:
         raise Keep("не подтверждена история владельцев копии")
     for uid in previous:
         number = store.job_num(uid)
+        inherited = False
         if number is not None:
             prior = store.get_job(number)
             if not prior or prior.uid != uid:
                 raise Keep("не подтверждён workspace прежнего владельца копии")
             if pending_launch(store, prior, ""):
                 raise Keep("у прежнего владельца копии есть регистрация воркера")
+            if previous_stand is not None and job.status == prior.status == "done":
+                inherited = any(
+                    old["kind"] == "worktree" and old["removed_at"] and old["ref"] == res["ref"]
+                    and old["meta"].get("relation") == "owned"
+                    and all(old["meta"].get(k) and old["meta"][k] == res["meta"].get(k)
+                            for k in ("repo", "branch", "git_admin"))
+                    for old in store.job_resources(number, include_removed=True)
+                )
         if store.conn.execute("SELECT 1 FROM job_worktree_reservations WHERE job_id=?", (uid,)).fetchone():
             raise Keep("у прежнего владельца копии есть незавершённая резервация")
         for row in store.conn.execute(
@@ -311,7 +320,17 @@ def check_dependencies(store, job, res: dict) -> None:
             if (number is not None and row["workspace_id"] == store.workspace_id
                     and row["kind"] == "report" and not _path_dependency(res, row)):
                 continue
-            raise Keep(f"у прежнего владельца копии остался ресурс {row['kind']} #{row['id']}")
+            if (inherited and row["workspace_id"] == store.workspace_id
+                    and row["kind"] in ("port", "container", "network")):
+                meta = json.loads(row["meta"])
+                if isinstance(meta, dict) and meta.get("relation") == "owned":
+                    if store.conn.execute("SELECT 1 FROM job_cleanup_reservations WHERE resource_id=?",
+                                          (row["id"],)).fetchone():
+                        raise Keep("идёт уборка прежнего стенда")
+                    previous_stand.append(dict(row, meta=meta))
+                    continue
+            owner = f" (работа №{number})" if number is not None else ""
+            raise Keep(f"у прежнего владельца копии{owner} остался ресурс {row['kind']} #{row['id']}")
     if store.conn.execute("SELECT 1 FROM job_worktree_reservations WHERE job_id=?", (job.uid,)).fetchone():
         raise Keep("у работы есть незавершённая резервация рабочей копии")
     blockers = []
@@ -336,6 +355,54 @@ def check_dependencies(store, job, res: dict) -> None:
         blockers.append(f"{kind} #{row['id']}: {reason}")
     if blockers:
         raise Keep("у работы есть ресурсы с неподтверждёнными связями с копией: " + "; ".join(blockers))
+
+
+def check_previous_stand(rows, hold_ports):
+    """Prove independence outside the writer lock. Never retire the previous job's resources."""
+    from . import jobcleanup
+
+    docker = jobcleanup._Docker(jobcleanup._run)
+    ports = set()
+    objects = {"container": set(), "network": set()}
+    for row in rows:
+        if row["kind"] == "port":
+            if not re.fullmatch(r"[1-9][0-9]{0,4}", row["ref"]) or int(row["ref"]) > 65535:
+                raise Keep("не подтверждён порт прежнего стенда")
+            ports.add(row["ref"])
+            continue
+        meta = row["meta"]
+        host = meta.get("docker")
+        if not isinstance(host, list) or len(host) != 3 or host[:2] != [docker.endpoint, docker.daemon]:
+            raise Keep("не подтверждён Docker-хост прежнего стенда")
+        kind = row["kind"]
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", row["ref"]):
+            raise Keep("не подтверждено имя ресурса прежнего стенда")
+        objects[kind].add(row["ref"])
+        if kind + "_id" in meta:
+            stable = meta[kind + "_id"]
+            if not isinstance(stable, str) or not jobcleanup._FULL_ID.fullmatch(stable):
+                raise Keep("не подтверждён ID ресурса прежнего стенда")
+            objects[kind].add(stable)
+    for kind, refs in objects.items():
+        if not refs:
+            continue
+        args = ["--all"] if kind == "container" else []
+        template = "{{.ID}} {{.Names}}" if kind == "container" else "{{.ID}} {{.Name}}"
+        raw = jobcleanup._read(jobcleanup._run, docker.cmd(kind, "ls", *args, "--no-trunc", "--format", template),
+                               "не удалось проверить прежний стенд")
+        for line in raw.splitlines():
+            parts = line.split()
+            if len(parts) != 2 or not jobcleanup._FULL_ID.fullmatch(parts[0]):
+                raise Keep("неполный список ресурсов Docker")
+            identity, names = parts
+            if refs.intersection(names.split(",")) or any(identity.startswith(ref) for ref in refs):
+                raise Keep("объект прежнего стенда ещё существует")
+    if ports.intersection(map(str, docker.bound_ports())):
+        raise Keep("порт прежнего стенда занят Docker")
+    if hold_ports is not None:
+        for port in sorted(ports):
+            hold_ports.enter_context(jobcleanup._hold_free_port(port))
+    docker.check_daemon()
 
 
 def check_registry(store, res: dict) -> None:

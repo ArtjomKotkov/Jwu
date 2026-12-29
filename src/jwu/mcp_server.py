@@ -3481,6 +3481,10 @@ async def jwu_closed_cleanup_step(job_id: int, workspace: str, lifecycle_token: 
     caller = _executor_session()
     if not caller or not lifecycle_token:
         raise ValueError("Нужен закрывший чат и версия закрытой работы")
+    closing_id = _request_session_fields().get("ai.opencode/sessionID")
+    def check_paths(paths):
+        check_sessions(caller, paths, closing_id=closing_id)
+
     def run():
         with local_ops.scoped_workspace(db_path(), workspace, write=True, exact=True) as (store, ws):
             if action == "follow":
@@ -3489,12 +3493,12 @@ async def jwu_closed_cleanup_step(job_id: int, workspace: str, lifecycle_token: 
                     raise ValueError("Для follow используйте только order")
                 return _stamp(cleanup_recovery.follow(
                     store, job_id, caller, order, expected_scope, dry_run=dry_run, preview_token=preview_token,
-                    check_paths=lambda paths: check_sessions(caller, paths)), ws)
+                    check_paths=check_paths), ws)
             if order is not None or expected_scope:
                 raise ValueError("План помощника требует action=follow")
             result = closed_cleanup.cleanup(store, job_id, caller, action=action, resource_id=resource_id,
                                             dry_run=dry_run, preview_token=preview_token,
-                                            check_paths=lambda paths: check_sessions(caller, paths))
+                                            check_paths=check_paths)
             return _stamp(result, ws)
     return await asyncio.to_thread(run)
 
@@ -3542,15 +3546,19 @@ async def jwu_job_ports(job_id: int, names: list[str], workspace: Optional[str] 
     return _stamp({"ports": ports, "docker": jobspace.docker_names(job)}, _resolve(workspace))
 
 
+def _request_session_fields() -> dict:
+    try:
+        meta = mcp.get_context().request_context.meta
+    except (ValueError, LookupError):
+        return {}
+    return meta.model_dump() if meta is not None else {}
+
+
 def _request_session_name() -> str | None:
     """Имя из метаданных запроса общего MCP. ID должен подставлять харнесс."""
     from .core.job_access import session_key
 
-    try:
-        meta = mcp.get_context().request_context.meta
-    except (ValueError, LookupError):
-        return None
-    fields = meta.model_dump() if meta is not None else {}
+    fields = _request_session_fields()
     for key, client in (("ai.opencode/sessionID", "opencode"), ("jwu/sessionID", "mcp")):
         if key not in fields:
             continue
@@ -3653,7 +3661,8 @@ async def jwu_todo_take(numbers: Optional[list[int]] = None, group: str = "", se
                         for_worker: str = "", keys: Optional[list[str]] = None,
                         workspace: Optional[str] = None, revisions: Optional[list[str]] = None) -> dict:
     """Взять перечисленные keys с соответствующими revisions из одного показа jwu_todo.
-    Во время общей синхронизации выбранные задачи и связанные PR обновляются отдельно.
+    Во время синхронизации или при пометке PR, его ветки или задачи для обновления
+    Jwu сам перечитает выбранную карточку и связанные PR. Ждать общего синка не нужно.
     Номера существуют в сообщении: при неоднозначности уточни ключ. numbers только для подписи.
     Для группы перечисли показанные свободные строки. В общем MCP group и for_worker запрещены.
     Сверь taken и skipped. Взятая работа уже создана; пропуск не заменяй ручным стартом.

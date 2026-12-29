@@ -210,6 +210,7 @@ def test_inheritance_requires_current_exact_clean_pr(env, change, monkeypatch):
     assert "hidden-marker" not in str(exc.value)
     if change in {"personal", "cache", "unknown"}:
         assert "ignored" in str(exc.value)
+        assert f"закрытой работы №{old.id}" in str(exc.value)
     assert store.job_worktree(old.id)["id"] == tree["id"]
 
 

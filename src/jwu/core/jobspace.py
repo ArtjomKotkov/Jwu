@@ -408,10 +408,14 @@ def _inherit_tree(store, job, repo, branch, path, pending, runner, session, *, i
         if inspect_only:
             return True
         resources = store.job_resources(old.id)
-        content = recovery_inspect.require_clean_tree(tree)
-        _check_stand(resources, root, runner, identity.admin)
-        if content != recovery_inspect.require_clean_tree(tree):
-            raise JobSpaceError("Содержимое копии изменилось во время проверки.")
+        try:
+            content = recovery_inspect.require_clean_tree(tree)
+            _check_stand(resources, root, runner, identity.admin)
+            if content != recovery_inspect.require_clean_tree(tree):
+                raise JobSpaceError("Содержимое копии изменилось во время проверки.")
+        except JobWorktreeConflict as exc:
+            raise JobSpaceError(f"Ветку занимает копия закрытой работы №{old.id}. {exc} "
+                                "Перед уборкой закрывший чат должен проверить оставшиеся файлы.") from exc
         locks = jobremoval._ref_locks(runner, root, identity.common, branch, identity.head)
         with jobremoval._hold_locks((*locks, identity.admin / "index.lock", identity.admin / "HEAD.lock")):
             if (remote != _origin(runner, root) or any(os.path.lexists(identity.admin / f) for f in

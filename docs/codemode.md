@@ -33,7 +33,7 @@ result = [{"number": job.id, "entries": job.records_count} for job in jobs]
 
 ## Только чтение
 
-В 4.4.8 у Query 40 методов. Новый профиль OpenCode открывает 32 из них.
+В 4.4.9 у Query 40 методов. Новый профиль OpenCode открывает 32 из них.
 В окружении `jwu-mcp` переменная `JWU_QUERY_TOOLS` задаёт разрешённые
 **имена инструментов MCP** через запятую без пробелов, например
 `jwu_jobs,jwu_plan` для `jwu.jobs()` и `jwu.plans()`. Пустая строка закрывает

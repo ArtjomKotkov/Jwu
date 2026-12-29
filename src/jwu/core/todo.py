@@ -240,7 +240,9 @@ def _required_sections(row):
     return required
 
 
-def refresh_reason(board, row, refs, prs, pending, *, point=False):
+def refresh_reason(board, row, refs, prs, pending, *, point=False, preview=False):
+    if preview and refs and board.stale:
+        point = True
     if board.syncing_since and not point:
         return "Идёт синхронизация"
     health = board.sync_state
@@ -259,7 +261,8 @@ def refresh_reason(board, row, refs, prs, pending, *, point=False):
                     return "Снимок устарел"
     if (not point and (board.stale or _expired(board.synced_at))) or any(ref not in prs for ref in refs):
         return "Снимок устарел"
-    return pending_reason(row.issue_key, refs, prs, pending)
+    # A PR preview is provisional: take rereads its dependencies before claiming it.
+    return "" if preview and refs else pending_reason(row.issue_key, refs, prs, pending)
 
 
 def pending_reason(issue_key, refs, prs, pending):
@@ -272,7 +275,7 @@ def pending_reason(issue_key, refs, prs, pending):
             return "PR требует обновления"
         if entry["kind"] == "branch" and any(
             ref.rsplit("#", 1)[0].casefold() == entry["remote"].casefold()
-            and entry["branch"] in (prs[ref].source_branch, prs[ref].target_branch) for ref in refs
+            and ref in prs and entry["branch"] in (prs[ref].source_branch, prs[ref].target_branch) for ref in refs
         ):
             return "Ветка требует обновления"
     return ""
@@ -381,7 +384,8 @@ def build_cell(pr: "PR", expected: bool) -> str:
 
 
 def build(store: "Store", workspace_id: int, login: str, *, session: str = "",
-          now: Optional[datetime] = None, remember: bool = True) -> Board:
+          now: Optional[datetime] = None, remember: bool = True,
+          checked_at: dict[str, str] | None = None) -> Board:
     """Номера живут только в выдаче. При взятии сверяем ключ и ревизию действия."""
     from . import syncstate
 
@@ -612,7 +616,9 @@ def build(store: "Store", workspace_id: int, login: str, *, session: str = "",
             targets = attachments(item, mine, owner)
             if item.group == "review" and pr:
                 action.append(_my_status(pr, login))
-            action.append(last)
+            # During take a completed background sync alone cannot invalidate a
+            # successful point read. All action fields still come from this build.
+            action.append(checked_at.get(item.key, last) if checked_at else last)
             issue = issues.get(item.issue_key)
             if issue:
                 action.append((issue.assignee, issue.status, issue.summary))
@@ -806,7 +812,6 @@ def mark_dirty(store: "Store", **what) -> None:
     Без сети и без ошибок: не вышло записать — доска просто дождётся синка.
     """
     try:
-        items = json.loads(store.get_workspace_meta(DIRTY_META) or "[]")
         if what.get("pr"):
             project, repo, pr_id = what["pr"]
             entry = {"kind": "pr", "project": project, "repo": repo, "id": int(pr_id)}
@@ -817,9 +822,11 @@ def mark_dirty(store: "Store", **what) -> None:
             entry = {"kind": "issue", "key": what["issue"]}
         else:
             return
-        if not any({k: v for k, v in i.items() if k != "tries"} == entry for i in items):
-            items.append(entry)
-        store.set_workspace_meta(DIRTY_META, json.dumps(items[-30:]))
+        with store.job_write():
+            items = [i for i in dirty(store) if not entry.items() <= i.items()]
+            # A second push to the same branch invalidates an in-flight point read.
+            items.append(dict(entry, changed=datetime.now(timezone.utc).isoformat()))
+            store.write_workspace_meta_locked(DIRTY_META, json.dumps(items[-30:]))
     except Exception:  # noqa: BLE001
         pass
 
@@ -837,12 +844,14 @@ def refresh_dirty(store: "Store", svc) -> dict:
     if not items:
         return {"refreshed": [], "failed": []}
     res = svc.refresh_points(items)
-    left = []
-    for entry in res["failed"]:
-        entry["tries"] = int(entry.get("tries", 0)) + 1
-        if entry["tries"] < DIRTY_ATTEMPTS:
-            left.append(entry)
-    store.set_workspace_meta(DIRTY_META, json.dumps(left))
+    with store.job_write():
+        left = []
+        for entry in dirty(store):
+            if entry not in items:
+                left.append(entry)
+            elif entry in res["failed"] and entry.get("tries", 0) + 1 < DIRTY_ATTEMPTS:
+                left.append(dict(entry, tries=entry.get("tries", 0) + 1))
+        store.write_workspace_meta_locked(DIRTY_META, json.dumps(left))
     try:
         fresh = json.loads(store.get_workspace_meta(FRESH_META) or "{}")
     except ValueError:
@@ -955,35 +964,38 @@ def selection_version(store: "Store") -> tuple[int, int]:
     return store.conn.execute("PRAGMA data_version").fetchone()[0], store.conn.total_changes
 
 
-def _refresh_selection(store, board, rows):
+def _refresh_selection(store, board, rows, pending):
     """Fetch only validated board identities, before acquiring the take lock."""
     from .service import Service
     ws = store.get_workspace(store.workspace_id)
-    if not ws or ws.archived or ws.provider not in ("jira", "github"):
-        return False
     mine = store.latest_prs("mine")
     prs = {_pr_ref(p): p for p in store.latest_prs()}
-    pending = dirty(store)
     targets = {}
+    required = {}
     for row in rows:
         refs = attachments(row, mine, board.owner)
-        if refresh_reason(board, row, refs, prs, pending, point=True):
-            return False
-        if row.issue_key and (ws.jira_enabled or not row.pr):
+        if not board.syncing_since and not (refs and (board.stale or pending_reason(row.issue_key, refs, prs, pending))):
+            continue
+        if refresh_reason(board, row, refs, prs, (), point=True):
+            continue
+        required[row.key] = set(refs)
+        if row.issue_key and (not row.pr or (ws and ws.jira_enabled) or pending_reason(row.issue_key, [], {}, pending)):
+            required[row.key].add(row.issue_key)
             targets[row.issue_key] = dict(kind="issue", key=row.issue_key)
         for ref in refs:
             pr = prs[ref]
             targets[ref] = dict(kind="pr", project=pr.project, repo=pr.repository, id=pr.id)
-    if not targets:
-        return False
-    try:
-        with Service.for_workspace(ws, db_path=store.path) as svc:
-            svc.defer_notifications = True
-            result = svc.refresh_points(list(targets.values()))
-    except Exception:
-        return False
-    return (not result["failed"] and set(result["refreshed"]) == set(targets)
-            and store.get_workspace(store.workspace_id) == ws)
+    refreshed = set()
+    if targets and ws and not ws.archived and ws.provider in ("jira", "github"):
+        try:
+            with Service.for_workspace(ws, db_path=store.path) as svc:
+                svc.defer_notifications = True
+                result = svc.refresh_points(list(targets.values()))
+            if store.get_workspace(store.workspace_id) == ws:
+                refreshed = set(result["refreshed"])
+        except Exception:
+            pass
+    return {key: sorted(deps - refreshed) if deps else [key] for key, deps in required.items()}, prs
 
 
 def take(store: "Store", workspace_id: int, login: str, *, numbers: Iterable[int] = (),
@@ -1023,13 +1035,19 @@ def take(store: "Store", workspace_id: int, login: str, *, numbers: Iterable[int
         if numbers:
             asked_n.setdefault(key, numbers[idx])
     taken: list[dict] = []
-    point_keys = {k for k in wanted_keys if board.syncing_since and not items[k].taken
-                  and items[k].group in GROUPS and items[k].group not in ("close", "ai_review_wait")}
-    if point_keys:
-        if not _refresh_selection(store, board, [items[k] for k in sorted(point_keys)]):
-            skipped.extend({"key": k, "reason": "Не удалось обновить выбранный пункт и связанные PR",
-                            "action": "refresh"} for k in sorted(point_keys))
-            wanted_keys = [k for k in wanted_keys if k not in point_keys]
+    before = dirty(store)
+    point_keys = set()
+    if board.syncing_since or board.stale or before:
+        rows = [items[k] for k in sorted(set(wanted_keys)) if not items[k].taken
+                and items[k].group in GROUPS and items[k].group not in ("close", "ai_review_wait")]
+        checks, old_prs = _refresh_selection(store, board, rows, before)
+        for key, missing in checks.items():
+            if missing:
+                skipped.append({"key": key, "reason": f"Не удалось обновить: {', '.join(missing)}",
+                                "action": "refresh"})
+                wanted_keys = [k for k in wanted_keys if k != key]
+            else:
+                point_keys.add(key)
     # Пункты групп аддонов берёт сам аддон: работа у них заводится только сейчас
     from ..addon_api import WorkspaceState
     addons = _addon_boards()
@@ -1046,24 +1064,37 @@ def take(store: "Store", workspace_id: int, login: str, *, numbers: Iterable[int
     wanted_keys = [k for k in wanted_keys if not (items.get(k) and items[k].group in takers)]
     conn.execute("BEGIN IMMEDIATE")
     try:
-        if point_keys.intersection(wanted_keys) or observed != selection_version(store):
+        prs = {_pr_ref(p): p for p in store.latest_prs()}
+        if point_keys or observed != selection_version(store):
             # Статистика и другие проекты тоже меняют data_version. Под блокировкой
             # сверяем выбранные действия, владельцев и связи с PR.
             if not workspace or workspace.archived or store.get_workspace(workspace_id) != workspace:
                 raise ValueError("Сменился воркспейс доски")
-            board = build(store, workspace_id, login, session=session if shown_by is None else shown_by, remember=False)
+            checked_at = {k: board.sync_state.get("success", "") for k in point_keys}
+            board = build(store, workspace_id, login, session=session if shown_by is None else shown_by,
+                          remember=False, checked_at=checked_at)
             fresh = {i.key: i for i in board.items}
             if not conn.in_transaction:
                 raise ValueError("Проверка доски прервана")
             for k in set(wanted_keys):
                 if len(fresh) != len(board.items) or k not in fresh or fresh[k].revision != items[k].revision:
-                    skipped.append({"key": k, "reason": "Пункт изменился при обновлении: покажи доску заново"})
+                    reason = "Пункт изменился при обновлении"
+                    if k not in fresh:
+                        reason = "Пункт исчез с доски"
+                    elif k in point_keys and k in prs and old_prs[k].latest_commit != prs[k].latest_commit:
+                        reason = "Изменился HEAD выбранного PR"
+                    elif fresh[k].group != items[k].group:
+                        reason = "Изменилось действие по пункту"
+                    elif fresh[k].status != items[k].status:
+                        reason = "Изменился статус задачи"
+                    skipped.append({"key": k, "reason": f"{reason}: покажи доску заново"})
                     wanted_keys = [key for key in wanted_keys if key != k]
             items = fresh
         by_key, by_pr = _taken_index(store)
         mine = store.latest_prs("mine")
-        prs = {_pr_ref(p): p for p in store.latest_prs()}
         pending = dirty(store)
+        # Shared branches can still be pending for other cards.
+        since_check = [entry for entry in pending if entry not in before]
         claimed: set[str] = set()
         review_jobs = {}
         for key in dict.fromkeys(wanted_keys):
@@ -1104,7 +1135,8 @@ def take(store: "Store", workspace_id: int, login: str, *, numbers: Iterable[int
                                 + (f" сессией «{info['session']}»" if info["session"] else "")
                                 + f", {info['ago']}", "job_id": job.id})
                 continue
-            reason = refresh_reason(board, item, refs, prs, pending, point=key in point_keys)
+            reason = refresh_reason(board, item, refs, prs, since_check if key in point_keys else pending,
+                                    point=key in point_keys)
             if reason:
                 skipped.append({"key": key, "reason": f"{reason}. Обновить доску", "action": "refresh"})
                 continue

@@ -160,7 +160,7 @@ def view(store, ws, page, item, *, session, writable):
         issue = issues.get(key)
         refs = todo.attachments(row, mine, board.owner)
         related = _related(jobs, key, refs)
-        blocked = todo.refresh_reason(board, row, refs, prs, dirty, point=bool(board.syncing_since))
+        blocked = todo.refresh_reason(board, row, refs, prs, dirty, point=bool(board.syncing_since), preview=True)
         preview = _preview(ws, board, row, mine, related, prs) if writable and session and not blocked else None
         return dict(key=text(row.key), task=text(key), title=text(row.title),
                     status=text(row.status or (issue.status if issue else "")),
@@ -413,7 +413,7 @@ def take(store, ws, payload, *, session, launch_directory=None):
             jobs = _related(index, row.issue_key, refs)
             # Only the revision changes when the same selection is shown to the new Build.
             expected = dict(source, revision=row.revision) if worker else source
-            if (todo.refresh_reason(snapshot, row, refs, prs, dirty, point=bool(snapshot.syncing_since))
+            if (todo.refresh_reason(snapshot, row, refs, prs, dirty, point=bool(snapshot.syncing_since), preview=True)
                     or expected != _preview(ws, snapshot, row, mine, jobs, prs)):
                 raise ValueError("Пункт изменился или уже занят. Обновите доску")
             yield row, refs

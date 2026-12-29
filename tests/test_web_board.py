@@ -295,9 +295,17 @@ def test_launch_uses_verified_repo_and_returns_exact_primary(store, tmp_path, mo
     assert not store.list_jobs()
 
 
-def test_manual_rpc_take_preserves_links_and_ignores_only_unrelated_changes(store):
+def test_manual_rpc_take_preserves_links_and_ignores_only_unrelated_changes(store, monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from jwu.core.service import Service
     from jwu.web.server import Dashboard
 
+    calls = []
+    def refresh(entries):
+        calls.append(entries)
+        return {"refreshed": ["AB-1", "P/repo#7"] if len(calls) > 1 else [], "failed": []}
+    monkeypatch.setattr(Service, "for_workspace", lambda *a, **kw: nullcontext(SimpleNamespace(refresh_points=refresh)))
     seed(store, PR(id=7, project="P", repository="repo", title="AB-1: Search",
                    state="OPEN", source_branch="feature", conflicted=True))
     todo.mark_dirty(store, issue="OTHER-2")
@@ -310,15 +318,16 @@ def test_manual_rpc_take_preserves_links_and_ignores_only_unrelated_changes(stor
         request = dict(ws="work", payload=dict(confirmed=True, preview=preview()))
         assert request["payload"]["preview"]
         todo.mark_dirty(store, branch=("P/repo", "feature"))
-        assert preview() is None
+        assert preview() == request["payload"]["preview"] and not calls
         with pytest.raises(ValueError):
             srv.dispatch("take", request)
-        store.set_workspace_meta(todo.DIRTY_META, "[]")
+        assert not store.list_jobs()
         request["payload"]["preview"] = preview()
         result = srv.dispatch("take", request)
         with pytest.raises(ValueError):
             srv.dispatch("take", request)
     job, = store.list_jobs()
+    assert calls == [[dict(kind="issue", key="AB-1"), dict(kind="pr", project="P", repo="repo", id=7)]] * 2
     assert not job.assigned_session and not job.assigned_key
     assert str(job.id) == result["job_id"] and job.task_key == "AB-1"
     assert [p.pr_id for p in job.prs] == [7]

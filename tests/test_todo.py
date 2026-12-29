@@ -133,7 +133,64 @@ def test_worker_during_daemon_sync_checks_exact_issue_and_pr(store, monkeypatch,
     result = todo.take(store, ws, "me", session="S", **select(item))
     assert calls == [dict(kind="issue", key="AB-1"), dict(kind="pr", project="P", repo="r", id=1)]
     assert bool(result["taken"]) != change_head
+    if change_head:
+        assert "HEAD" in result["skipped"][0]["reason"]
     assert len(store.list_jobs()) == int(not change_head)
+
+
+@pytest.mark.parametrize("syncing", [True, False])
+@pytest.mark.parametrize("change", ["none", "push", "offline", "wrong_pr", "closed", "other", "sync_done", "expired"])
+def test_take_dirty_pr_checks_only_its_dependencies(store, monkeypatch, syncing, change):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from jwu.core.service import Service
+
+    _seed(store)
+    ws = store.workspace_id
+    pr = next(p for p in store.latest_prs() if p.id == 2)
+    pr.source_branch, pr.target_branch, pr.latest_commit = "topic", "main", "a" * 40
+    store.save_pr_snapshot(store.start_sync_run(["point"]), pr, ["mine"])
+    if syncing:
+        store.start_sync_run(["mine", "prs:mine"])
+    if change == "expired":
+        store.set_workspace_meta("sync:state", json.dumps({"success": "2000-01-01T00:00:00+00:00"}))
+    row = next(i for i in todo.build(store, ws, "me").items if i.key == "P/r#2")
+    assert row.group == "fixes"
+    if change != "expired":
+        todo.mark_dirty(store, branch=("p/R", "main"))
+        todo.mark_dirty(store, pr=("P", "r", 1))
+    calls = []
+    with Store(store.path, ws) as db:
+        def fetch(project, repo, pid, *, with_merge):
+            assert not with_merge
+            assert not store.conn.in_transaction
+            calls.append((project, repo, pid))
+            if change == "offline":
+                raise OSError
+            if change == "wrong_pr":
+                return pr.model_copy(update={"id": 1})
+            if change == "closed":
+                return pr.model_copy(update={"state": "MERGED"})
+            if change == "sync_done":
+                syncstate.record(db, ws)
+            if change in ("push", "other"):
+                todo.mark_dirty(db, branch=("p/R", "main" if change == "push" else "unrelated"))
+            return pr
+
+        svc = Service.__new__(Service)
+        svc.store, svc.tasks_client = db, object()
+        svc.pr_client = SimpleNamespace(pr=fetch)
+        svc.issue = lambda key: next(i for i in db.latest_issues() if i.key == key)
+        svc._fill_builds = lambda p: None
+        monkeypatch.setattr(Service, "for_workspace", lambda *a, **kw: nullcontext(svc))
+        result = todo.take(store, ws, "me", **select(row))
+    assert calls == [("P", "r", 2)]
+    assert bool(result["taken"]) == (change in ("none", "other", "sync_done", "expired"))
+    assert len(store.list_jobs()) == len(result["taken"])
+    if change != "expired":
+        assert any(e.get("id") == 1 for e in todo.dirty(store))
+    if change in ("offline", "wrong_pr"):
+        assert "P/r#2" in result["skipped"][0]["reason"]
 
 
 def test_selected_issue_point_snapshot_wins_over_older_full_run(store, monkeypatch):
@@ -173,16 +230,19 @@ def test_github_selection_respects_owner_and_branch():
 
 
 def test_point_refresh_rejects_removed_reviewer(store, monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from jwu.core.service import Service
     _seed(store)
     ws = store.workspace_id
     store.start_sync_run(["mine", "mentions"])
     row = next(i for i in todo.build(store, ws, "rev").items if i.key == "P/r#9")
-    def refresh(db, board, rows):
-        pr = next(p for p in db.latest_prs() if p.id == 9)
+    def refresh(entries):
+        pr = next(p for p in store.latest_prs() if p.id == 9)
         pr.reviewers = []
-        db.save_pr_snapshot(db.start_sync_run(["point"]), pr, ["review"])
-        return True
-    monkeypatch.setattr(todo, "_refresh_selection", refresh)
+        store.save_pr_snapshot(store.start_sync_run(["point"]), pr, ["review"])
+        return {"refreshed": ["P/r#9"], "failed": []}
+    monkeypatch.setattr(Service, "for_workspace", lambda *a, **kw: nullcontext(SimpleNamespace(refresh_points=refresh)))
     assert not todo.take(store, ws, "rev", **select(row))["taken"]
     assert not store.list_jobs()
 
@@ -891,7 +951,7 @@ def test_point_refresh_after_jwu_action(store, monkeypatch):
     svc.store = store
     svc.tasks_client = None
     client = SimpleNamespace(
-        pr=lambda p, r, i: fixed.model_copy(update={"conflicted": None}),
+        pr=lambda p, r, i, **kw: fixed.model_copy(update={"conflicted": None}),
         merge_status=lambda p, r, i: {"conflicted": False, "canMerge": True},
     )
     monkeypatch.setattr(svc, "pr_client", client, raising=False)
@@ -910,6 +970,28 @@ def test_point_refresh_after_jwu_action(store, monkeypatch):
     store.finish_sync_run(run, {"prs:mine": 1})
     kinds = {d.kind for d in store.compute_changes(run)}
     assert "build_fixed" in kinds, kinds          # от точечного снапшота дельты бы не было
+
+
+def test_background_refresh_keeps_concurrent_push_and_checks_target(store):
+    from types import SimpleNamespace
+    from jwu.core.service import Service
+    _seed(store)
+    pr = next(p for p in store.latest_prs() if p.id == 2)
+    pr.target_branch = "main"
+    store.save_pr_snapshot(store.start_sync_run(["point"]), pr, ["mine"])
+    todo.mark_dirty(store, branch=("P/r", "main"))
+    def fetch(*ref, **kw):
+        assert ref == ("P", "r", 2)
+        with Store(store.path, store.workspace_id) as other:
+            todo.mark_dirty(other, branch=("P/r", "main"))
+            todo.mark_dirty(other, issue="OTHER-1")
+        return pr
+    svc = Service.__new__(Service)
+    svc.store = store
+    svc.pr_client = SimpleNamespace(pr=fetch)
+    svc._fill_builds = lambda p: None
+    assert todo.refresh_dirty(store, svc)["refreshed"] == ["P/r#2"]
+    assert [e["kind"] for e in todo.dirty(store)] == ["branch", "issue"]
 
 
 def test_fresh_marker_shown_until_next_sync(store):

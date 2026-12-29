@@ -59,6 +59,7 @@ class JobWorktreeRemoval:
     lifecycle_token: str
     resource: dict
     cleanup_scope: tuple[str, str]
+    previous_stand: tuple[dict, ...]
 
 
 # Воркспейс, в который уезжают данные, накопленные до появления воркспейсов.
@@ -3282,7 +3283,8 @@ class Store:
         from . import jobremoval
 
         try:
-            jobremoval.check_dependencies(self, self.get_job(job_id), res)
+            previous_stand = []
+            jobremoval.check_dependencies(self, self.get_job(job_id), res, previous_stand=previous_stand)
             admin = resource_paths.canonical(res["meta"].get("git_admin"))
             if resource_paths.overlaps(resource_paths.canonical(ref), admin):
                 raise JobWorktreeConflict("Git admin пересекается с рабочей копией")
@@ -3295,7 +3297,7 @@ class Store:
         self.check_worktree_path(ref, resource_id=resource_id, removal_attempt=attempt, include_paths=True)
         from . import cleanup_instructions
         return JobWorktreeRemoval(self.workspace_id, job_id, uid, row["lifecycle_token"], res,
-                                  cleanup_instructions.scope(self))
+                                  cleanup_instructions.scope(self), tuple(previous_stand))
 
     def _check_job_worktree_removal(self, ref: Path, job: JobWorktreeRemoval, *, attempt: str | None = None) -> None:
         if (job.workspace_id != self.workspace_id

@@ -1,4 +1,5 @@
 """Synthetic checkouts, local SQLite and fake Docker."""
+from contextlib import contextmanager
 import json
 from pathlib import Path
 
@@ -156,8 +157,81 @@ def test_previous_owner_still_blocks(registered):
     prior = store.create_job("PRIOR")
     store.add_job_resource(prior.id, "volume", "data", {"relation": "owned"})
     inherited = {**res, "meta": {**res["meta"], "previous_jobs": [prior.uid]}}
-    with pytest.raises(jobremoval.Keep, match="прежнего владельца"):
+    with pytest.raises(jobremoval.Keep, match=f"прежнего владельца копии .*№{prior.id}"):
         jobremoval.check_dependencies(store, job, inherited)
+
+
+@pytest.mark.parametrize("case", ["absent", "network", "container", "renamed", "port", "daemon", "changed"])
+def test_inherited_closed_checkout_checks_stand_without_touching_previous_job(checkout, monkeypatch, case):
+    from jwu.core import closed_cleanup, job_access
+    store, _, _, job, tree, _, _ = checkout
+    prior = store.create_job("APP-1")
+    docker = Docker()
+    monkeypatch.delenv("DOCKER_HOST", raising=False)
+    monkeypatch.delenv("DOCKER_CONTEXT", raising=False)
+    monkeypatch.setattr(jobcleanup, "_socket_identity", lambda _: docker.socket)
+    host = [docker.endpoint, docker.daemon, [4, 5, 6]]
+    data = {"relation": "owned", "docker": host}
+    store.add_job_resource(prior.id, "container", "demo", {**data, "container_id": docker.peer_id})
+    store.add_job_resource(prior.id, "network", "demo-net", data)
+    store.add_job_resource(prior.id, "port", "41234", {"name": "app", "relation": "owned"})
+    with store.job_write():
+        original = store.job_worktree(job.id)["meta"]
+        store.conn.execute("INSERT INTO job_resources(workspace_id,job_id,kind,ref,meta,created_at,removed_at) "
+                           "VALUES(?,?,?,?,?,?,?)", (store.workspace_id, prior.uid, "worktree", tree["ref"],
+                                                     json.dumps(original), prior.created_at, job.created_at))
+        store.conn.execute("UPDATE job_resources SET meta=? WHERE id=?",
+                           (json.dumps(dict(original, previous_jobs=[prior.uid])), tree["id"]))
+    store.close_job(prior.id, lifecycle_token=prior.lifecycle_token)
+    store.close_job(job.id, session="owner", lifecycle_token=job.lifecycle_token)
+    saved = store.job_resources(prior.id)
+    def run(cmd):
+        assert not store.conn.in_transaction
+        if "--format" in cmd and "ls" in cmd:
+            if cmd[3] == case:
+                return 0, "b" * 64 + (" demo" if case == "container" else " demo-net")
+            if case == "renamed" and cmd[3] == "container":
+                return 0, docker.peer_id + " renamed"
+            return 0, ""
+        return docker(cmd)
+    monkeypatch.setattr(jobcleanup, "_run", run)
+    held = set()
+    @contextmanager
+    def hold(ref):
+        assert not held
+        held.add(ref)
+        try:
+            yield
+        finally:
+            held.remove(ref)
+    monkeypatch.setattr(jobcleanup, "_hold_free_port", hold)
+    remove = gitops.linked_worktree.remove_registered
+    def checked_remove(*args, **kwargs):
+        assert held == {"41234"}
+        return remove(*args, **kwargs)
+    monkeypatch.setattr(gitops.linked_worktree, "remove_registered", checked_remove)
+    if case == "port":
+        docker.bind(41234)
+    if case == "daemon":
+        docker.daemon = "another-daemon"
+    with job_access.actor("owner", store.get_job(job.id).lifecycle_token):
+        def step(**kw):
+            return closed_cleanup.cleanup(store, job.id, "owner", **kw)
+        if case in ("absent", "changed"):
+            plan = step()
+            assert plan["can_apply"]
+            if case == "changed":
+                docker.bind(41234)
+                with pytest.raises(gitops.GitOpError, match="порт прежнего"):
+                    step(dry_run=False, action="purge", resource_id=tree["id"], preview_token=plan["preview_token"])
+            else:
+                assert step(dry_run=False, action="purge", resource_id=tree["id"],
+                            preview_token=plan["preview_token"])["complete"]
+        else:
+            with pytest.raises(gitops.GitOpError, match="прежнего"):
+                step()
+    assert not held and Path(tree["ref"]).exists() == (case != "absent")
+    assert store.job_resources(prior.id) == saved
 
 
 def test_inherited_checkout_leaves_previous_owners_report_intact(checkout):

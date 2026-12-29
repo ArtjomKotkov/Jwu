@@ -165,7 +165,8 @@ def _observe(resource, run, deadline, *, inheritance=False):
     probe._canonical(root)
     probe._canonical(repo)
     _operations(root, repo, branch)
-    with probe._checked_admin(root, repo, branch, observation=not inheritance) as checked:
+    # Reassigning a checkout preserves FETCH_HEAD; its bytes are bound by the receipt.
+    with probe._checked_admin(root, repo, branch, observation=True) as checked:
         folder, mount, scan, gitfile, pointer, admin, admin_files, _ = checked
         scan.deadline = deadline
         identity = probe._identity(run, root, repo, branch)

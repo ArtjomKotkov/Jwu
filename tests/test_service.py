@@ -210,6 +210,43 @@ def test_sync_detects_new_comment_across_runs(tmp_path):
 
 
 @respx.mock
+def test_take_needs_work_during_sync_reads_only_one_pr_and_its_issue(tmp_path, monkeypatch):
+    from jwu.core import syncstate, todo
+    from jwu.core.models import PR
+
+    raw = bitbucket_pr_raw(title="PROJ-1: Fix")
+    raw["reviewers"][0].update(status="NEEDS_WORK", approved=False)
+    head = "a" * 40
+    endpoint = f"{BB}/rest/api/1.0/projects/PROJ/repos/repo/pull-requests/42"
+    details = respx.get(endpoint).respond(json=raw)
+    merge = respx.get(endpoint + "/merge").respond(json=bitbucket_merge_raw())
+    respx.get(endpoint + "/commits").respond(json={"values": [{"id": head}]})
+    respx.get(endpoint + "/tasks/count").respond(json={"open": 0, "resolved": 0})
+    respx.get(f"{BB}/rest/build-status/1.0/commits/{head}").respond(json=bitbucket_dashboard_raw([]))
+    issue = respx.get(f"{JIRA}/rest/api/2/issue/PROJ-1").respond(json=jira_issue_raw())
+    respx.get(f"{JIRA}/rest/dev-status/1.0/issue/detail").respond(json=dev_status_pr_raw())
+    with Store(tmp_path / "state.db") as db:
+        ws = db.workspace_id
+        pr = PR.from_bitbucket(raw)
+        pr.latest_commit, pr.conflicted = head, False
+        run = db.start_sync_run(["prs:mine"])
+        db.save_pr_snapshot(run, pr, ["mine"])
+        db.finish_sync_run(run, {"prs:mine": 1})
+        syncstate.record(db, ws)
+        db.start_sync_run(["mine", "prs:mine"])
+        todo.mark_dirty(db, branch=("proj/repo", pr.target_branch))
+        todo.mark_dirty(db, issue="OTHER-2")
+        row = next(r for r in todo.build(db, ws, "alice").items if r.key == "PROJ/repo#42")
+        assert row.group == "fixes"
+        monkeypatch.setattr(Service, "for_workspace", lambda *a, **kw: _service(tmp_path))
+        result = todo.take(db, ws, "alice", keys=[row.key], revisions=[row.revision])
+        assert result["taken"] and not result["skipped"], result
+        assert issue.call_count == details.call_count == merge.call_count == 1
+        assert db.pending_board_sync()
+        assert db.list_jobs()[0].prs[0].pr_id == 42
+
+
+@respx.mock
 def test_full_sync_idempotent_no_phantom_new_pr(tmp_path):
     """Задача из mine, чей PR ссылается на неё веткой, не должна на КАЖДОМ синке
     давать ложный new_pr. Раньше _snapshot_pr_tasks досохранял обеднённый дубль
