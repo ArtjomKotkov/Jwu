@@ -23,6 +23,9 @@ def test_closed_assigned_worktree_remove(tmp_path, monkeypatch, level):
             job = store.create_assigned_job("item", "owner", "Test")
         root = jobs / jobspace.worktree_name(repo, job)
         root.mkdir(parents=True)
+        (repo / "admin").mkdir()
+        (repo / "admin/gitdir").write_text(str(root / ".git"))
+        (root / ".git").write_text(f"gitdir: {repo / 'admin'}")
         meta = {"repo": str(repo), "branch": "topic", "relation": "owned", "git_admin": str(repo / "admin")}
         monkeypatch.setattr(gitops, "_check_idle", lambda *a: None)
         rid = store.register_job_worktree(job.id, str(root), meta, session="owner")
@@ -39,6 +42,7 @@ def test_closed_assigned_worktree_remove(tmp_path, monkeypatch, level):
         identity = SimpleNamespace(root=root, main=repo, admin=repo / "admin", branch="topic", head="a" * 40,
                                    entry=SimpleNamespace(lock=None), registration_meta=dict, nodes=(1, 2))
         monkeypatch.setattr(gitops.linked_worktree, "identify", lambda *a, **kw: identity)
+        monkeypatch.setattr(gitops, "_policy_server", lambda *a, **kw: "")
         monkeypatch.setattr(gitpolicy, "repo_of", lambda *a: dict(root=str(root), remote="", branch="topic",
                                                                  head=identity.head))
         monkeypatch.setattr(gitops, "_job_removal_snapshot", lambda *a, closed: ("digest", [], [], False))

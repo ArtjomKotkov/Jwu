@@ -34,6 +34,40 @@ def serve():
     j.main()
 
 
+def test_direct_start_through_shared_server(tmp_path):
+    env = {k: os.environ[k] for k in ("PATH", "LANG") if k in os.environ}
+    env.update(HOME=str(tmp_path), XDG_DATA_HOME=str(tmp_path / "data"),
+               XDG_CONFIG_HOME=str(tmp_path / "config"), JWU_MCP_SHARED="1", JWU_TOOLSTATS="0",
+               PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"))
+
+    async def run():
+        server = StdioServerParameters(command=sys.executable, args=["-B", __file__, "serve"], env=env)
+        async with stdio_client(server) as streams:
+            async with ClientSession(*streams) as client:
+                await client.initialize()
+                first = {"ai.opencode/sessionID":"ses_build"}
+                other = {"ai.opencode/sessionID":"ses_other"}
+                async def call(name, meta=first, error=False, **kw):
+                    result = await client.call_tool(name, dict(workspace="work", **kw), meta=meta)
+                    assert result.isError == error, result.content
+                    if not error:
+                        return result.structuredContent or json.loads(result.content[0].text)
+                await call("jwu_job_start", meta=None, error=True, title="no chat")
+                start = await call("jwu_job_start", task_key="DEMO-1")
+                assert start["assignment"] == "assigned"
+                number = start["id"]
+                assert (await call("jwu_job_inspect",job_id=number))["executor_state"] == "mine"
+                assert (await call("jwu_job_inspect",meta=other,job_id=number))["executor_state"] == "other"
+                args = dict(job_id=number, lifecycle_token=start["lifecycle_token"], summary="fixture")
+                await call("jwu_job_close", meta=other, error=True, **args)
+                await call("jwu_job_close", **args)
+                version = (await call("jwu_job_inspect",job_id=number))["lifecycle_token"]
+                assert version != start["lifecycle_token"]
+                await call("jwu_closed_cleanup_step",meta=other,error=True,job_id=number,lifecycle_token=version)
+                assert (await call("jwu_closed_cleanup_step",job_id=number,lifecycle_token=version))["complete"]
+    asyncio.run(run())
+
+
 def test_cleanup_shared_session_binding(tmp_path):
     from jwu.web.server import Dashboard
 
@@ -88,7 +122,7 @@ def test_cleanup_shared_session_binding(tmp_path):
     asyncio.run(run())
 
 
-def test_owner_profile_allows_only_initial_local_progress(tmp_path):
+def test_owner_profile_keeps_local_progress_across_chats(tmp_path):
     env = {k: os.environ[k] for k in ("PATH", "LANG") if k in os.environ}
     env.update(HOME=str(tmp_path), XDG_DATA_HOME=str(tmp_path / "data"),
                XDG_CONFIG_HOME=str(tmp_path / "config"), JWU_MCP_SHARED="1", JWU_TOOLSTATS="0",
@@ -111,10 +145,13 @@ def test_owner_profile_allows_only_initial_local_progress(tmp_path):
                 assert (await call("plan_progress", caller=None, **args, status="doing")).isError
                 assert (await call("plan_progress", step="PLAN-1/1", expected_scope="stale", status="doing")).isError
                 assert not (await call("plan_progress", **args, status="doing")).isError
-                assert (await call("plan_progress", caller="ses_second", **args, status="review")).isError
+                assert not (await call("plan_progress", caller="ses_second", **args, status="review")).isError
                 assert (await call("plan_progress", caller="ses_second", **args, access="reassign")).isError
                 assert (await call("plan_progress", **args, access="revoke")).isError
-                assert not (await call("plan_progress", **args, status="review")).isError
+                report = tmp_path / "result.txt"
+                report.write_text("session change verified")
+                assert not (await call("plan_progress", **args, status="done",
+                                       evidence=[dict(kind="tests",text="fixture",ref=str(report))])).isError
     asyncio.run(run())
 
 

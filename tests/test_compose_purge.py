@@ -69,6 +69,9 @@ class Client:
         kind, action, *args = cmd[3:]
         objects = self.objects[kind]
         if action == "ls":
+            if kind == "image" and "--format" in args:
+                assert "--all" in args and "--no-trunc" in args
+                return 0, "\n".join(f"{oid[7:]} {tag}" for oid, image in objects.items() for tag in image["tags"])
             assert "--quiet" in args
             if "--filter" in args:
                 assert args[-1] == "label=" + cs._PROJECT + "=" + self.project
@@ -111,6 +114,133 @@ def state(stand_env):
 
 def preview(s):
     return cp.purge(s.store, s.job.id, s.rid, runner=s.client)
+
+
+def register_image(s, ref=OWN, **kwargs):
+    meta = dict(relation="owned", image_id=OWN[7:], docker=[s.docker.endpoint, s.docker.daemon, s.docker.socket])
+    meta.update(kwargs)
+    with s.store.job_write():
+        return s.store._record_job_resource(s.job.uid, "image", ref, meta)
+
+
+@pytest.mark.parametrize("ref", ["full", "bare", "name", "tag"])
+def test_compose_removes_own_registered_image_once_then_reconciles(state, monkeypatch, ref):
+    from jwu.core import closed_cleanup, jobcleanup
+    s, c = state, state.client
+    monkeypatch.setattr(jobcleanup, "_run", c)
+    rid = register_image(s, dict(full=OWN, bare=OWN[7:], name=c.repo, tag=c.repo + ":latest")[ref])
+    def step(plan=None):
+        options = {} if plan is None else dict(dry_run=False, **{
+            k:plan[k] for k in ("action", "resource_id", "preview_token")})
+        return closed_cleanup.cleanup(s.store, s.job.id, "owner", **options)
+    plan = step()
+    assert plan["can_apply"] and plan["action"] == "purge" and plan["resource_id"] == s.rid
+    image, = [item for item in plan["preview"]["planned"] if item["kind"] == "image"]
+    assert image["ref"] == OWN and image["image_resource_id"] == rid
+    assert not c.removals
+    assert step(plan)["removed"]
+    calls = list(c.removals)
+    assert calls.count(("image", OWN)) == 1 and set(c.images) == {BASE}
+    assert calls.index(("image", OWN)) > max(n for n, (kind, _) in enumerate(calls) if kind == "container")
+    assert rid in [row["id"] for row in s.store.job_resources(s.job.id)]
+    check = step()
+    assert check["can_apply"] and check["action"] == "reconcile" and check["resource_id"] == rid
+    assert step(check)["removed"] and c.removals == calls
+    assert rid not in [row["id"] for row in s.store.job_resources(s.job.id)]
+
+
+@pytest.mark.parametrize("case", ["attached", "host", "missing", "wrong", "short", "duplicate",
+                                  "consumer", "other-job", "extra-tag", "other-service", "changed"])
+def test_registered_image_needs_exclusive_exact_binding(state, case):
+    s, c = state, state.client
+    options = {"attached": dict(relation="attached"), "host": dict(docker=["other", "host", []]),
+               "missing": dict(image_id=""), "wrong": dict(image_id=BASE[7:])}
+    rid = register_image(s, OWN[7:19] if case == "short" else OWN, **options.get(case, {}))
+    if case == "duplicate":
+        register_image(s, c.repo)
+    if case == "consumer":
+        c.uses[c.other()["id"]]["image"] = OWN
+    if case == "other-job":
+        with job_access.actor("", ""):
+            other = s.store.create_job("other")
+            s.store.add_job_resource(other.id, "image", OWN, {"relation": "owned", "image_id": OWN[7:],
+                                     "docker": [s.docker.endpoint, s.docker.daemon, s.docker.socket]})
+    if case == "extra-tag":
+        c.images[OWN]["tags"].append("shared:latest")
+    if case == "other-service":
+        c.uses[DB]["ref"] = c.project + "-api"
+    if case == "changed":
+        plan = preview(s)
+        assert plan["can_apply"]
+        with s.store.conn:
+            s.store.conn.execute("UPDATE job_resources SET ref=? WHERE id=?", (c.repo, rid))
+        assert not apply(s, plan)["success"]
+    else:
+        assert not preview(s)["can_apply"]
+    assert not c.removals
+
+
+@pytest.mark.parametrize("lost", [DB, OWN])
+def test_registered_image_recovery_after_interruption(state, lost):
+    rid = register_image(state)
+    _interrupt(state, lost)
+    plan = preview(state)
+    assert plan["resuming"] and plan["can_apply"]
+    assert apply(state, plan)["success"]
+    assert state.client.removals.count(("image", OWN)) == 1
+    assert rid in [r["id"] for r in state.store.job_resources(state.job.id)]
+
+
+def test_foreign_manifest_alias_blocks_registered_image(state):
+    register_image(state)
+    digest = "sha256:" + "7" * 64
+    state.client.images[OWN]["digests"] = [state.client.repo + "@" + digest]
+    with job_access.actor("", ""):
+        other = state.store.create_job("foreign")
+        state.store.add_job_resource(other.id, "image", "other@" + digest, {"relation": "attached"})
+    assert not preview(state)["can_apply"] and not state.client.removals
+
+
+def test_concurrent_docker_claim_cannot_cross_compose_removal(state):
+    register_image(state)
+    with Store(state.store.path, state.store.workspace_id) as peer:
+        other = peer.create_job("foreign")
+        def claim(kind, key):
+            if kind == "image":
+                with job_access.actor("", ""), pytest.raises(ValueError, match="уборка Compose"):
+                    peer.add_job_resource(other.id, "image", key, {"relation": "attached"})
+        state.client.on_remove = claim
+        assert apply(state, preview(state))["success"]
+        assert not peer.job_resources(other.id)
+        with job_access.actor("", ""):
+            assert peer.add_job_resource(other.id, "image", BASE, {"relation": "attached"})
+
+
+def test_auto_purges_and_reconciles_then_preserves_unverified_paths(state, monkeypatch):
+    from jwu.core import cleanup_recovery, jobcleanup
+    s = state
+    monkeypatch.setattr(jobcleanup, "_run", s.client)
+    image = register_image(s)
+    result = cleanup_recovery.auto(s.store, s.job.id, "owner", cleanup_recovery.scope(s.store, s.job),
+                                   dry_run=False)
+    assert [(r["resource_id"], r["action"]) for r in result["steps"]] == [(s.rid, "purge"), (image, "reconcile")]
+    assert not result["complete"] and s.root.exists()
+    assert s.client.removals.count(("image", OWN)) == 1 and set(s.client.images) == {BASE}
+    assert all(r["kind"] == "path" for r in s.store.job_resources(s.job.id))
+
+
+def test_auto_never_retries_uncertain_deletion(state, monkeypatch):
+    from jwu.core import cleanup_recovery, jobcleanup
+    s = state
+    monkeypatch.setattr(jobcleanup, "_run", s.client)
+    s.client.on_remove = lambda *args: (1, "error")
+    result = cleanup_recovery.auto(s.store, s.job.id, "owner", cleanup_recovery.scope(s.store, s.job),
+                                   dry_run=False)
+    assert result["uncertain"] and not result["complete"] and len(s.client.removals) == 1
+    again = cleanup_recovery.auto(s.store, s.job.id, "owner", cleanup_recovery.scope(s.store, s.job),
+                                  dry_run=False)
+    assert again["uncertain"] and again["interrupted"][0]["resource_id"] == s.rid
+    assert len(s.client.removals) == 1
 
 
 def test_next_for_exited_stand_with_concurrent_telemetry(state, monkeypatch):
@@ -254,6 +384,71 @@ def test_legacy_checkout_and_override_are_independently_bound(state, monkeypatch
     assert plan["can_apply"], plan["reason"]
     checkout.head = "b" * 40
     assert apply(s, plan)["reason"] and not s.client.removals
+
+
+@pytest.mark.parametrize("case", ["valid", "unlabelled", "legacy", "too-early", "no-record", "wrong-root", "foreign", "changed",
+                                  "other-project", "bind", "public", "hardlink", "late", "symlink", "late-reg"])
+def test_private_override_is_input_only(state, monkeypatch, case):
+    from datetime import datetime, timedelta, timezone
+    from jwu.core import path_purge
+    s = state
+    base = s.root.parent / "temp"
+    legacy = case in ("legacy", "too-early", "late-reg")
+    folder = base / (s.client.project + "-run" if legacy else "arbitrary-run")
+    folder.mkdir(parents=True, mode=0o700)
+    external = folder / "extra.yaml"
+    external.write_text("services: {}")
+    external.chmod(0o600)
+    monkeypatch.setattr(path_purge, "_roots", lambda: () if case == "wrong-root" else (base,))
+    meta = dict(repo=str(s.root.parent / "repo"), branch="fixture", git_admin=str(s.root.parent / "admin"))
+    checkout = SimpleNamespace(head="a" * 40, nodes=[1, 2], registration_meta=lambda: meta)
+    monkeypatch.setattr(jobspace, "_checked_worktree", lambda *a: checkout)
+    if case == "public":
+        external.chmod(0o644)
+    if case == "hardlink":
+        (folder / "copy").hardlink_to(external)
+    if case == "symlink":
+        link = folder / "link.yaml"
+        link.symlink_to(external)
+        external = link
+    with s.store.job_write():
+        s.store.conn.execute("UPDATE job_resources SET kind='worktree',meta=? WHERE ref=?",
+                             (json.dumps(dict(meta, relation="owned")), str(s.root)))
+        if case == "late-reg" or (case != "late" and not legacy):
+            when = datetime.now(timezone.utc) + timedelta(seconds=1)
+            s.store.conn.execute("UPDATE job_resources SET created_at=? WHERE id=?", (when.isoformat(), s.rid))
+        if case != "no-record":
+            s.store._insert_job_record(s.job.id, f"Evidence: {folder}/test.log")
+    for row in s.docker.rows.values():
+        if case != "unlabelled" and not legacy:
+            row["labels"][jobspace.LABEL] = str(s.job.uid)
+        row["labels"][cs._FILES] = f"{s.root}/compose.yml,{external}"
+    if legacy:
+        created = datetime.fromtimestamp(external.stat().st_ctime, timezone.utc)
+        with s.store.job_write():
+            s.store._insert_job_record(s.job.id, "closed", kind="summary")
+        for cid, row in s.docker.rows.items():
+            row["created"] = (created + timedelta(microseconds=-1000 if case == "too-early" else 1)).isoformat()
+            s.client.uses[cid]["created"] = row["created"]
+        for volume in s.client.volumes.values():
+            volume["created"] = created.isoformat()
+    if case == "foreign":
+        with job_access.actor("", ""):
+            s.store.add_job_resource(s.store.create_job("peer").id, "path", str(folder), {"relation":"owned"})
+    if case == "other-project":
+        s.client.other()["labels"][cs._FILES] = str(external)
+    if case == "bind":
+        s.docker.rows[DB]["mounts"].append({"Type":"bind", "Source":str(folder)})
+    plan = preview(s)
+    if case in ("valid", "changed", "legacy"):
+        assert plan["can_apply"], plan["reason"]
+        if case == "changed":
+            external.write_text("different")
+        assert apply(s, plan)["success"] == (case != "changed")
+    else:
+        assert not plan["can_apply"]
+    assert bool(s.client.removals) == (case in ("valid", "legacy"))
+    assert external.exists() and not any(r["ref"] == str(folder) for r in s.store.job_resources(s.job.id))
 
 
 def test_last_volume_identity_check_after_consumer_scan(state):
@@ -450,16 +645,24 @@ def test_resume_with_different_service_overrides(state, service):
         assert apply(state, plan)["success"]
 
 
-def test_resume_previous_version_shared_config(state):
+@pytest.mark.parametrize("version", [1, 2, 3])
+def test_resume_project_in_another_chat(state, version):
     _interrupt(state, DB)
     key = cp._key(state.store, state.job.uid, state.rid)
     saved = json.loads(state.store.get_meta(key))
     saved.pop("checksum")
-    saved.pop("configs")
-    saved["version"] = 1
+    if version == 1:
+        saved.pop("configs")
+    saved["version"] = version
+    if version < 3:
+        row = next(r for r in state.store.job_resources(state.job.id) if r["id"] == state.rid)
+        saved["binding"] = cp._binding(state.store, state.job, row, legacy=True)
     saved["checksum"] = cp.jobcleanup._hash(saved)
     state.store.set_meta(key, json.dumps(saved))
-    assert apply(state, preview(state))["success"]
+    state.store.reopen_job(state.job.id, session="new", lifecycle_token=state.job.lifecycle_token, assign_current=True)
+    with job_access.actor("new", state.job.lifecycle_token):
+        assert apply(state, preview(state))["success"]
+    assert state.client.removals.count(("container", DB)) == 1
 
 
 @pytest.mark.parametrize("lost", [DB, "c" * 64, ANON, OWN, "1" * 64])

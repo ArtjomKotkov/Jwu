@@ -278,4 +278,5 @@ def test_worktree_cleanup_preserves_uncommitted_data(target):
         assert required in close, (target, required)
     assert "--after-close" not in cleanup and "отдельный вопрос не нужен" not in cleanup
     workflow = (Path(str(bundle)).parent / "jwu-workflow.md").read_text()
-    assert "отдельное согласие на конкретное удаление даже при чистом дереве" in workflow
+    assert "для чистой собственной копии без потерь дополнительное согласие не требуется" in workflow
+    assert "Новые потери согласуй отдельно" in workflow and "в пределах поручения и политики" in workflow

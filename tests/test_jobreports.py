@@ -84,21 +84,17 @@ def test_restore_sealed_report_requires_a_new_deletion_preview(env):
         assert done["complete"] and not Path(report["file"]).exists()
 
 
-def test_sealed_history_survives_two_transfers_but_unfinished_report_is_not_adopted(env):
+def test_sealed_and_unfinished_reports_survive_two_transfers(env):
     from jwu.core.job_transfer import transfer
 
     store, job = env
     sealed, unfinished = _new(store, job), _new(store, job)
     ids = _ready(store, job, sealed)
-    pending = [unfinished]
     for session in ("second", "third"):
         args = dict(session=session, lifecycle_token=store.get_job(job.id).lifecycle_token)
         token = transfer(store, job.id, **args)["preview_token"]
         transfer(store, job.id, **args, preview_token=token, apply=True, writers_stopped=True, user_approved=True)
-        for report in pending:
-            with pytest.raises(Keep):
-                jobreports.ready(store, job.id, session, report["resource_id"], ids)
-        pending.append(jobreports.start(store, job.id, session, "test"))
+        assert jobreports.ready(store, job.id, session, unfinished["resource_id"], ids)["records"] == ids
     assert not _preview(store, job, sealed)["preview_token"]
     plan = jobcleanup.preview(store, job.id, session="third", resource_ids=[sealed["resource_id"]])
     assert _apply(store, job, plan, owner="third")["removed"]

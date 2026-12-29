@@ -77,6 +77,11 @@ def add_record(store, job_id: int, text: str, *, kind: str, status: str | None,
             if root not in {Path(p.path).resolve() for p in allowed} or gitinfo.find_repo_root(root) != root:
                 raise ValueError("cwd не является подтверждённым корнем репозитория этой работы")
             branch, commit = gitinfo.head_state(root)
+    from . import scratch
+    observations = []
+    if kind in ("test-pass", "test-fail", "review"):
+        owner = store.get_job(job_id)
+        observations = scratch.checkpoints(store, owner)
     with store.job_write():
         require_write(store, job_id, external=True)
         current = store._job_transition_row(job_id)
@@ -94,6 +99,8 @@ def add_record(store, job_id: int, text: str, *, kind: str, status: str | None,
                 status = bug_ref(bug)
             elif pending:
                 status = bug_ref(pending[0])
+        if observations:
+            scratch.save_checkpoints(store, owner, observations)
         return store._insert_job_record(job_id, text, kind=kind, status=status, branch=branch,
                                         commit=commit, suite_id=suite_id, resolves_id=resolves_id,
                                         supersedes_id=supersedes_id)

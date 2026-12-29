@@ -47,6 +47,8 @@ function fixture(){
       assert.match(data.text,/jwu_todo\(.*revision=a{64}.*jwu_todo_take.*skipped.*taken.*jwu_job_inspect/)
       assert.match(data.text,/сам запусти тесты.*браузере.*ревью/)
       assert.match(data.text,/jwu_job_inspect.*jwu-task-goal.*пуша.*HEAD.*set_session_goal.*согласуй отдельно/)
+      assert.match(data.text,/Goal.*HEAD каждого PR.*архивации.*идущем без падений CI.*явному выбору/)
+      assert.match(data.text,/неудачной проверки сразу выполни.*обновлённую цель.*отчёты оркестратору не отправляй/)
       assert.match(data.text,/Раздел: fixes.*AB-1.*Основной PR: P\/b#7.*Дополнительные связи: P\/a#7/)
       assert.doesNotMatch(data.text,/untrusted|question/);return data},
   }
@@ -223,6 +225,7 @@ test('review picker and launch use one Build and only worker revisions, includin
   assert.match(prompt.text,/строк taken.*один job_id.*каждый PR.*отдельно.*Исключи все skipped.*одну цель.*set_session_goal/)
   assert.match(prompt.text,/jwu_review_queue.*каждого.*публикацию.*отдельно/)
   assert.doesNotMatch(prompt.text,/private-|[012]{64}|jwu-start-job/)
+  assert.doesNotMatch(prompt.text,/архивации|закрыть работу/i)
 })
 
 test('batch rejects duplicate keys, mixed previews, non-reviews and wrong workspaces before dispatch',async()=>{

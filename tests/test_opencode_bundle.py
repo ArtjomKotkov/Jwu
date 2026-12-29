@@ -122,6 +122,23 @@ def test_build_goal_wait_and_simulator_contracts():
         assert item in qa, item
 
 
+def test_pr_goal_and_build_autonomy_across_entry_points():
+    goal = body("task-goal")
+    for text in ("проверки уборки и факта архивации", "Закрыть работу, убрать и архивировать",
+                 "Дождаться CI", "Оставить открытой", "Обновить цель и продолжить",
+                 "Оставить текущую цель", "не начинай расширение", "без меню", "не разрешает закрытие"):
+        assert text in goal
+    for name in ("start-job", "continue-job", "orchestrator", "cleanup", "close-job"):
+        assert "архив" in body(name) and "jwu-task-goal" in body(name)
+    orchestrator = body("orchestrator")
+    assert "Build отправляет отчёт" not in orchestrator
+    assert "Одна конкретная просьба на причину" in orchestrator
+    assert "не транслирует промежуточные отчёты" in orchestrator
+    qa = body("ui-qa")
+    assert "до и после поворота" in qa and "повтори поворот с открытой клавиатурой" in qa
+    assert "при поручении только проверить не меняй код" in qa.lower()
+
+
 def test_restore_approved_outputs_and_supporting_files():
     for item in ("«Сборка»", "«Тесты»", "«Упало»", "«Причина»", "«Вердикт»", "«Как чинить»"):
         assert item in body("build-failure")
@@ -136,7 +153,8 @@ def test_restore_approved_outputs_and_supporting_files():
                   "preview_token", "complete:true", "time.archived"):
         assert token in workflow
     assert "отдельное согласие на конкретное удаление даже при чистом дереве" not in workflow
-    assert "отдельное согласие на конкретное удаление даже при чистом дереве" in workflow_content("claude").decode()
+    assert "Новые потери согласуй отдельно" in workflow_content("claude").decode()
+    assert "cleanup_executor" in workflow and "archive_ready" in workflow
     menu = (ROOT / "jwu-session-init/references/clarify-menu-russian.md").read_text()
     assert "точное превью покажи перед меню" in menu and "Закоммитить и запушить" in menu
     rules = (ROOT.parent / "opencode_profile/jwu-rules.md").read_text()

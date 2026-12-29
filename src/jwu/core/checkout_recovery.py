@@ -67,9 +67,9 @@ def _observe(job, pending, receipt, attempt):
     identity = jobspace._checked_worktree(root, repo, branch, run)
     if (identity.root != root or identity.main != repo or identity.entry.lock is not None or identity.entry.prunable
             or (attempt and identity.head != attempt["head"])
-            or (receipt and receipt != jobspace._receipt(job, identity))):
+            or (receipt and receipt != jobspace._receipt(job, identity, attempt))):
         raise ValueError("Идентичность копии или исходный HEAD изменились.")
-    return "register", jobspace._receipt(job, identity), identity
+    return "register", jobspace._receipt(job, identity, attempt), identity
 
 
 def recover(store, job_id, *, lifecycle_token, apply=False, preview_token="", writers_stopped=False,

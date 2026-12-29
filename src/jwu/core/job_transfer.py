@@ -48,6 +48,12 @@ def pending_operations(store, job, session=""):
     return pending
 
 
+def preserve_results(store, job):
+    from . import generated_cleanup, plans
+    plans.preserve_progress(store, job)
+    generated_cleanup.preserve_legacy_origin(store, job)
+
+
 def require_idle_executor(store, job, session=""):
     pending = pending_operations(store, job, session)
     if "worker" in pending:
@@ -122,7 +128,7 @@ def _checkout(store, job, tree):
 
 def transfer(store, job_id: int, *, session: str, lifecycle_token: str, apply: bool = False,
              preview_token: str = "", user_approved: bool = False, writers_stopped: bool = False,
-             allow_initial: bool = False) -> dict:
+             allow_initial: bool = False, consume=None) -> dict:
     """session comes from trusted local context. Stopping all writers is an owner attestation.
 
     A lost response requires reading the current assignment and journal, never replaying approval.
@@ -150,10 +156,13 @@ def transfer(store, job_id: int, *, session: str, lifecycle_token: str, apply: b
     with store.job_write():
         if _state(store, job_id, session, lifecycle_token, allow_initial)[1:3] != (state, registry):
             raise ValueError("Работа изменилась во время осмотра. Передача отменена.")
+        if consume:
+            consume(store)
         if job.status != "active":
             changed = store._update_job_status(job_id, "active")
             new_token = store.resource_generation(job_id)[1]
         else:
+            preserve_results(store, job)
             new_token = uuid4().hex
             changed = store.conn.execute(
                 "UPDATE jobs SET previous_lifecycle_token=lifecycle_token, lifecycle_token=? "

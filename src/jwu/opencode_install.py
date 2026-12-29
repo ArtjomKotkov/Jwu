@@ -73,7 +73,7 @@ def agent_text(text: str, *, job_cleaner=False) -> str:
             '  - action: "*"\n    resource: "*"\n    effect: deny\n'
             '  - action: "jwu_jwu_job_resources"\n    resource: "*"\n    effect: allow\n---\n\n'
             "Для чтения используй доступный инструмент jwu_jwu_job_resources. "
-            "Действия по твоему плану выполняет закрывший чат. Не вызывай других агентов.\n\n"
+            "Действия по твоему плану выполняет текущий Build. Не вызывай других агентов.\n\n"
             + body.lstrip("\n")
         )
     return (

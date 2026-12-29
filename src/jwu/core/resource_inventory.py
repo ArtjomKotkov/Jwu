@@ -1,5 +1,5 @@
 """A work inventory and reconciliation after external cleanup. No delete commands."""
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 import json
 from pathlib import Path
 import re
@@ -10,6 +10,17 @@ from .jobspace import JobSpaceError, docker_names
 
 DOCKER_KINDS = {'container', 'network', 'volume', 'image', 'compose'}
 PATH_KINDS = {'path', 'report', 'worktree'}
+
+
+def registration_guard(store, kind):
+    if kind not in DOCKER_KINDS:
+        return nullcontext()
+    from . import compose_purge
+    return compose_purge._exclusive(store, registration=True)
+
+
+def attached_container(row):
+    return row["kind"] == "container" and _relation(row) == "attached"
 
 
 def _relation(row):
@@ -86,8 +97,8 @@ def _shared(store, job, row):
     ).fetchone() is not None
 
 
-def inventory(store, job):
-    from . import cleanup_proof
+def inventory(store, job, *, caller=""):
+    from . import cleanup_proof, job_decision
 
     rows, missing = cleanup_proof.snapshot(store, job) if job.status == "done" else (store.job_resources(job.id), [])
     items = []
@@ -97,15 +108,29 @@ def inventory(store, job):
         # Docker aliases (name vs ID) cannot be compared just by looking at registry strings.
         same_ref = True if shared else None if row['kind'] in DOCKER_KINDS else False
         items.append({**row, 'relation': relation, 'shared': same_ref})
-    result = {**docker_names(job), 'job_id': job.id, 'items': items}
+    result = {**docker_names(job), 'job_id': job.id, 'items': items, 'completion': job_decision.completion(store, job)}
     if job.status == "done":
-        from . import cleanup_recovery
+        from . import cleanup_recovery, job_access
+        executor = job_access.cleanup_session(store, job)
+        result["cleanup_access"] = ("assigned" if job.assigned_key else "restored" if executor else "manual")
+        result["cleanup_executor"] = ("mine" if caller and executor == caller else "other" if executor else "unassigned")
+        from . import closed_cleanup
+        if pending := closed_cleanup.interruptions(store, job):
+            result["interrupted"] = pending
         result["orphans"] = cleanup_proof.brief(missing)
+        saved = store.meta_items(store.workspace_meta_key(f"cleanup.retained.{job.uid}."))
+        if saved:
+            result["retained"] = [json.loads(v) for v in saved.values()]
         result["advice"] = cleanup_recovery.advice(store, job, items)
+        if result["completion"]["cleanup"] == "paused":
+            result["advice"]["order"] = []
+            result["advice"]["usage"] = "Уборка остановлена владельцем. Доступна только диагностика."
         if missing:
-            from . import closed_cleanup
-            allowed = {r["id"] for r in closed_cleanup.candidates(items + missing)}
+            allowed = {r["id"] for r in closed_cleanup.candidates(items, missing=missing)}
             result["advice"]["order"] = [rid for rid in result["advice"]["order"] if rid in allowed]
+        from .job_transfer import pending_operations
+        result["complete"] = not (rows or missing or result.get("interrupted") or pending_operations(store, job, caller))
+        result["archive_ready"] = result["complete"] and job_decision.archive_requested(store, job, caller)
     return result
 
 
@@ -255,14 +280,19 @@ def _absent_docker(row, runner, *, verify_host=False):
 
 
 def _authority(store, job, owner):
-    from .job_access import require_write
+    from .job_access import cleanup_session, require_write
+    from .job_decision import require_cleanup
+    try:
+        require_cleanup(store, job)
+    except ValueError as exc:
+        return str(exc)
     workspace = store.get_workspace(store.workspace_id)
     if not workspace or workspace.archived:
         return "Нужен действующий workspace"
     if owner:
         return ""
-    if not job.assigned_key:
-        return "Для ручной работы нужна разовая сверка владельцем в отдельном терминале"
+    if not job.assigned_key and not cleanup_session(store, job):
+        return "По поручению продолжить примите работу через jwu_job_reopen с assign_current=true."
     try:
         require_write(store, job.id, external=True, reconcile_closed=True)
     except ValueError as exc:
@@ -416,6 +446,8 @@ def _retire(store, job, row, item, reservation):
         (rid, job.uid, store.workspace_id))
     if retired.rowcount != 1:
         raise JobSpaceError("Регистрация изменилась")
+    from . import closed_cleanup
+    closed_cleanup._finish(store, f"cleanup.attempt.{job.uid}.{rid}")
     detail = f"; попытка {reservation['attempt']}" if reservation else ""
     if item.get("confirmed_owned"):
         detail += "; владелец разово подтвердил принадлежность"
@@ -425,7 +457,7 @@ def _retire(store, job, row, item, reservation):
 
 
 def reconcile(store, job_id, ids, *, apply=False, runner=None, preview_token="", owner=False,
-              finish_attempt="", detach=False, confirm_owned=False, verify_host=False):
+              finish_attempt="", detach=False, confirm_owned=False, verify_host=False, consume=None):
     """Read-only proposal, then an atomic conditional registry update. Never remove external objects."""
     if not ids or any(type(rid) is not int or rid < 1 for rid in ids) or len(ids) != len(set(ids)):
         raise JobSpaceError("Укажите точные разные ID ресурсов этой работы")
@@ -463,7 +495,7 @@ def reconcile(store, job_id, ids, *, apply=False, runner=None, preview_token="",
                              job.uid, job.lifecycle_token, job.status,
                              job.assigned_key, job.assigned_session, job.closing_session, owner, confirm_owned,
                              verify_host, detach, finish_attempt, [rows[rid] for rid in ids], result["planned"],
-                             reservations, cleanup_instructions.scope(store)]) if not reason else ""
+                             reservations, cleanup_instructions.scope(store, job)]) if not reason else ""
         result.update(can_apply=not reason, reason=reason, preview_token=token)
         if not apply:
             return result
@@ -474,6 +506,8 @@ def reconcile(store, job_id, ids, *, apply=False, runner=None, preview_token="",
             if (current.uid != job.uid or current.lifecycle_token != job.lifecycle_token
                     or current.status != job.status or _authority(store, current, owner) or before != _registry(store)):
                 raise JobSpaceError("Работа, полномочия или реестр изменились во время сверки")
+            if consume:
+                consume(store)
             try:
                 for item in result["planned"]:
                     rid = item["resource_id"]

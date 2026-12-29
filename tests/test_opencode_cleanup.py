@@ -5,7 +5,7 @@ import pytest
 from jwu import opencode_cleanup as oc
 
 
-def test_sibling_on_second_page_blocks_even_when_idle(tmp_path, monkeypatch):
+def test_only_busy_or_unknown_sibling_blocks_on_second_page(tmp_path, monkeypatch):
     root = tmp_path / "copy"
     root.mkdir()
     current = oc.job_access.session_key("opencode", "ses_owner")
@@ -16,6 +16,8 @@ def test_sibling_on_second_page_blocks_even_when_idle(tmp_path, monkeypatch):
         page = int("cursor=" in cmd[-1])
         return 0, json.dumps({"data":[rows[page]], "cursor":{"next":None if page else "page2"}}).encode(), b""
     monkeypatch.setattr(oc.bounded_process, "run", run)
+    oc.check_sessions(current, [root])
+    rows[1]["time"]["busy"] = 43
     with pytest.raises(ValueError, match="другим открытым"):
         oc.check_sessions(current, [root])
     rows[1]["location"]["directory"] = str(tmp_path / "copy2")

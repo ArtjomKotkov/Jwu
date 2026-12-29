@@ -64,6 +64,22 @@ def recover(env, monkeypatch, kind):
     return store, job, row, scan
 
 
+def test_recover_requires_new_preview_after_resume(env, monkeypatch):
+    from jwu.core import job_decision
+    store, job, row, scan = lost(env, "container")
+    monkeypatch.setattr(jobcleanup, "_run", scan)
+    with job_access.actor("executor", job.lifecycle_token):
+        plan = closed_cleanup.cleanup(store, job.id, "executor")
+        for request in (False, True):
+            job_decision.update(store, job.id, job.lifecycle_token, "executor",
+                                job_decision.completion(store, job)["revision"], request, None, dry_run=False)
+        with pytest.raises(ValueError):
+            closed_cleanup.cleanup(store, job.id, "executor", action="recover", resource_id=row["id"],
+                                   dry_run=False, preview_token=plan["preview_token"])
+    assert not store.job_resources(job.id)
+    assert cleanup_proof.missing(store, job)
+
+
 def test_recover_container_restores_only_registry(env, monkeypatch):
     store, job, row, scan = recover(env, monkeypatch, "container")
     assert store.job_resources(job.id) == [dict(row, meta=dict(row["meta"], recovered=True))]

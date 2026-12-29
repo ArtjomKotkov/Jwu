@@ -161,6 +161,39 @@ def test_previous_owner_still_blocks(registered):
         jobremoval.check_dependencies(store, job, inherited)
 
 
+def test_keep_unverified_external_path_and_release_independent_checkout(checkout):
+    from jwu.core import closed_cleanup, job_access
+    store, repo, _, job, tree, _, _ = checkout
+    private = repo.parent / "evidence"
+    private.mkdir(mode=0o700)
+    log = private / "keep"
+    log.write_text("test evidence")
+    rid = store.add_job_resource(job.id, "path", str(private), {"relation":"owned"}, session="owner")
+    store.close_job(job.id, session="owner", lifecycle_token=job.lifecycle_token)
+    job = store.get_job(job.id)
+    peer = next(r for r in store.job_resources(job.id) if r["id"] == rid)
+    assert not closed_cleanup.candidates([tree], missing=[peer])
+    with job_access.actor("owner", job.lifecycle_token):
+        args = store, job.id, "owner"
+        proposal = closed_cleanup.cleanup(*args, resource_id=tree["id"])
+        assert proposal["can_apply"] and proposal["action"] == "purge"
+        result = closed_cleanup.cleanup(*args, dry_run=False,
+                                        **{k:proposal[k] for k in ("resource_id", "action", "preview_token")})
+        assert result["removed"] and not result["complete"] and result["remaining"] == [rid]
+    assert log.read_text() == "test evidence" and not Path(tree["ref"]).exists()
+
+
+@pytest.mark.parametrize("case", ["attached", "inside", "admin", "parent"])
+def test_related_or_attached_path_keeps_checkout(registered, case):
+    from jwu.core import closed_cleanup
+    _, _, tree = registered
+    root = Path(tree["ref"])
+    target = dict(inside=root / "data", admin=Path(tree["meta"]["git_admin"]) / "log",
+                  parent=root.parent, attached=root.parent / "peer")[case]
+    path = dict(id=501, kind="path", ref=str(target), meta={"relation":"attached" if case=="attached" else "owned"})
+    assert tree not in closed_cleanup.candidates([tree, path])
+
+
 @pytest.mark.parametrize("case", ["absent", "network", "container", "renamed", "port", "daemon", "changed"])
 def test_inherited_closed_checkout_checks_stand_without_touching_previous_job(checkout, monkeypatch, case):
     from jwu.core import closed_cleanup, job_access

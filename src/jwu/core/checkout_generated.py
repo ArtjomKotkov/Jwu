@@ -21,7 +21,7 @@ def roots(raw, tracked):
     return directories
 
 
-def snapshot(parent, name, native, mount, deadline):
+def snapshot(parent, name, native, mount, deadline, *, receipt=None):
     """Bind every entry, including link text. Reject hard links leaving this directory."""
     digest = hashlib.sha256()
     links = {}
@@ -43,6 +43,10 @@ def snapshot(parent, name, native, mount, deadline):
             tick()
             if leaf.casefold() == ".git":
                 raise probe.Keep("вложенная рабочая копия Git")
+            if receipt is not None and (leaf.casefold().startswith(".env") or leaf.casefold() in {
+                    ".npmrc", ".pypirc", ".ssh", ".aws", ".minio.sys", "id_rsa", "id_ed25519"
+            } or leaf.casefold().endswith((".key", ".p12", ".pfx", ".sqlite", ".sqlite3"))):
+                raise probe.Keep("в каталоге есть потенциально личные данные")
             path = prefix + leaf
             node = os.stat(leaf, dir_fd=fd, follow_symlinks=False)
             stamp = probe._stamp(node)
@@ -59,6 +63,8 @@ def snapshot(parent, name, native, mount, deadline):
                 with probe._open_node(fd, leaf, native, mount, directory=True) as (child, _, metadata):
                     walk(child, path + "/", depth + 1)
             elif stat.S_ISREG(node.st_mode):
+                if receipt is not None and node.st_nlink != 1:
+                    raise probe.Keep("для выборочной уборки нужна независимая копия файлов")
                 if node.st_nlink > 1:
                     key = node.st_dev, node.st_ino
                     links[key] = links.get(key, node.st_nlink) - 1
@@ -89,9 +95,13 @@ def snapshot(parent, name, native, mount, deadline):
                 raise probe.Keep("специальный файл в игнорируемом каталоге")
             if probe._stamp(os.stat(leaf, dir_fd=fd, follow_symlinks=False)) != stamp:
                 raise probe.Keep("игнорируемый путь изменился")
+            if receipt is not None:
+                receipt[path] = stamp, metadata, content
             digest.update(json.dumps([path, stamp, metadata, content], ensure_ascii=True).encode("ascii"))
 
     with probe._open_node(parent, name, native, mount, directory=True) as (fd, node, metadata):
+        if receipt is not None:
+            receipt[""] = probe._stamp(node), metadata, ""
         digest.update(json.dumps([probe._stamp(node), metadata]).encode())
         walk(fd, "", 0)
     if any(links.values()):

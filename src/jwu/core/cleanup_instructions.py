@@ -18,9 +18,14 @@ def read(store):
     return store.get_meta(_NOTES_KEY) or ""
 
 
-def scope(store):
+def scope(store, job=None):
     """Changing the role or the notes invalidates cleanup previews, even after reverting text."""
-    return (store.get_meta(CHAT_KEY) or "", store.get_meta(_NOTES_KEY + ":version") or "")
+    version = store.get_meta(_NOTES_KEY + ":version") or ""
+    if job is not None:
+        from .job_decision import cleanup_revision
+        if revision := cleanup_revision(store, job):
+            version += ":" + revision
+    return (store.get_meta(CHAT_KEY) or "", version)
 
 
 def update(store, instructions, previous, *, caller=None, dashboard_admin=False):

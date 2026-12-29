@@ -181,12 +181,14 @@ _ERRORS = (Keep, ValueError, OSError, KeyError, TypeError, RuntimeError, sqlite3
 
 
 def inspect(store, job, row):
-    from . import cleanup_recovery
+    from . import cleanup_recovery, job_decision
 
     result = dict(resource_id=row["id"], kind=row["kind"], read_only=True, registered=False)
     try:
         observed = _observe(store, job, row)
-        return dict(result, state=observed["state"], advice={"action": "recover"})
+        advice = (dict(action="hold", reason="Уборка остановлена владельцем.") if job_decision.paused(store, job)
+                  else dict(action="recover"))
+        return dict(result, state=observed["state"], advice=advice)
     except _ERRORS as exc:
         return dict(result, state="blocked", reason=cleanup_recovery._blocked_reason(row["kind"], exc),
                     advice={"action": "hold"})
@@ -198,7 +200,7 @@ def recover(store, job, row, session, *, dry_run, preview_token, check_paths):
     rid = row["id"]
     result = dict(job_id=job.id, action="recover", resource_id=rid, kind=row["kind"], ref=row["ref"],
                   complete=False, can_apply=False, removed=False)
-    scope = [job.lifecycle_token, cleanup_instructions.scope(store), resource_inventory._registry(store)]
+    scope = [job.lifecycle_token, cleanup_instructions.scope(store, job), resource_inventory._registry(store)]
     try:
         if row["kind"] in resource_inventory.PATH_KINDS and check_paths:
             check_paths([row["ref"]])
@@ -211,9 +213,9 @@ def recover(store, job, row, session, *, dry_run, preview_token, check_paths):
     if not isinstance(token, str) or not jobcleanup._FULL_ID.fullmatch(token):
         raise ValueError("Нужно точное превью восстановления.")
     key = jobcleanup._hash(["recover-v1", token])
-    with store.job_write():
+    with resource_inventory.registration_guard(store, row["kind"]), store.job_write():
         current = closed_cleanup._check(store, job.id, session)
-        if (current.uid != job.uid or scope != [current.lifecycle_token, cleanup_instructions.scope(store),
+        if (current.uid != job.uid or scope != [current.lifecycle_token, cleanup_instructions.scope(store, current),
                                                resource_inventory._registry(store)]
                 or row not in missing(store, current) or not matches(store, current, row)):
             raise ValueError("Состав или привязка изменились. Сверьте остаток заново.")

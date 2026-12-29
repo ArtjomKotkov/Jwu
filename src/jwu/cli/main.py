@@ -4684,9 +4684,9 @@ def job_delete(
 def job_reopen(
     job_id: int = typer.Argument(..., help="ID работы."),
     lifecycle_token: str = typer.Option("", "--lifecycle-token", help="Токен из job show ID --json до согласования."),
-    assign_current: bool = typer.Option(False, "--assign-current", help="Подтверждаю назначение исполнителю JWU_SESSION_NAME."),
+    assign_current: bool = typer.Option(False, "--assign-current", help="Продолжить здесь с исполнителем JWU_SESSION_NAME. Для done — только уборка."),
 ) -> None:
-    """Вернуть cancelled или paused в active. Завершённую (done) переоткрыть нельзя."""
+    """Продолжить работу. Для done с --assign-current меняется только исполнитель уборки."""
     with _store() as store:
         try:
             was = local_ops.reopen_job(store, job_id, lifecycle_token=lifecycle_token,
@@ -4694,7 +4694,8 @@ def job_reopen(
         except ValueError as exc:
             err.print(str(exc), markup=False, highlight=False)
             raise typer.Exit(code=1) from exc
-    status = "уже активна" if was == "active" else "снова активна"
+    status = ("завершена, можно продолжить уборку" if was == "done" else
+              "уже активна" if was == "active" else "снова активна")
     console.print(f"[green]Работа #{job_id}[/green] {status}")
 
 
@@ -4791,7 +4792,9 @@ def job_resource(
                              click_type=click.Choice(["container", "volume", "network", "image", "compose", "path", "worktree"])),
     ref: str = typer.Option(..., "--ref", "-r", help="Имя/id ресурса, имя compose-проекта или путь каталога."),
     relation: Optional[str] = typer.Option(None, "--relation", help="owned (свой) или attached (подключённый)."),
-    scratch: str = typer.Option("", "--scratch", help="create: выделить временные файлы; seal: сверить SHA-256."),
+    scratch: str = typer.Option("", "--scratch", help="allocate: общая папка прогонов; create: отдельная; extend: добавить файлы; seal: сверить SHA-256."),
+    generated: str = typer.Option("", "--generated", help="Зависимости или сборка: prepare, seal, preview, remove."),
+    preview_token: str = typer.Option("", "--preview-token", help="Точное превью для --generated remove."),
     files: Optional[list[str]] = typer.Option(None, "--file", help="Имя нового файла; можно повторять."),
     hashes: Optional[str] = typer.Option(None, "--hashes", help="JSON: имя каждого временного файла → SHA-256."),
     lifecycle_token: str = typer.Option("", "--lifecycle-token", envvar="JWU_LIFECYCLE_TOKEN"),
@@ -4799,7 +4802,7 @@ def job_resource(
     """Записать ресурс в реестр работы. Закрытие не удаляет ресурсы."""
     from ..core import jobspace, path_purge
 
-    managed = scratch or files or hashes is not None
+    managed = scratch or files or hashes is not None or generated or preview_token
     if managed and (not explicit_workspace(ctx) or not lifecycle_token):
         raise typer.BadParameter("Для временных файлов нужны явный --workspace и версия работы.")
     with _store() as store:
@@ -4814,9 +4817,17 @@ def job_resource(
                 from ..install_files import read_json
                 session = _job_session()
                 with job_access.actor(session, lifecycle_token):
+                    if generated or preview_token:
+                        from ..core import generated_cleanup
+                        if kind != "path" or relation != "owned" or scratch or files or hashes is not None:
+                            raise ValueError("Для generated нужны kind=path и relation=owned без scratch.")
+                        _emit_json(generated_cleanup.manage(store, job_id, session, ref, generated,
+                                                            preview_token=preview_token))
+                        return
                     rid = manage(store, job_id, session, kind, relation, ref, scratch, files or None,
                                  read_json(hashes) if hashes is not None else None)
-                _emit_json({"id": rid, "ref": ref, "scratch": scratch})
+                result = rid if isinstance(rid, dict) else {"id": rid, "ref": ref}
+                _emit_json({**result, "scratch": scratch})
                 return
             jobspace.register_resource(store, job_id, kind, ref, relation=relation, session=_job_session())
         except (ValueError, jobspace.JobSpaceError) as exc:

@@ -137,8 +137,9 @@ def close_job(store, number, **options):
     return store.close_job(number, **options)
 
 
-def reopen_job(store, number, *, lifecycle_token, session="", assign_current=False):
-    return store.reopen_job(number, lifecycle_token=lifecycle_token, session=session, assign_current=assign_current)
+def reopen_job(store, number, *, lifecycle_token, session="", assign_current=False, expected_scope=""):
+    return store.reopen_job(number, lifecycle_token=lifecycle_token, session=session, assign_current=assign_current,
+                            expected_scope=expected_scope)
 
 
 def delete_job(store, number, *, expected_uid):
@@ -401,8 +402,8 @@ def jobs_on(store, on, tz=None):
     return day.isoformat(), store.jobs_on(day.isoformat(), timechain.resolve_tz(tz) if tz else None)
 
 
-def start_job(store, *, task_key="", title="", feature=None, step="", by=""):
-    """Новый ручной цикл. Создание, привязка и событие шага фиксируются вместе."""
+def start_job(store, *, task_key="", title="", feature=None, step="", by="", executor=""):
+    """Create, assign a verified caller when provided and link the step atomically."""
     task_key = (task_key or "").strip()
     title = title.strip()
     if task_key and feature:
@@ -426,5 +427,7 @@ def start_job(store, *, task_key="", title="", feature=None, step="", by=""):
             if owner:
                 raise ValueError(f"{task_key}: продолжить работу №{owner.id} ({owner.status})")
         job = store._insert_job(task_key, title, feature_id)
+        if executor:
+            store.assign_new_job(job, executor, f"direct-job:{job.uid}")
         display = plans.link_new_job_locked(store, step, job, by) if step else {}
     return job, existing, display

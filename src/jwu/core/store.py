@@ -2818,13 +2818,20 @@ class Store:
         ).fetchone():
             raise ValueError("Пункт уже взят")
         job = self._insert_job(task_key, title)
+        self.assign_new_job(job, session, object_key)
+        for note in notes:
+            self._insert_job_record(job.id, note)
+        return job
+
+    def assign_new_job(self, job: Job, session: str, object_key: str) -> None:
+        """Bind a newly inserted job before its creation transaction commits."""
+        if (not self.conn.in_transaction or not object_key or job.status != "active"
+                or self.resource_generation(job.id) != (job.uid, job.lifecycle_token)):
+            raise ValueError("Назначение требует исходной работы в транзакции создания.")
         self.conn.execute("INSERT INTO job_assignments(job_id,lifecycle_token,session,object_key) VALUES(?,?,?,?)",
                           (job.uid, job.lifecycle_token, session, object_key))
         job.assigned_key = object_key
         job.assigned_session = session
-        for note in notes:
-            self._insert_job_record(job.id, note)
-        return job
 
     def _touch_job(self, job_id: int) -> None:
         """Обновить updated_at. БЕЗ commit — вызывающий коммитит сам."""
@@ -3022,41 +3029,63 @@ class Store:
         return self._update_job_status(job_id, status) == 1
 
     def reopen_job(self, job_id: int, *, lifecycle_token: str = "", session: str | None = None,
-                   assign_current: bool = False) -> str:
-        """Reopen the job and audit the transition in one short transaction."""
+                   assign_current: bool = False, expected_scope: str = "") -> str:
+        """Continue here. A completed job can change its cleanup executor but stays done."""
         with self.job_write():
             row = self._job_transition_row(job_id)
             if row is None:
                 raise ValueError(f"Работа #{job_id} не найдена")
+            if assign_current and (not session or not session.strip()):
+                raise ValueError("Нужен текущий исполнитель.")
+            if assign_current and row["status"] == "done":
+                from .job_access import continue_cleanup
+                continue_cleanup(self, self.get_job(job_id), session, lifecycle_token, expected_scope)
+                return "done"
+            if expected_scope:
+                raise ValueError("Снимок уборки относится только к завершённой работе.")
             active = self._job_transition_is_noop(row, "active", lifecycle_token)
             assignment = self.conn.execute("SELECT lifecycle_token, session FROM job_assignments WHERE job_id=?",
                                            (row["id"],)).fetchone()
             if assign_current:
-                if not session or not session.strip() or not assignment:
-                    raise ValueError("Назначение требует контекста исполнителя и работы, взятой с доски.")
-                if active and assignment["session"] and assignment["lifecycle_token"] == row["lifecycle_token"]:
-                    self.require_job_executor(row["id"], session)
+                if (active and assignment and assignment["session"] == session
+                        and assignment["lifecycle_token"] == row["lifecycle_token"]):
                     return "active"
                 if lifecycle_token != row["lifecycle_token"]:
-                    raise ValueError("Снимок устарел. Снова проверьте назначение.")
+                    raise ValueError("Снимок устарел. Сверьте текущего исполнителя.")
             elif active:
                 return "active"
             elif session is not None and assignment:
                 raise ValueError("Для возобновления назначенной работы подтвердите назначение текущего исполнителя.")
-            from .job_transfer import require_idle_executor
-            pending = require_idle_executor(self, self.get_job(job_id), session or "")
-            if active and pending:
+            from .job_transfer import pending_operations, preserve_results, require_idle_executor
+            job = self.get_job(job_id)
+            # Git has finished; the next chat can verify the original receipt without rerunning Git.
+            registering = (active and assign_current and self.get_meta(self.checkout_receipt_key(job.uid))
+                           and self.checkout_attempt(job.uid))
+            pending = (pending_operations(self, job, session) if registering
+                       else require_idle_executor(self, job, session or ""))
+            if active and pending and not (registering and "worktree_registration" in pending
+                                            and set(pending) <= {"worktree_registration", "git_grant"}):
                 raise JobWorktreeConflict("До смены исполнителя завершите создание или уборку ресурса.")
             self._require_job_not_removing(job_id, row["id"])
             if not active and self._update_job_status(job_id, "active") != 1:
                 raise sqlite3.IntegrityError("Статус работы не обновлён")
             if assign_current:
                 if active:
+                    preserve_results(self, job)
                     self.conn.execute("UPDATE jobs SET lifecycle_token=lower(hex(randomblob(16))),"
                                       " previous_lifecycle_token=lifecycle_token WHERE id=?", (row["id"],))
-                self.conn.execute("UPDATE job_assignments SET session=?, lifecycle_token="
-                                  "(SELECT lifecycle_token FROM jobs WHERE id=?) WHERE job_id=?",
-                                  (session, row["id"], row["id"]))
+                    if registering:
+                        if registering["generation"] != job.lifecycle_token:
+                            raise JobWorktreeConflict("Попытка создания копии изменилась.")
+                        registering.setdefault("receipt_generation", job.lifecycle_token)
+                        registering["generation"] = self.resource_generation(job_id)[1]
+                        self.write_workspace_meta_locked(f"checkout.attempt.{job.uid}", json.dumps(registering))
+                if assignment:
+                    self.conn.execute("UPDATE job_assignments SET session=?, lifecycle_token="
+                                      "(SELECT lifecycle_token FROM jobs WHERE id=?) WHERE job_id=?",
+                                      (session, row["id"], row["id"]))
+                else:
+                    self.assign_new_job(self.get_job(job_id), session, f"manual-job:{row['id']}")
             was = row["status"]
             text = "Назначен исполнитель" if active else f"Работа переоткрыта (была {was})"
             if assign_current and not active:
@@ -3066,6 +3095,9 @@ class Store:
 
     def _update_job_status(self, job_id: int, status: str) -> int:
         uid = self._require_own_job(job_id)
+        if status in ("paused", "cancelled", "done"):
+            from .job_transfer import preserve_results
+            preserve_results(self, self.get_job(job_id))
         if status == "active":
             from .job_transfer import require_idle_executor
             require_idle_executor(self, self.get_job(job_id))
@@ -3089,6 +3121,7 @@ class Store:
             raise ValueError("По этому пункту уже есть активная работа")
         timestamp = _now()
         if status == "done":
+            self.conn.execute("DELETE FROM meta WHERE key GLOB ?", (self.workspace_meta_key(f"generated.{uid}.*"),))
             # Cleanup entries advance jobs.updated_at; the filesystem cutoff must not move with them.
             self.conn.execute(
                 "UPDATE job_resources SET meta=json_set(meta,'$.closed_at',?) WHERE job_id=? "
@@ -3102,7 +3135,8 @@ class Store:
 
     def close_job(self, job_id: int, *, summary: str | None = None, save_context: bool = True,
                   cleanup_preview_token: str = "", session: str = "",
-                  lifecycle_token: str = "") -> tuple[bool, list[str]]:
+                  lifecycle_token: str = "", request_cleanup: bool | None = None,
+                  request_archive: bool | None = None) -> tuple[bool, list[str]]:
         """Close atomically against an observed lifecycle token or an explicit cleanup preview.
 
         Returns (already closed, keys of new context notes). An already-closed result
@@ -3116,6 +3150,12 @@ class Store:
                 raise ValueError("summary обязателен: одна строка простыми словами, что сделано")
         if lifecycle_token and cleanup_preview_token:
             raise ValueError("Передайте либо lifecycle_token, либо токен локального превью уборки.")
+        observations = []
+        if session and lifecycle_token:
+            from . import scratch
+            observed = self.get_job(job_id)
+            if observed and observed.assigned_session == session and observed.lifecycle_token == lifecycle_token:
+                observations = scratch.checkpoints(self, observed, closing=True)
         with self.job_write():
             row = self._job_transition_row(job_id)
             if row is None:
@@ -3132,8 +3172,13 @@ class Store:
                 plan = jobcleanup.plan_to_close(self, job, cleanup_preview_token, session)
                 if plan is None:
                     return True, []
+            if request_cleanup is not None or request_archive is not None:
+                from .job_decision import record_locked
+                record_locked(self, job, session, request_cleanup, request_archive, closing=True)
             if summary is not None:
                 job.records.append(self._insert_job_record(job_id, summary, kind="summary"))
+            if observations:
+                scratch.save_checkpoints(self, job, observations)
             if self._update_job_status(job_id, "done") != 1:
                 raise sqlite3.IntegrityError("Статус работы не обновлён")
             job.status = "done"
@@ -3320,6 +3365,10 @@ class Store:
                 self.check_worktree_path(ref, include_paths=True)
             else:
                 self._check_job_worktree_removal(ref, job)
+                from .job_decision import require_cleanup
+                require_cleanup(self, self.get_job(job.job_id))
+                from .job_access import consume_checkout_decision
+                consume_checkout_decision(self, job.job_id, job.resource["id"])
                 meta = job.resource["meta"]
                 if (meta["repo"], meta["branch"]) != (str(repo), branch) or meta.get("git_admin", str(admin)) != str(admin):
                     raise JobWorktreeConflict("Git не совпадает с точной регистрацией рабочей копии")
@@ -3452,7 +3501,8 @@ class Store:
         if kind == "report":
             raise JobWorktreeConflict("Временный отчёт должен быть создан штатной командой job report-start.")
 
-        with self.worktree_write():
+        from . import resource_inventory
+        with resource_inventory.registration_guard(self, kind), self.worktree_write():
             uid = self._resource_uid(job_id, expected)
             self._require_job_not_removing(job_id, uid)
             if kind == "path":
@@ -3548,7 +3598,8 @@ class Store:
         if (attempt["target"] != list(pending)
                 or self.resource_generation(job_id) != (uid, attempt["generation"])):
             raise JobWorktreeConflict("Попытка создания копии изменилась.")
-        checkout_outcome_locked(self, job_id, attempt["grant"], outcome)
+        checkout_outcome_locked(self, job_id, attempt["grant"], outcome,
+                                receipt_generation=attempt.get("receipt_generation"))
         self.conn.execute("DELETE FROM meta WHERE key=?", (self.workspace_meta_key(f"checkout.attempt.{uid}"),))
 
     def record_checkout_result(self, job: Job, pending: tuple, session: str, receipt: str | None) -> None:

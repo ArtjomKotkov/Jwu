@@ -265,7 +265,7 @@ def _ref_locks(runner, path: Path, common: Path, branch: str, head: str, *, owne
     return tuple(locks)
 
 
-def _path_dependency(res, row) -> str:
+def _path_dependency(res, row, *, allow_unclassified=False) -> str:
     """Check both deletion roots, including for callers with their own removal reservation."""
     try:
         peer = resource_paths.canonical(row["ref"])
@@ -276,9 +276,11 @@ def _path_dependency(res, row) -> str:
     except resource_paths.PathConflict as exc:
         return str(exc)
     try:
-        meta = json.loads(row["meta"])
+        meta = row["meta"] if isinstance(row["meta"], dict) else json.loads(row["meta"])
     except (TypeError, ValueError, RecursionError):
         meta = None
+    if allow_unclassified and meta == {}:
+        return ""
     if not isinstance(meta, dict) or meta.get("relation") != "owned":
         return "не подтверждена собственная регистрация пути"
     return ""
@@ -342,7 +344,10 @@ def check_dependencies(store, job, res: dict, *, previous_stand=None) -> None:
         if row["workspace_id"] != store.workspace_id:
             raise Keep("не подтверждён workspace ресурса работы")
         if kind in ("path", "report"):
-            reason = _path_dependency(res, row)
+            from . import job_access
+            independent = (kind == "path" and not job.assigned_key
+                           and job_access.owner_for_checkout(store, job.id, res["id"]))
+            reason = _path_dependency(res, row, allow_unclassified=independent)
             if not reason:
                 continue
         elif kind == "compose":
@@ -438,6 +443,19 @@ class _DarwinStatfs(ctypes.Structure):
 
 
 class _Native:
+    @staticmethod
+    def move_exclusive(src, name, dest, target):
+        """Atomic same-filesystem rename, never replace a concurrent writer."""
+        libc = ctypes.CDLL(None, use_errno=True)
+        function, flag = ("renameatx_np", 0x4) if sys.platform == "darwin" else ("renameat2", 1)
+        move = getattr(libc, function, None)
+        if move is None:
+            raise Keep("Платформа не поддерживает атомарный перенос без замены.")
+        move.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        if move(src, os.fsencode(name), dest, os.fsencode(target), flag) != 0:
+            code = ctypes.get_errno()
+            raise OSError(code, os.strerror(code))
+
     def __init__(self):
         if sys.platform == "darwin" and ctypes.sizeof(ctypes.c_void_p) == 8:
             libc = ctypes.CDLL(None, use_errno=True)
@@ -846,6 +864,7 @@ def _checked_admin(path, repo, branch, *, owned=None, observation=False):
 
 
 def _inspect(store, job, res, runner, *, owned=None, local_main=False) -> dict:
+    from .job_decision import cleanup_revision
     if res["meta"].get("relation") != "owned":
         raise Keep("Подключённая или неизвестная рабочая копия не удаляется")
     path, branch = Path(res["ref"]), res["meta"]["branch"]
@@ -883,7 +902,7 @@ def _inspect(store, job, res, runner, *, owned=None, local_main=False) -> dict:
     _assert_idle(path, admin)
     # Own lock creation changes the admin root timestamps, not the verified file entries.
     nodes = json.dumps(scan.receipt, sort_keys=True, separators=(",", ":")).encode("ascii")
-    return {"version": _SNAPSHOT_VERSION, **identity, "parent_node": parent,
+    return {"version": _SNAPSHOT_VERSION, **identity, "parent_node": parent, "cleanup_revision": cleanup_revision(store, job),
             "admin_parent_node": _node(admin.parent, directory=True), **details,
             "nodes_digest": hashlib.sha256(nodes).hexdigest(), "history": _history(payloads, identity["head"])}
 
@@ -931,6 +950,7 @@ def confirm_paths_absent(res: dict, expected: dict) -> None:
 
 
 def remove(store, job, runner, res: dict, expected: dict, *, user_approved: bool, discard_local_changes: bool) -> None:
+    from .job_decision import require_cleanup
     require_current_snapshot(expected)
     started = False
     try:
@@ -957,6 +977,7 @@ def remove(store, job, runner, res: dict, expected: dict, *, user_approved: bool
                 raise Keep("нужно явное согласие по Git-политике")
             if any(_lock_stamp(lock) != stamp for lock, stamp in owned.items()):
                 raise Keep("замки Git изменились во время проверки")
+            require_cleanup(store, job, expected["cleanup_revision"])
             # Point-in-time checks are not isolation against other OS programs.
             started = True
             code = linked_worktree.remove_registered(runner, repo, source, admin, expected["common_node"],

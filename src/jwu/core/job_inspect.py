@@ -91,18 +91,18 @@ def inspect_job(store, job_id: int, *, session: str) -> dict:
         row = store.conn.execute("SELECT lifecycle_token FROM job_assignments WHERE job_id=?", (job.uid,)).fetchone()
         extra["assignment_reason"] = "empty_session" if row and row[0] == job.lifecycle_token else "old_generation"
     if "worktree_registration" in pending and action != "verify_registration":
-        extra["recovery_hint"] = ("Владельцу: остановите прежние записи и проверьте превью job recover-registration "
-                                  "с исходным поколением. Не создавайте новую копию.")
+        extra["recovery_hint"] = (
+            "По поручению продолжить вызовите jwu_job_reopen с assign_current=true и повторите осмотр."
+            if executor in ("other", "manual", "unassigned") and store.get_meta(store.checkout_receipt_key(job.uid))
+            else "Сверьте исход попытки создания через job recover-registration. Не создавайте новую копию.")
     elif checkout["state"] in ("blocked", "unknown"):
         extra["recovery_hint"] = "Сверьте причину остановки проверки копии и повторите job inspect до передачи."
-    elif action == "review_manual_reopen":
-        extra["recovery_hint"] = "Согласуйте возобновление ручной работы через job reopen без смены исполнителя."
-    elif action == "review_reopen":
-        extra["recovery_hint"] = "Согласуйте назначение текущего чата или выберите чат в терминале владельца."
-    elif executor == "other" and action == "inspect_only":
-        extra["recovery_hint"] = "Владелец может выбрать получателя через job transfer --choose."
+    elif action in ("review_manual_reopen", "review_reopen") or executor in ("other", "manual"):
+        extra["recovery_hint"] = "По поручению продолжить здесь вызовите jwu_job_reopen с assign_current=true."
+    from .job_decision import completion
     return {
         **extra,
+        "completion": completion(store, job),
         "workspace": store.get_workspace(store.workspace_id).slug, "job_id": job.id,
         "status": job.status, "lifecycle_token": job.lifecycle_token, "executor_state": executor,
         "interruption_cause": "unknown", "last_record_id": job.records[-1].id if job.records else None,

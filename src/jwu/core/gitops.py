@@ -1970,7 +1970,7 @@ def _check_idle(identity: linked_worktree.Identity, *, retired_host="") -> None:
 
 def _remove_job_worktree(store: "Store", path: str, job_id: int, resource_id: int, preview_token: str,
                          user_approved: bool, runner: Runner, notify: Optional[Notify], check_paths, locks) -> dict:
-    from . import jobspace
+    from . import job_decision, jobspace
 
     try:
         root = resource_paths.canonical(path)
@@ -1996,6 +1996,7 @@ def _remove_job_worktree(store: "Store", path: str, job_id: int, resource_id: in
                 raise GitOpError("Git не подтвердил точную регистрацию незаблокированной рабочей копии")
             return current
 
+        revision = job_decision.cleanup_revision(store, job)
         identity = identify()
         ctx = context(store, path, runner=runner, notify=notify, register_policy=False)
         if (ctx.root, ctx.branch, ctx.head) != (path, identity.branch, identity.head):
@@ -2023,7 +2024,7 @@ def _remove_job_worktree(store: "Store", path: str, job_id: int, resource_id: in
         verify_idle(hold_ports=locks)
         policy = gp.decide(ctx.policy, "worktree", remote=ctx.remote, branch=ctx.branch, where=ctx.where,
                            server=ctx.server)
-        token = hashlib.sha256(json.dumps(["job-worktree-remove-v3", asdict(target), digest,
+        token = hashlib.sha256(json.dumps(["job-worktree-remove-v3", asdict(target), digest, revision,
                                            ctx.remote, ctx.server, policy.level, policy.rule], sort_keys=True,
                                            ensure_ascii=True).encode("ascii")).hexdigest()
         preview = {"job_id": job_id, "resource_id": resource_id, "path": path, "branch": identity.branch,
@@ -2079,6 +2080,7 @@ def _remove_job_worktree(store: "Store", path: str, job_id: int, resource_id: in
         store.check_worktree_removal(root, attempt, job=target)
         # The reservation itself blocks normal path lookup; the target was checked above.
         job_access.require_worktree_removal(store, job_id)
+        job_decision.require_cleanup(store, job, revision)
 
     errors = (GitOpError, OSError, ValueError, sqlite3.Error, subprocess.SubprocessError)
     try:

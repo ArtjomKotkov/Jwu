@@ -659,23 +659,60 @@ class ProgressPreview:
     message: str
     access: str = ""
     previous_owner: str = ""
+    legacy_approval: bool = False
 
 
-def _progress_binding(store, step, session, scope):
+def _progress_binding(store, step, session, scope, *, local=False):
     jobs = []
     for num in step.links.get("jobs", []):
         uid = step.links.get("job_uids", {}).get(str(num))
         assignment = store.job_assignment_state(num, uid) if uid else None
         if not assignment:
             raise PlanError(f"Требуется сверка связи с работой №{num}")
+        if local and assignment[1] == "done":
+            jobs.append(uid)
+            continue
         store.require_job_executor(uid, session)
         if assignment[2] and assignment[1] != "active":
             raise PlanError(f"Назначенная работа №{num} не активна")
-        jobs.append((uid, assignment))
+        jobs.append(uid if local else (uid, assignment))
     return hashlib.sha256(_j([scope, step.id, jobs]).encode()).hexdigest()
 
 
-def progress_preview(store, ref, session, *, expected_scope, access="") -> Optional[ProgressPreview]:
+def _legacy_progress(store, step, scope, owner, previous):
+    """4.4 stored the active session and generation in the approval, even for a local plan."""
+    jobs = []
+    for num in step.links.get("jobs", []):
+        uid = step.links["job_uids"][str(num)]
+        token, status, key, current = store.job_assignment_state(num, uid)
+        if key and (current != owner or status == "done"):
+            token = store._job_transition_row(num)["previous_lifecycle_token"]
+        jobs.append((uid, (token, "active", key, owner if key else "")))
+    return previous == hashlib.sha256(_j([scope, step.id, jobs]).encode()).hexdigest()
+
+
+def preserve_progress(store, job):
+    """Convert a matching 4.4 approval while its assignment is still available."""
+    for plan in list_plans(store, status="active"):
+        items = steps(store, plan)
+        for step in items:
+            if step.status not in OPEN or step.links.get("job_uids", {}).get(str(job.id)) != job.uid:
+                continue
+            event = store.conn.execute(
+                "SELECT kind,text,by FROM plan_events WHERE step_id=? AND kind IN "
+                "('progress-approval','progress-revoked') ORDER BY id DESC LIMIT 1", (step.id,)).fetchone()
+            if not event or event["kind"] != "progress-approval":
+                continue
+            scope = _scope(plan, items)
+            try:
+                stable = _progress_binding(store, step, event["by"], scope, local=True)
+            except ValueError:
+                continue
+            if stable != event["text"] and _legacy_progress(store, step, scope, event["by"], event["text"]):
+                _event(store, plan, step, "progress-approval", stable, event["by"])
+
+
+def progress_preview(store, ref, session, *, expected_scope, access="", local=False) -> Optional[ProgressPreview]:
     """Return the exact offer for a human decision, or None for an existing grant."""
     plan, target = get_step(store, ref)
     items = steps(store, plan)
@@ -694,11 +731,13 @@ def progress_preview(store, ref, session, *, expected_scope, access="") -> Optio
         "SELECT step_id, text, by, kind, id FROM plan_events WHERE plan_id=? "
         "AND kind IN ('progress-approval','progress-revoked') ORDER BY id",
         (plan.id,))}
-    binding = _progress_binding(store, target, session, expected_scope)
+    binding = _progress_binding(store, target, session, expected_scope, local=local)
     previous, owner, decision = grants.get(target.id, ("", "", 0))
+    legacy = bool(local and owner and previous != binding
+                  and _legacy_progress(store, target, expected_scope, owner, previous))
     workspace = store.get_workspace(store.workspace_id).slug
     if access:
-        if previous != binding or not owner:
+        if (previous != binding and not legacy) or not owner:
             raise PlanError("Нет действующего согласования для этого шага")
         if access == "reassign" and session == owner:
             raise PlanError("Право уже принадлежит этому чату")
@@ -711,7 +750,7 @@ def progress_preview(store, ref, session, *, expected_scope, access="") -> Optio
         return ProgressPreview(workspace, session, expected_scope, ref, ((target.id, binding, decision),),
                                message, access, owner)
     if previous == binding and owner:
-        if owner != session:
+        if owner != session and not local:
             raise PlanError("Этот шаг согласован для другого чата")
         return None
 
@@ -729,7 +768,7 @@ def progress_preview(store, ref, session, *, expected_scope, access="") -> Optio
                 or not positions[item.id]["step_position"]):
             continue
         try:
-            candidate = _progress_binding(store, item, session, expected_scope)
+            candidate = _progress_binding(store, item, session, expected_scope, local=local)
         except ValueError:
             continue  # A different assignment cannot be included in this offer.
         old, assigned, last = grants.get(item.id, ("", "", 0))
@@ -744,18 +783,18 @@ def progress_preview(store, ref, session, *, expected_scope, access="") -> Optio
                f"Без редактирования плана и смены Goal. Снимок: {expected_scope}")
     if labels:
         message += "\nДополнительно можно включить перечисленные шаги:\n" + "\n".join(labels)
-    return ProgressPreview(workspace, session, expected_scope, ref, tuple(available), message)
+    return ProgressPreview(workspace, session, expected_scope, ref, tuple(available), message, legacy_approval=legacy)
 
 
 @_serialized
 def record_session_progress(store, ref, session, *, workspace, expected_scope, status=None, evidence=None,
-                            approved: Optional[ProgressPreview] = None, include_listed=False):
+                            approved: Optional[ProgressPreview] = None, include_listed=False, local=False):
     """Only a trusted interactive transport supplies approved, never a tool argument."""
     ws = store.get_workspace(store.workspace_id)
     if not ws or ws.slug != workspace or ws.archived:
         raise PlanError("Нужен точный активный workspace")
     access = approved.access if approved else ""
-    current = progress_preview(store, ref, session, expected_scope=expected_scope, access=access)
+    current = progress_preview(store, ref, session, expected_scope=expected_scope, access=access, local=local)
     if approved != current:
         raise PlanError("Нет подтверждения для этого чата или изменились условия плана")
     if current:

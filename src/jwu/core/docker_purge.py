@@ -23,7 +23,7 @@ _TTL = 180
 # Project only dependency and identity fields. Other projects' command lines,
 # environments, logs and health-check output must stay in the Docker client.
 _CONTAINER = (
-    '{"Id":{{json .Id}},"Name":{{json .Name}},"Image":{{json .Image}},'
+    '{"Id":{{json .Id}},"Name":{{json .Name}},"Image":{{json .Image}},"Created":{{json .Created}},'
     '"Config":{"Labels":{{json .Config.Labels}},"Image":{{json .Config.Image}},'
     '"StopSignal":{{if (index .Config "StopSignal")}}{{json .Config.StopSignal}}{{else}}""{{end}}},'
     '"State":{"Status":{{json .State.Status}},"Running":{{json .State.Running}},'
@@ -279,12 +279,12 @@ def recovery_identity(store, job, row, runner=None):
         raise Keep(_INCOMPLETE) from None
 
 
-def _snapshot(store, job_id, resource_id, runner, stopping):
+def _snapshot(store, job_id, resource_id, runner, stopping, manual=None):
     before = resource_inventory._registry(store)
     job = store.get_job(job_id)
     workspace = store.get_workspace(store.workspace_id)
-    _require(workspace and not workspace.archived and job and job.status == "done" and job.assigned_key
-             and job.closing_session and job.closing_session != "без имени",
+    _require(workspace and not workspace.archived and job and job.status == "done" and
+             (manual is not None or job_access.cleanup_session(store, job) not in ("", "без имени")),
              "Нужна закрытая назначенная работа в действующем workspace.")
     try:
         job_access.require_write(store, job_id, external=True, reconcile_closed=True)
@@ -295,11 +295,19 @@ def _snapshot(store, job_id, resource_id, runner, stopping):
     _require(row and row["kind"] in _LOSSES and row["meta"].get("relation") == "owned",
              "Нет отдельной собственной регистрации Docker за этой работой.")
     kind = row["kind"]
+    if manual is not None:
+        _require(not stopping and kind in ("container", "volume")
+                 and manual[:3] == (job.uid, job.lifecycle_token, row) and row["meta"].get("owner_verified") is True,
+                 _CHANGED)
     _require(not stopping or kind == "container", "Остановить можно только отдельный контейнер.")
     docker = probe._Docker(runner)
     _require(row["meta"].get("docker") == [docker.endpoint, docker.daemon, docker.socket],
              "Исходный Docker-хост, daemon или сокет не совпадает.")
     obj, identity, name = _target(docker, row, job.uid, _containers(docker))
+    if row["meta"].get("owner_verified") is True:
+        _require(probe._hash(obj) == row["meta"].get("owner_fingerprint"), _CHANGED)
+    if manual is not None:
+        _require(cleanup_instructions.scope(store, job) == manual[3], _CHANGED)
     _unique(store, row, identity, name)
     if row["meta"].get("recovered") is True:
         _check_recovered_use(docker, kind, obj, name)
@@ -319,7 +327,7 @@ def _snapshot(store, job_id, resource_id, runner, stopping):
     if kind == "volume":
         item["created_at"] = obj["CreatedAt"]
     scope = probe._hash(["docker-purge-v2", str(store.path), store.workspace_id, workspace.slug, job.uid,
-                         job.lifecycle_token, job.assigned_key, job.closing_session, cleanup_instructions.scope(store),
+                         job.lifecycle_token, job.assigned_key, job.closing_session, cleanup_instructions.scope(store, job),
                          row, name, cmd, obj.get("State", {}).get("StartedAt")])
     digest = probe._hash([scope, obj, item])
     docker.check_daemon()
@@ -338,7 +346,7 @@ def stop(store, job_id, resource_id, *, dry_run=True, preview_token="", runner=N
     return _operate(store, job_id, resource_id, dry_run, preview_token, runner, stopping=True)
 
 
-def _operate(store, job_id, resource_id, dry_run, preview_token, runner, *, stopping):
+def _operate(store, job_id, resource_id, dry_run, preview_token, runner, *, stopping, manual=None):
     runner = runner or probe._run
     result = dict(job_id=job_id, resource_id=resource_id, dry_run=dry_run, can_apply=False,
                   planned=[], kept=[], reason="", preview_token="", applied=False, uncertain=[], reconcile_required=False)
@@ -350,7 +358,7 @@ def _operate(store, job_id, resource_id, dry_run, preview_token, runner, *, stop
         _require(dry_run or (isinstance(preview_token, str) and probe._FULL_ID.fullmatch(preview_token)), _CHANGED)
         issued = int(time.time()) if dry_run else int(preview_token[:8], 16)
         _require(0 <= time.time() - issued < _TTL, "Срок превью истёк.")
-        args = store, job_id, resource_id, runner, stopping
+        args = store, job_id, resource_id, runner, stopping, manual
         item, digest, cmd, scope = _snapshot(*args)
         token = f"{issued:08x}" + probe._hash([issued, digest])[:56]
         _require(dry_run or token == preview_token, _CHANGED)

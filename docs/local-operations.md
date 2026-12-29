@@ -77,7 +77,7 @@ jwu -W demo job compose-review 7 --container-id CONTAINER_ID --volume VOLUME --p
 проверки. `shared=true` указывает на пересечение регистраций; при `shared=null`
 проверьте потребителей Docker. Не удаляйте общие и неподтверждённые ресурсы.
 
-Для [уборки назначенной работы](workflow.md#уборка-и-архивирование) закрывший
+Для [уборки работы](workflow.md#уборка-и-архивирование) текущий
 чат использует `jwu_closed_cleanup_step` с версией закрытой работы. Сначала
 `action=next`, затем при `can_apply=true` — точные `action`, `resource_id`
 и `preview_token` из ответа с `dry_run=false`. После каждого действия

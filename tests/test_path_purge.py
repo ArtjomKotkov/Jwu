@@ -375,6 +375,21 @@ def test_registered_compose_requires_reconciliation_and_host_check(state):
         assert path.is_dir()
 
 
+@pytest.mark.parametrize("mounted", [True, False])
+def test_attached_container_only_blocks_path_it_uses(state, mounted):
+    from jwu.core import closed_cleanup
+    store, job, rid, path, docker = state
+    store.add_job_resource(job.id, "container", docker.peer_id, {"relation":"attached"}, session="owner")
+    docker.peers[docker.peer_id] = {"Id": docker.peer_id, "State": {"Running": False},
+                                    "Config": {"Labels": {}}, "HostConfig": {},
+                                    "Mounts": [{"Type":"bind","Source":str(path) if mounted else "/other"}]}
+    store.close_job(job.id, session="owner", lifecycle_token=job.lifecycle_token)
+    with job_access.actor("owner", store.get_job(job.id).lifecycle_token):
+        assert [r["id"] for r in closed_cleanup.candidates(store.job_resources(job.id))] == [rid]
+        assert run(state)["can_apply"] is not mounted
+        assert len(store.job_resources(job.id)) == 2
+
+
 @pytest.mark.parametrize("kind", ["bind", "config", "project", "configured", "other"])
 def test_stopped_container_is_still_a_consumer(closed, kind):
     _, job, _, path, docker = closed

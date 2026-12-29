@@ -90,6 +90,52 @@ def test_assigned_job_is_checked_before_offer_and_under_writer_lock(store):
             plans.progress_preview(store, ref, "a", expected_scope=digest, access=access)
 
 
+@pytest.mark.parametrize("linked", [True, False])
+def test_local_plan_continues_across_sessions_but_remembers_revocation(store, linked):
+    ref = "PLAN-1/1а"
+    if linked:
+        with store.job_write():
+            job = store.create_assigned_job("demo", "a", "Synthetic")
+        plans.update_step(store, ref, links={"jobs": [job.id]})
+    options = dict(expected_scope=plans.view(store, "PLAN-1")["scope_digest"], local=True)
+    def preview(who, access=""):
+        return plans.progress_preview(store, ref, who, access=access, **options)
+    def record(who, **kw):
+        return plans.record_session_progress(store, ref, who, workspace="work", **options, **kw)
+    record("a", status="doing", approved=preview("a"))
+    if linked:
+        store.reopen_job(job.id, session="b", lifecycle_token=job.lifecycle_token, assign_current=True)
+    assert preview("b") is None
+    record("b", status="review")
+    if linked:
+        store.close_job(job.id, session="b", lifecycle_token=store.get_job(job.id).lifecycle_token)
+    assert preview("c") is None
+    record("c", approved=preview("c", "revoke"))
+    assert preview("b").available[0][2] and not preview("b").legacy_approval
+    with pytest.raises(plans.PlanError):
+        record("b", status="done")
+
+
+def test_legacy_approval_requires_same_scope(store):
+    with store.job_write():
+        job = store.create_assigned_job("demo", "a", "Synthetic")
+    ref = "PLAN-1/1а"
+    plans.update_step(store, ref, links={"jobs": [job.id]})
+    scope = plans.view(store, "PLAN-1")["scope_digest"]
+    offer = plans.progress_preview(store, ref, "a", expected_scope=scope)
+    plans.record_session_progress(store, ref, "a", workspace="work", expected_scope=scope,
+                                  status="doing", approved=offer)
+    for caller in ["b", "c"]:
+        store.reopen_job(job.id, session=caller, lifecycle_token=store.get_job(job.id).lifecycle_token,
+                         assign_current=True)
+    assert plans.progress_preview(store, ref, "c", expected_scope=scope, local=True) is None
+    store.close_job(job.id, session="c", lifecycle_token=store.get_job(job.id).lifecycle_token)
+    assert plans.progress_preview(store, ref, "c", expected_scope=scope, local=True) is None
+    plans.update_step(store, ref, detail="new requirements")
+    new = plans.view(store, "PLAN-1")["scope_digest"]
+    assert not plans.progress_preview(store, ref, "b", expected_scope=new, local=True).legacy_approval
+
+
 def test_transfer_rechecks_owner_and_last_decision(store):
     ref = "PLAN-1/1а"
     digest = plans.view(store, "PLAN-1")["scope_digest"]

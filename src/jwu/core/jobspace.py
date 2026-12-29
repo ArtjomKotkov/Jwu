@@ -415,7 +415,7 @@ def _inherit_tree(store, job, repo, branch, path, pending, runner, session, *, i
                 raise JobSpaceError("Содержимое копии изменилось во время проверки.")
         except JobWorktreeConflict as exc:
             raise JobSpaceError(f"Ветку занимает копия закрытой работы №{old.id}. {exc} "
-                                "Перед уборкой закрывший чат должен проверить оставшиеся файлы.") from exc
+                                "Перед уборкой проверьте оставшиеся файлы.") from exc
         locks = jobremoval._ref_locks(runner, root, identity.common, branch, identity.head)
         with jobremoval._hold_locks((*locks, identity.admin / "index.lock", identity.admin / "HEAD.lock")):
             if (remote != _origin(runner, root) or any(os.path.lexists(identity.admin / f) for f in
@@ -436,8 +436,9 @@ def _checkout_nodes(repo, path):
         raise JobSpaceError("Не подтверждены исходный репозиторий и каталог копий.") from exc
 
 
-def _receipt(job, identity):
-    raw = json.dumps([job.lifecycle_token, str(identity.root), str(identity.main), identity.branch,
+def _receipt(job, identity, attempt=None):
+    generation = (attempt or {}).get("receipt_generation", job.lifecycle_token)
+    raw = json.dumps([generation, str(identity.root), str(identity.main), identity.branch,
                       identity.head, str(identity.admin), identity.nodes])
     return hashlib.sha256(raw.encode()).hexdigest()
 
@@ -499,7 +500,7 @@ def add_worktree(store: "Store", job: "Job", repo: str, *, branch: str = "", bas
             raise JobSpaceError("За работой зарезервирована другая копия.")
         identity = _checked_worktree(path, repo_root, branch, runner)
         if (identity.entry.lock is not None or identity.root != path or identity.main != repo_root
-                or _receipt(job, identity) != receipt):
+                or _receipt(job, identity, store.checkout_attempt(job.uid)) != receipt):
             raise JobSpaceError("Копия изменилась после создания. Регистрация приостановлена.")
         result = {"kind": "worktree", "ref": str(path), "created": False,
                   "meta": {"repo": str(repo_root), "branch": branch}}

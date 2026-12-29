@@ -42,10 +42,10 @@ def _registration(store, number, rid, *, read_only):
     job = store.get_job(number)
     workspace = store.get_workspace(store.workspace_id)
     _require(job and workspace and not workspace.archived and job.status in ("active", "done"))
-    owner = job.closing_session if job.status == "done" else job.assigned_session
+    owner = job_access.cleanup_session(store, job) if job.status == "done" else job.assigned_session
     # require_write also allows unassigned jobs. They have no authority here.
-    _require(read_only or (job.assigned_key and owner and owner != "без имени" and job.lifecycle_token),
-             "Нужен назначенный исполнитель или сессия, закрывшая работу.")
+    _require(read_only or (owner and owner != "без имени" and job.lifecycle_token),
+             "Нужен текущий исполнитель работы или уборки.")
     _require(not pending_operations(store, job), "Есть незавершённая операция работы.")
     rows = store.job_resources(number)
     project = jobspace.compose_project(job.uid)
@@ -55,7 +55,7 @@ def _registration(store, number, rid, *, read_only):
              and not resource_inventory._shared(store, job, matches[0]),
              "Нет единственной собственной регистрации проекта Compose.")
     return job, rows, matches[0], [store.workspace_id, workspace.slug, job.uid, job.status,
-                                  job.lifecycle_token, job.assigned_key, owner, cleanup_instructions.scope(store)]
+                                  job.lifecycle_token, job.assigned_key, owner, cleanup_instructions.scope(store, job)]
 
 
 # Select metadata in the Docker client. Never capture Config.Env, command lines or logs.
@@ -68,7 +68,7 @@ def _labels(field):
 
 _CONTAINER = (
     '{"id":{{json .Id}},"name":{{json .Name}},"labels":' + _labels(".Config.Labels") +
-    ',"status":{{json .State.Status}},"running":{{json .State.Running}},'
+    ',"created":{{json .Created}},"status":{{json .State.Status}},"running":{{json .State.Running}},'
     '"started":{{json .State.StartedAt}},"finished":{{json .State.FinishedAt}},'
     '"unstable":{{or .State.Paused .State.Restarting .State.Dead}},'
     '"auto":{{json .HostConfig.AutoRemove}},'
@@ -150,6 +150,63 @@ def _legacy_override(store, rows, job, path, cwd):
             and start <= getattr(node, "st_birthtime", node.st_ctime) <= end and node.st_ctime <= closed)
 
 
+def _created(raw):
+    # Docker uses RFC3339Nano, while Python 3.10 accepts exactly 3 or 6 fractional digits.
+    stamp = re.fullmatch(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?(Z|[+-]\d\d:\d\d)", raw)
+    _require(stamp)
+    micros = (stamp[2] or "").ljust(6, "0")[:6]
+    return datetime.fromisoformat(stamp[1] + "." + micros + stamp[3].replace("Z", "+00:00"))
+
+
+def _external_override(store, rows, job, path, cwd, peers):
+    """Prove a private input to this stand, without adopting the file or its directory."""
+    from . import path_purge
+
+    folder = path.parent
+    if (not job or job.status != "done" or folder.parent not in path_purge._roots()
+            or not any(r["kind"] == "worktree" and r["ref"] == str(cwd)
+                       and r["meta"].get("relation") == "owned" for r in rows)
+            or not peers or not all(_FILES in p["labels"] for p in peers.values())):
+        return False
+    stands = [r for r in rows if r["kind"] == "compose" and r["ref"] == jobspace.compose_project(job.uid)]
+    if len(stands) != 1:
+        return False
+    stand, = stands
+    start, registered = (datetime.fromisoformat(ts).timestamp() for ts in (job.created_at, stand["created_at"]))
+    labelled = all(p["labels"].get(jobspace.LABEL) == str(job.uid) for p in peers.values())
+    if not labelled:
+        # Older Compose runs predate the job label. Require the exact project
+        # namespace, a stopped stand, and timestamps from the original containers.
+        if (not folder.name.startswith(stand["ref"] + "-") or not all(
+                p["labels"].get(_PROJECT) == stand["ref"] and jobspace.LABEL not in p["labels"]
+                and p["status"] == "exited" and p["running"] is False for p in peers.values())):
+            return False
+        times = [_created(p["created"]).timestamp() for p in peers.values()]
+        closed = next((datetime.fromisoformat(r.ts).timestamp() for r in reversed(job.records)
+                       if r.kind == "summary"), 0)
+        if not times or not start <= registered <= min(times) <= max(times) <= closed:
+            return False
+        registered = min(times)
+    directory, file = folder.lstat(), path.lstat()
+    if (directory.st_uid != os.geteuid() or stat.S_IMODE(directory.st_mode) != 0o700
+            or file.st_uid != os.geteuid() or stat.S_IMODE(file.st_mode) != 0o600
+            or not start <= getattr(directory, "st_birthtime", directory.st_ctime) <= registered
+            or not start <= getattr(file, "st_birthtime", file.st_ctime) <= file.st_ctime <= registered):
+        return False
+    names = [str(folder)]
+    home = Path(pwd.getpwuid(os.geteuid()).pw_dir)
+    if folder.is_relative_to(home):
+        names.append("~/" + str(folder.relative_to(home)))
+    mention = re.compile(r"(?<![\w./-])(?:" + "|".join(map(re.escape, names)) + r")(?=/|[.,;:)]?(?:\s|$))")
+    if (not any(mention.search(r.text) and datetime.fromisoformat(r.ts).timestamp() >= start
+                and (labelled or datetime.fromisoformat(r.ts).timestamp() <= closed) for r in job.records)
+            or any(store.conn.execute("SELECT 1 FROM job_records WHERE job_id!=? AND instr(text,?) LIMIT 1",
+                                      (job.uid, name)).fetchone() for name in names)):
+        return False
+    resource_inventory._check_paths(store, dict(id=0, kind="path", ref=str(folder), meta={}))
+    return True
+
+
 def _project_labels(peers, project, uid):
     """Compose records the -f list used to create each service, including later overrides."""
     first = next(iter(peers.values()))["labels"]
@@ -202,7 +259,9 @@ def _paths(store, rows, runner, peers, job):
                  "Не подтверждены рабочая папка и файлы Compose.")
         for idx, path in enumerate(files):
             _require(path.suffix in (".yml", ".yaml") and (any(root in path.parents for root in roots)
-                     or (idx > 0 and len(configs) == 1 and _legacy_override(store, rows, job, path, cwd))),
+                     or (idx > 0 and len(configs) == 1 and (
+                         _legacy_override(store, rows, job, path, cwd)
+                         or _external_override(store, rows, job, path, cwd, peers)))),
                      "Не подтверждена привязка файла Compose к рабочей копии или каталогу работы.")
             node = path.lstat()
             _require(stat.S_ISREG(node.st_mode) and node.st_nlink == 1)
@@ -295,9 +354,19 @@ def _registered_volume(meta, volume):
     _require(parsed.year > 1, reason)
 
 
+def _owned_registration(store, job, docker, reg, meta):
+    """A second registration must prove the same owner and the same Docker instance."""
+    _require(reg["workspace_id"] == store.workspace_id and reg["job_id"] == job.uid
+             and meta.get("relation") == "owned"
+             and meta.get("docker") == [docker.endpoint, docker.daemon, docker.socket]
+             and not jobcleanup._reservation(store, reg["id"]), "Есть другая регистрация ресурса стенда.")
+
+
 def _foreign(store, job, project, rows, peers, networks, data, roots, docker):
     names = {r["name"] for r in peers.values()}
     nets = {n["name"] for n in networks.values()}
+    # A separate override is a dependency, never an allowed bind-mount root.
+    configs = {Path(p) for peer in peers.values() for p in peer["labels"].get(_FILES, "").split(",")[1:]}
     for cid, row in rows.items():
         if cid in peers:
             continue
@@ -322,17 +391,16 @@ def _foreign(store, job, project, rows, peers, networks, data, roots, docker):
         for path in paths:
             _require(not any(posixpath.commonpath([path, v["path"]]) in (path, v["path"]) for v in data.values()))
             resolved = Path(path).resolve()
-            _require(not any(resource_paths.overlaps(root, resolved) for root in roots),
+            _require(not any(resource_paths.overlaps(root, resolved) for root in (*roots, *configs)),
                      "Путь стенда используется другим контейнером.")
-    for reg in store.conn.execute("SELECT job_id,kind,ref,meta FROM job_resources WHERE removed_at='' "
+    for reg in store.conn.execute("SELECT id,workspace_id,job_id,kind,ref,meta FROM job_resources WHERE removed_at='' "
                                   "AND kind IN ('container','network','volume')"):
         kind, ref = reg["kind"], reg["ref"].removeprefix("/")
         meta = json.loads(reg["meta"] or "{}")
         ids, aliases = {"container": (peers, names), "network": (networks, nets), "volume": ({}, data)}[kind]
         if ref in aliases or any(i.startswith(ref) for i in ids) or meta.get(kind + "_id") in ids:
-            _require(reg["job_id"] == job.uid and meta.get("relation") == "owned"
-                     and meta.get("docker") == [docker.endpoint, docker.daemon, docker.socket]
-                     and (not ids or meta.get(kind + "_id") in ids), "Есть другая регистрация ресурса стенда.")
+            _owned_registration(store, job, docker, reg, meta)
+            _require(not ids or meta.get(kind + "_id") in ids, "Есть другая регистрация ресурса стенда.")
             if kind == "volume":
                 _registered_volume(meta, data[ref])
 

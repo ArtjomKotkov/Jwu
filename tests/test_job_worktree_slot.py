@@ -92,7 +92,7 @@ def test_previous_stand_mount_blocks_inheritance(monkeypatch, tmp_path):
         jobspace._check_stand([], tmp_path / "copy", lambda cmd: (0, "a"*64))
 
 
-@pytest.mark.parametrize("stage", ["refused", "before", "after", "receipt", "retry"])
+@pytest.mark.parametrize("stage", ["refused", "before", "after", "receipt", "retry", "new-chat"])
 def test_interrupted_grant_reconciliation(env, stage):
     from jwu.core.checkout_recovery import recover
     from jwu.core.job_inspect import inspect_job
@@ -108,7 +108,7 @@ def test_interrupted_grant_reconciliation(env, stage):
         jobspace.add_worktree(store, job, str(repo), **args)
     grant = blocked.value.grant_id
     gp.answer_grant(store, grant, allow=True, via="cli")
-    if stage in {"receipt", "retry"}:
+    if stage in {"receipt", "retry", "new-chat"}:
         store.conn.execute("CREATE TEMP TRIGGER interrupt AFTER INSERT ON job_resources "
                            "BEGIN SELECT RAISE(FAIL,'interrupted'); END")
 
@@ -129,12 +129,26 @@ def test_interrupted_grant_reconciliation(env, stage):
     card = inspect_job(store, job.id, session="gone")
     if stage != "refused":
         assert set(card["pending"]) == {"git_grant", "worktree_registration"}
-        if stage in {"receipt", "retry"}:
+        if stage in {"receipt", "retry", "new-chat"}:
             assert card["next_check"] == "verify_registration"
             store.conn.execute("DROP TRIGGER interrupt")
         else:
             assert card["next_check"] == "reconcile"
-        if stage == "retry":
+        if stage == "new-chat":
+            old = dict(session="second", lifecycle_token=job.lifecycle_token, assign_current=True)
+            assert "assign_current" in inspect_job(store, job.id, session="second")["recovery_hint"]
+            store.reopen_job(job.id, **old)
+            store.reopen_job(job.id, session="next", lifecycle_token=store.get_job(job.id).lifecycle_token, assign_current=True)
+            with pytest.raises(ValueError):
+                store.reopen_job(job.id, **old)
+            job = store.get_job(job.id)
+            assert inspect_job(store, job.id, session="next")["next_check"] == "verify_registration"
+            store.reopen_job(job.id, session="gone", lifecycle_token=job.lifecycle_token, assign_current=True)
+            job = store.get_job(job.id)
+            assert not jobspace.add_worktree(store, job, str(repo), **args)["created"]
+            with pytest.raises(ValueError):
+                store.close_job(job.id, session="gone", lifecycle_token=old["lifecycle_token"])
+        elif stage == "retry":
             jobspace.add_worktree(store, job, str(repo), **args)
         else:
             params = dict(lifecycle_token=job.lifecycle_token)

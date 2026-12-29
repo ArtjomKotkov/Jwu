@@ -83,7 +83,7 @@ def observe(job, monkeypatch):
     monkeypatch.setattr(jobcleanup, "_run", fail)
 
     def inspect(*rows):
-        db = SimpleNamespace(job_resources=lambda number, include_removed: rows)
+        db = SimpleNamespace(job_resources=lambda number, include_removed: rows, get_workspace_meta=lambda key: "")
         result = recovery.inspect_resource(db, job, rows[0]["id"])
         assert "secret" not in str(result) and "token" not in str(result)
         assert result["read_only"] and "can_apply" not in result
@@ -121,7 +121,12 @@ def test_scratch_uses_same_guards_and_redacts_failures(observe, monkeypatch):
     scratch = row(1, "path", scratch_id="secret", sealed="secret")
     monkeypatch.setattr(recovery.os.path, "lexists", lambda ref: True)
     calls = []
-    monkeypatch.setattr(path_purge, "_guard", lambda *args: calls.append("guard") or "secret")
+    def guard(*args, observing):
+        assert observing
+        calls.append("guard")
+        return "secret"
+
+    monkeypatch.setattr(path_purge, "_guard", guard)
     monkeypatch.setattr(path_purge, "_snapshot", lambda *args: (calls.append("snapshot"), {"": 0, "secret": 1}))
     monkeypatch.setattr(path_purge, "_idle", lambda path: calls.append("idle"))
     monkeypatch.setattr(path_purge, "_checked_tree", lambda *args: calls.append("checked"))

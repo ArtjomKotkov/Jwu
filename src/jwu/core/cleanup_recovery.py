@@ -8,8 +8,9 @@ import secrets
 import sqlite3
 import subprocess
 import time
+from datetime import datetime
 
-from . import cleanup_instructions, closed_cleanup, gitops, jobcleanup, jobreports, jobspace, resource_inventory
+from . import cleanup_instructions, closed_cleanup, gitops, job_access, jobcleanup, jobreports, jobspace, resource_inventory
 from .job_transfer import pending_operations
 
 
@@ -19,7 +20,32 @@ def scope(store, job):
     rows, orphans = cleanup_proof.snapshot(store, job)
     manifests = [store.get_meta(compose_purge._key(store, job.uid, r["id"])) for r in rows if r["kind"] == "compose"]
     return closed_cleanup._hash(["cleanup-order-v1", store.workspace_id, job.uid, job.lifecycle_token,
-                                 rows, manifests, orphans, cleanup_instructions.scope(store)])
+                                 rows, manifests, orphans, cleanup_instructions.scope(store, job)])
+
+
+def check_helper(store, number, caller, completed):
+    job = closed_cleanup._owner(store, number, caller)
+    if type(completed) is not int or completed + 1 < datetime.fromisoformat(job.created_at).timestamp() * 1000:
+        raise ValueError("Результат помощника не относится к этому циклу.")
+
+
+def record_helper(store, number, caller, mid, result):
+    """Keep an idempotent audit note. Helper output never grants cleanup authority."""
+    with store.job_write():
+        job = closed_cleanup._owner(store, number, caller)
+        key = f"cleanup.helper.{job.uid}.{closed_cleanup._hash(mid)}"
+        if store.get_workspace_meta(key):
+            return
+        if result.get("uncertain"):
+            status = "нужна сверка исхода"
+        elif result.get("complete"):
+            status = "реестр пуст"
+        elif result.get("steps"):
+            status = f"выполнено шагов: {len(result['steps'])}"
+        else:
+            status = "остаток сохранён для сверки"
+        store._insert_job_record(number, f"jwu-job-cleaner завершил разбор. Результат проверки Build: {status}.")
+        store.write_workspace_meta_locked(key, status)
 
 
 _CHECKS = {
@@ -35,10 +61,10 @@ _CHECKS = {
 }
 
 
-def _after(row, rows):
+def _after(row, rows, restored=False):
     """Use the same pairwise exclusions as next, including attached and shared peers."""
     return [other["id"] for other in rows if other["id"] != row["id"]
-            and row not in closed_cleanup.candidates([row, other])]
+            and row not in closed_cleanup.candidates([row, other], restored=restored)]
 
 
 def _check_hint(row):
@@ -75,7 +101,9 @@ def advice(store, job, items) -> dict:
     """Registry hints only. The inspection order is not a plan or proof of ownership."""
     from . import compose_purge
     rows = [r for r in items if not r.get("removed_at")]
-    ready = {r["id"] for r in closed_cleanup.candidates(rows)}
+    owner = job_access.cleanup_session(store, job)
+    restored = bool(owner and not job.assigned_key)
+    ready = {r["id"] for r in closed_cleanup.candidates(rows, restored=restored)}
     inspect, hold = [], []
     dependencies = {}
     for row in rows:
@@ -83,14 +111,16 @@ def advice(store, job, items) -> dict:
         relation = resource_inventory._relation(row)
         if relation == "attached":
             reason = "Подключённый ресурс: сохранить, не отсоединять."
+        elif job.status == "done" and not job.assigned_key and not owner:
+            reason = "По поручению продолжить используйте jwu_job_reopen с assign_current=true."
         elif relation != "owned":
             reason = "Принадлежность работе не доказана."
         elif row.get("shared") is True:
             reason = "Общая регистрация или пересечение с другой бронью."
         elif kind not in _CHECKS:
             reason = "Нет проверки для этого вида ресурса."
-        elif job.status != "done" or not job.assigned_key or not job.closing_session:
-            reason = "Нет подтверждённого закрывшего чата назначенной работы."
+        elif job.status != "done" or not owner:
+            reason = "Нет текущего исполнителя уборки."
         elif kind in resource_inventory.DOCKER_KINDS and (
                 not isinstance(row["meta"].get("docker"), list) or len(row["meta"]["docker"]) != 3):
             reason = "Не зафиксирован исходный Docker-хост."
@@ -105,7 +135,7 @@ def advice(store, job, items) -> dict:
                 check = "Проверить только отсутствие. Для удаления не хватает доказательств. " + check
             # Rows of the same kind have the same blockers, except for the checkout itself.
             if rid not in ready and (kind not in dependencies or kind == "worktree"):
-                dependencies[kind] = _after(row, rows)
+                dependencies[kind] = _after(row, rows, restored)
             inspect.append(dict(inspect_resource_id=rid, kind=kind, after=dependencies.get(kind, []),
                                 check=check, when=when))
             continue
@@ -118,7 +148,7 @@ def advice(store, job, items) -> dict:
                 usage="order — очередь осмотра. При shared=null проверить потребителей Docker. "
                       "После снятия зависимостей after перечитать реестр. "
                       "when — возможные действия. Сверить observation.advice; без доказательств удержать. "
-                      "Только закрывший чат "
+                      "Текущий исполнитель "
                       "проверяет превью: follow — один шаг или группа свободных портов, затем свежий next по ID.")
 
 
@@ -127,7 +157,7 @@ def _stable_id(row):
     return isinstance(value, str) and jobcleanup._FULL_ID.fullmatch(value) is not None
 
 
-def _hint(row, rows, result):
+def _hint(row, rows, result, restored=False):
     state, kind = result["state"], row["kind"]
     if result["retired"]:
         if state in ("absent", "free"):
@@ -144,8 +174,8 @@ def _hint(row, rows, result):
         if any(checkout["counts"].get(k) != 0 for k in ("staged", "unstaged", "untracked")):
             return dict(action="hold", reason="Сначала сохранить изменения кода и неотслеживаемые файлы.")
     active = [r for r in rows if not r["removed_at"]]
-    if row not in closed_cleanup.candidates(active):
-        return dict(action="wait", after=_after(row, active), reason="После снятия зависимостей повторить осмотр.")
+    if row not in closed_cleanup.candidates(active, restored=restored):
+        return dict(action="wait", after=_after(row, active, restored), reason="После снятия зависимостей повторить осмотр.")
     if state in ("free", "absent"):
         return dict(action="reconcile", reason="Сверить и снять только регистрацию.")
     if state == "running":
@@ -157,12 +187,19 @@ def _hint(row, rows, result):
     return dict(action=action, reason=_check_hint(row))
 
 
-def lookup(inventory, ref):
+def lookup(inventory, ref, *, store=None):
     """Resolve a reported leftover within the job without probing a caller-supplied path."""
     matches = [r for r in inventory["items"] + inventory["orphans"] if r["ref"] == ref]
+    if not matches:
+        if any(r["ref"] == ref for r in inventory.get("retained", [])):
+            return dict(action="hold", retained=True, blocks_cleanup=False,
+                        reason="Сохранение зафиксировано. Файлы не удалялись.")
+        if store is None or any(r["ref"] == ref for r in store.job_resources(inventory["job_id"], include_removed=True)):
+            return dict(action="hold", reason="Была регистрация этой работы. Сверьте отсутствие или подмену.")
+        return dict(action="hold", registered=False, blocks_cleanup=False,
+                    reason="Нет записи этой работы. Сохраните объект. Одно совпадение имени не блокирует архив.")
     if len(matches) != 1:
-        reason = "Несколько регистраций с этим именем." if matches else "Нет сведений о создании в этой работе."
-        return dict(action="hold", reason=reason)
+        return dict(action="hold", reason="Несколько регистраций с этим именем.")
     row, = matches
     if "resource_id" in row:
         return dict(action="inspect", inspect_resource_id=row["resource_id"], registered=False)
@@ -180,11 +217,15 @@ def inspect_resource(store, job, resource_id):
         for candidate in cleanup_proof.missing(store, job):
             if candidate["id"] == resource_id:
                 return cleanup_proof.inspect(store, job, candidate)
-    if (job.status != "done" or not job.closing_session or not job.assigned_key
+    if (job.status != "done" or (job.assigned_key and not job.closing_session)
             or type(resource_id) is not int or not row or resource_inventory._relation(row) != "owned"):
         raise ValueError("Нужен собственный ресурс этой закрытой работы")
     result = _observe(store, job, row, rows)
-    result["advice"] = _hint(row, rows, result)
+    result["advice"] = (_hint(row, rows, result, not job.assigned_key) if job_access.cleanup_session(store, job) else
+                        dict(action="hold", reason="По поручению продолжить примите работу текущим чатом."))
+    from .job_decision import paused
+    if paused(store, job):
+        result["advice"] = dict(action="hold", reason="Уборка остановлена владельцем.")
     return result
 
 
@@ -270,11 +311,15 @@ def _observe(store, job, row, rows):
                 jobreports.snapshot(store, job, row, -job.uid)
                 return dict(result, state="present")
             from . import path_purge
-            path = path_purge._guard(store, job, row, rows)
+            path = path_purge._guard(store, job, row, rows, observing=True)
+            dependents = _after(row, [r for r in rows if not r["removed_at"]], restored=not job.assigned_key)
+            if dependents:
+                result.update(after=dependents, dependency="Сначала сверьте стенд и его потребителей перед удалением.")
             anchor, tree = path_purge._snapshot(path, job, row)
+            result["entries"] = len(tree) - 1
             path_purge._idle(path)
             path_purge._checked_tree(path, anchor, tree)
-            return dict(result, state="present", entries=len(tree) - 1)
+            return dict(result, state="present")
         if kind in resource_inventory.DOCKER_KINDS:
             from . import compose_purge, compose_stop
             try:
@@ -312,6 +357,106 @@ _ERRORS = (ValueError, jobcleanup._Keep, jobspace.JobSpaceError, gitops.GitOpErr
            sqlite3.Error, subprocess.SubprocessError)
 
 
+def auto(store, job_id, session, expected_scope, *, dry_run=True, check_paths=None):
+    """Run the existing one-use plans for the closing chat. Never retry a write."""
+    from . import cleanup_proof
+
+    job = closed_cleanup._check(store, job_id, session)
+    policy = cleanup_instructions.scope(store, job)
+    rows, lost = cleanup_proof.snapshot(store, job)
+    if type(dry_run) is not bool or (not dry_run and not expected_scope):
+        raise ValueError("Состав уборки изменился. Сверьте реестр закрытой работы.")
+    if not dry_run and check_paths:
+        paths = [r["ref"] for r in rows + lost if r["kind"] == "worktree"]
+        if paths:
+            check_paths(paths)
+    deadline = time.monotonic() + 60
+    steps, blocked, stopped = [], {}, set()
+    result = dict(job_id=job_id, action="auto", dry_run=dry_run, steps=steps, complete=False)
+    while True:
+        current = closed_cleanup._check(store, job_id, session)
+        current_scope = scope(store, current)
+        if ((not steps and expected_scope and current_scope != expected_scope)
+                or (current.uid, current.lifecycle_token) != (job.uid, job.lifecycle_token)
+                or cleanup_instructions.scope(store, current) != policy or cleanup_proof.snapshot(store, current) != (rows, lost)):
+            raise ValueError("Работа или реестр изменились. Сверьте фактический остаток.")
+        if pending := closed_cleanup.interruptions(store, current):
+            return dict(result, uncertain=True, interrupted=pending, remaining=[r["id"] for r in rows + lost],
+                        reason="Сверьте прерванный шаг через next по ID до продолжения автоуборки.")
+        available = closed_cleanup.candidates(rows, missing=lost, restored=not job.assigned_key)
+        order = [r["id"] for r in available][:128]
+        result.update(remaining=[r["id"] for r in rows + lost], blocked=blocked,
+                      expected_scope=current_scope, complete=not rows and not lost)
+        if dry_run or result["complete"]:
+            return dict(result, order=order, orphans=cleanup_proof.brief(lost))
+        if time.monotonic() >= deadline:
+            return dict(result, more=True)
+        for candidate in lost:
+            preview = closed_cleanup.cleanup(store, job_id, session, resource_id=candidate["id"],
+                                             check_paths=check_paths)
+            if preview["can_apply"] and preview["action"] == "recover":
+                restored = closed_cleanup.cleanup(store, job_id, session, resource_id=candidate["id"],
+                                                  action="recover", dry_run=False, check_paths=check_paths,
+                                                  preview_token=preview["preview_token"])
+                if not restored.get("recovered"):
+                    return dict(result, uncertain=True, reason="Проверьте результат восстановления регистрации.")
+                steps.append(dict(resource_id=candidate["id"], action="recover", removed=False))
+                rows = sorted([*rows, cleanup_proof._closed_row(candidate)], key=lambda r: r["id"])
+                lost = [r for r in lost if r != candidate]
+                break
+        else:
+            candidate = None
+        if candidate is not None:
+            continue
+        if not order:
+            return dict(result, orphans=cleanup_proof.brief(lost),
+                        reason="Нужна сверка принадлежности, потерянных регистраций или зависимостей.")
+        # Retry a failed read once, never an apply. Keep the exact preview for the closer.
+        options = dict(order=order, expected_scope=result["expected_scope"], check_paths=check_paths)
+        plan = follow(store, job_id, session, **options)
+        if (not plan["can_apply"] and available[0]["kind"] == "worktree"
+                and plan["blocked"].get(order[0]) == "найдены открытые файлы или процессы в рабочей копии/Git"):
+            plan = follow(store, job_id, session, **options)
+        blocked = plan["blocked"]
+        if not plan["can_apply"]:
+            from . import verified_files
+            for row in available:
+                if row["kind"] != "path" or not row["meta"].get("scratch_id") or row["meta"].get("sealed"):
+                    continue
+                rid = row["id"]
+                paths = check_paths or (lambda paths: None)
+                try:
+                    if not store.get_workspace_meta(f"cleanup.remainder.{job.uid}.{rid}"):
+                        review = verified_files.cleanup(store, job_id, session, rid, evidence=lambda path: {},
+                                                        check_paths=paths)
+                        if review["can_apply"]:
+                            return dict(result, review=review, blocked=blocked,
+                                        reason="Сверьте подтверждённые файлы перед выборочной уборкой.")
+                    if not lost and all(r["kind"] == "path" for r in rows):
+                        preserve = verified_files.retain(store, job_id, session, rid, "", check_paths=paths)
+                        return dict(result, preserve=preserve, blocked=blocked,
+                                    reason="Проверьте исходные доказательства и решение о сохранении остатка.")
+                except _ERRORS as exc:
+                    blocked[rid] = str(exc)[:400]
+            return dict(result, blocked=blocked, reason=plan["reason"])
+        first = plan["planned"][0]
+        if not job.assigned_key and first.get("kind") == "path" and first.get("action") == "purge":
+            return dict(result, review=plan, reason="Сверьте содержимое старой папки и сохранность нужных данных.")
+        if first.get("kind") == "worktree" and (first["preview"].get("local_losses")
+                                                or first["preview"].get("policy") == "ask"):
+            return dict(result, review=plan, reason="Сверьте превью копии в Build.")
+        if first.get("action") == "stop" and first["resource_id"] in stopped:
+            return dict(result, reason="Стенд снова запущен. Проверьте, кто его использует.")
+        outcome = follow(store, job_id, session, **options, dry_run=False, preview_token=plan["preview_token"])
+        steps.extend(outcome["steps"])
+        if outcome["uncertain"] or not outcome["steps"]:
+            return dict(result, uncertain=True, blocked=outcome["blocked"], remaining=outcome["remaining"],
+                        reason="Проверьте результат последнего действия перед продолжением.")
+        stopped.update(s["resource_id"] for s in outcome["steps"] if s["action"] == "stop")
+        removed = {s["resource_id"] for s in outcome["steps"] if s["removed"]}
+        rows = [r for r in rows if r["id"] not in removed]
+
+
 def follow(store, job_id, session, order, expected_scope, *, dry_run=True, preview_token="", check_paths=None):
     """Pin one destructive step or a group of free ports to the closer's single-use plan."""
     from . import cleanup_proof
@@ -335,7 +480,7 @@ def follow(store, job_id, session, order, expected_scope, *, dry_run=True, previ
         raise ValueError("Нужно превью порученной очереди уборки")
     key = closed_cleanup._hash(["cleanup-follow-v1", token, session, expected_scope, order])
     if dry_run:
-        available = {r["id"]: r for r in closed_cleanup.candidates(rows + orphans) if r in rows}
+        available = {r["id"]: r for r in closed_cleanup.candidates(rows, missing=orphans, restored=not job.assigned_key)}
         blocked, selected, release = {}, None, None
         ports = [rid for rid in order if rid in available and available[rid]["kind"] == "port"]
         for rid in order:

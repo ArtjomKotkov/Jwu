@@ -139,15 +139,14 @@ function workRow(ws, job) {
 }
 
 function reopenHelp(ws, job) {
-  if (!['paused', 'cancelled'].includes(job.status) || !['assigned', 'unassigned'].includes(job.assignment)) return null
   if (!/^[a-z0-9][a-z0-9._-]*$/.test(ws) || !Number.isSafeInteger(job.id) || job.id < 1) return null
-  const command = text => el('code', {style:'display:block;overflow-wrap:anywhere'}, text)
-  const cli = `jwu -W ${ws} job`
+  if (job.status === 'done' && job.resources.some(r => !r.removed)) {
+    return div('brief', `В выбранном чате напишите: «Продолжи уборку работы №${job.id} в ${ws}». Работа останется закрытой.`)
+  }
+  if (!['paused', 'cancelled'].includes(job.status) || !['assigned', 'unassigned'].includes(job.assignment)) return null
   return div('brief',
     el('b', {}, `Как продолжить работу №${job.id}`),
-    el('p', {}, 'В отдельном терминале владельца выберите существующий чат. Остановите прежние записи и подтвердите возобновление с назначением. Номер, файлы и журнал сохранятся.'),
-    command(`${cli} transfer ${job.id} --choose`),
-    el('p', {}, `После передачи в выбранном чате: «Продолжи работу №${job.id} в ${ws}».`))
+    el('p', {}, `В выбранном чате напишите: «Продолжи работу №${job.id} в ${ws}». Номер, файлы и журнал сохранятся.`))
 }
 
 function confirmReopen(ctx, job) {
@@ -256,7 +255,7 @@ function jobPage(ctx) {
 
 const canManage = ctx => ctx.data.canManagePlans === true
 const planHint = ctx => canManage(ctx) ? null :
-  el('p', {class:'muted'}, 'Изменять шаги можно в назначенном Build-чате.')
+  el('p', {class:'muted'}, 'Изменять шаги можно в текущем Build-чате.')
 
 function planAction(ctx, plan, op, step) {
   const pending = op === 'finish' ? plan.steps.filter(s => s.open) : []

@@ -197,16 +197,10 @@ async function request(action, body) {
 
 function transferHelp(ws,item,missing=false) {
   if(!/^[a-z0-9][a-z0-9._-]*$/.test(ws) || !/^[1-9]\d{0,17}$/.test(item)) return
-  const command=`jwu -W ${ws} job transfer ${item} --choose`
-  const help=()=>dialog(`Назначить чат · ${ws} №${item}`,el('div',{class:'action-preview'},
-    el('p',{},'Откройте отдельный терминал владельца на Mac mini. Выберите чат в папке этого воркспейса.'),
-    el('input',{readonly:true,value:command,'aria-label':'Команда для терминала',onfocus:e=>e.target.select()}),
-    el('div',{class:'action-note'},'Подтверждайте только после остановки прежней записи. Журнал, ветка и ресурсы останутся у работы.'),
-    el('p',{},`Затем в выбранном чате: «Продолжи работу №${item} в ${ws}».`)))
-  if(!missing) return help()
-  dialog(`Чат работы №${item} недоступен`,el('div',{class:'action-preview'},
-    el('p',{},'Не удалось найти или открыть чат на этом сервере. Назначение, журнал и ресурсы сохранены.'),
-    el('button',{onclick:help},'Как передать другому чату')))
+  dialog(missing ? `Чат работы №${item} недоступен` : `Продолжить работу №${item}`,el('div',{class:'action-preview'},
+    el('p',{},'Отправьте в выбранный рабочий чат:'),
+    el('input',{readonly:true,value:`Продолжи работу №${item} в ${ws}`,'aria-label':'Поручение для чата',onfocus:e=>e.target.select()}),
+    el('p',{},'Чат продолжит с тем же журналом, файлами и ресурсами.')))
 }
 
 function roleRequest(ws,op,sessionId,version) {

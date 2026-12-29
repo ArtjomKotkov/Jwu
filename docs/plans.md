@@ -95,7 +95,9 @@ Jwu проверяет существование файла по абсолют
 
 ## Прогресс в OpenCode
 
-Назначенный чат Build ведёт открытый шаг `executor=main` через `jwu_plan_progress`.
+Текущий чат Build ведёт открытый шаг `executor=main` через `jwu_plan_progress`.
+В локальном профиле с `JWU_LOCAL_PLAN_PROGRESS=1` при смене чата согласование
+неизменённого шага сохраняется. Явный отзыв продолжает действовать.
 Он передаёт точные `workspace`, `step`, согласованный `scope_digest` из `jwu_plan`
 как `expected_scope` и статус (`doing`, `review`, `done`) и/или доказательства.
 Пример одного элемента `evidence`:

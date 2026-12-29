@@ -51,8 +51,8 @@ def _review_path(path, job, row):
 def _target(store, number, rid):
     job = jobcleanup._job(store, number)
     workspace = store.get_workspace(store.workspace_id)
-    if (not workspace or workspace.archived or job.status != "done" or not job.assigned_key
-            or not job.closing_session or not job.lifecycle_token):
+    if (not workspace or workspace.archived or job.status != "done"
+            or not job_access.cleanup_session(store, job) or not job.lifecycle_token):
         raise JobSpaceError("Нужны действующий workspace и закрытая работа с назначенным исполнителем.")
     try:
         job_access.require_write(store, number, external=True, reconcile_closed=True)
@@ -65,11 +65,11 @@ def _target(store, number, rid):
     return job, row, rows
 
 
-def _guard(store, job, row, rows):
+def _guard(store, job, row, rows, *, verified_files=False, observing=False):
     from .job_transfer import pending_operations
 
     path = resource_paths.canonical(row["ref"])
-    if "scratch_id" in row["meta"]:
+    if "scratch_id" in row["meta"] or verified_files:
         from . import scratch
         scratch.verify_registration(store, job, row)
     elif path.name != jobspace.compose_project(job.uid) and not _review_path(path, job, row):
@@ -77,7 +77,8 @@ def _guard(store, job, row, rows):
     _check_location(store, path, row)
     if pending_operations(store, job, job.closing_session) or jobcleanup._reservation(store, row["id"]):
         raise Keep("Есть незавершённые операции работы.")
-    if any(r["kind"] in {"compose", "container", "volume"} and not r["removed_at"] for r in rows):
+    if not observing and any(r["kind"] in {"compose", "container", "volume"} and not r["removed_at"]
+                             and not resource_inventory.attached_container(r) for r in rows):
         raise Keep("Сначала завершите уборку и сверку Compose, контейнеров и томов работы.")
     return path
 
@@ -330,7 +331,11 @@ def _docker(path, job, rows, runner, tree):
     runner = runner or jobcleanup._run
     docker = jobcleanup._Docker(runner)
     host = [docker.endpoint, docker.daemon, docker.socket]
+    attached = set()
     for resource in previous:
+        if resource_inventory.attached_container(resource) and "docker" not in resource["meta"]:
+            attached.add(resource["ref"])
+            continue
         if not isinstance(resource["meta"], dict) or resource["meta"].get("docker", [])[:2] != host[:2]:
             raise Keep("Не подтверждён исходный Docker-хост стенда.")
         if resource["kind"] == "compose":
@@ -345,6 +350,8 @@ def _docker(path, job, rows, runner, tree):
         return sorted(values)
 
     before = ids()
+    if not attached.issubset(before):
+        raise Keep(reason)
     for item in docker.inspect("container", *before) if before else ():
         _consumer(item, path, job)
     if ids() != before:
@@ -353,7 +360,7 @@ def _docker(path, job, rows, runner, tree):
     return host
 
 
-def _checked_tree(path, anchor, tree, *, deleted=None):
+def _checked_tree(path, anchor, tree, *, deleted=None, check=None):
     """Recheck after external probes. Unlink only if an apply log was supplied."""
     native = _ScratchNative()
     children = {}
@@ -363,7 +370,13 @@ def _checked_tree(path, anchor, tree, *, deleted=None):
             children.setdefault(base, []).append(name)
 
     def preflight(parent, name, key):
-        stamp, meta, _ = tree[key]
+        stamp, meta, content = tree[key]
+        if stat.S_ISLNK(stamp[2]):
+            # Only generated trees can contain links. Unlink the directory entry, never its target.
+            if (jobremoval._stamp(os.stat(name, dir_fd=parent, follow_symlinks=False)) != stamp
+                    or os.readlink(name, dir_fd=parent) != content):
+                raise Keep("Ссылка изменилась после превью.")
+            return
         directory = stat.S_ISDIR(stamp[2])
         with jobremoval._open_node(parent, name, native, anchor[2], directory=directory) as (fd, node, data):
             if jobremoval._stamp(node) != stamp or data != meta:
@@ -400,9 +413,13 @@ def _checked_tree(path, anchor, tree, *, deleted=None):
                 else:
                     check_chain(chain)
                     preflight(fd, child, child_key)
+                    if check:
+                        check()
                     os.unlink(child, dir_fd=fd)
                     deleted.append(child_key)
             check_chain(chain)
+            if check:
+                check()
             os.rmdir(name, dir_fd=parent)  # fails closed on any new, unlisted entry
         finally:
             os.close(fd)
@@ -468,7 +485,7 @@ def purge(store, job_id, resource_id, *, dry_run=True, preview_token="", runner=
                     current.prs != job.prs or current.records != job.records):
                 raise Keep("Привязка PR или журнал изменились во время проверки.")
             proof = [str(store.path), store.workspace_id, current.uid, current.lifecycle_token,
-                     current.closing_session, current.assigned_key, rows, cleanup_instructions.scope(store),
+                     job_access.cleanup_session(store, current), current.assigned_key, rows, cleanup_instructions.scope(store, current),
                      repr(anchor), tree, host]
             if review:
                 proof.append([pr.model_dump() for pr in current.prs])

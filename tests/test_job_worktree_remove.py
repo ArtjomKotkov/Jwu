@@ -141,6 +141,30 @@ def test_close_cleanup_with_installed_dependencies(checkout, monkeypatch):
         assert any("Убрана рабочая копия" in r.text for r in store.get_job(job.id).records)
 
 
+def test_auto_rechecks_busy_preview_and_returns_exact_losses_to_build(checkout, monkeypatch):
+    from jwu.core import cleanup_recovery as recovery
+    store, _, _, job, copy, _, _ = checkout
+    path = Path(copy["ref"])
+    (path / "ignored.config").write_text("test")
+    store.close_job(job.id, session="owner", lifecycle_token=job.lifecycle_token)
+    job = store.get_job(job.id)
+    calls = []
+    def idle(*args):
+        calls.append(True)
+        if len(calls) == 1:
+            raise go.GitOpError("найдены открытые файлы или процессы в рабочей копии/Git")
+    monkeypatch.setattr(go, "_check_idle", idle)
+    with job_access.actor("owner", job.lifecycle_token):
+        args = store, job.id, "owner"
+        result = recovery.auto(*args, recovery.scope(store, job), dry_run=False)
+        assert len(calls) == 2 and not result["complete"] and path.exists()
+        plan = result["review"]
+        assert plan["planned"][0]["preview"]["local_losses"] == [{"path":"ignored.config", "types":["ignored"]}]
+        assert recovery.follow(*args, plan["order"], plan["expected_scope"], dry_run=False,
+                               preview_token=plan["preview_token"])["complete"]
+        assert not path.exists()
+
+
 def test_helper_reports_interrupted_git_without_releasing_reservation(checkout, monkeypatch):
     from jwu.core import cleanup_recovery as recovery
     store, _, _, job, copy, _, _ = checkout
@@ -470,6 +494,25 @@ def test_ambiguous_finish_keeps_registration_and_reservation(checkout, monkeypat
             store.set_job_status(job.id, "paused", lifecycle_token=job.lifecycle_token)
     with pytest.raises(go.GitOpError, match="бронью удаления"):
         call(store, copy, job, preview_token=p["preview_token"], user_approved=True)
+
+
+def test_stop_during_successful_git_removal_still_retires_copy(checkout):
+    from jwu.core import job_decision
+    store, _, _, job, copy, _, _ = checkout
+    p = preview(store, copy, job)
+
+    def stop_after_git(cmd):
+        code, out = go._run(cmd)
+        if "remove" in cmd and not code:
+            with Store(store.path) as peer:
+                job_decision.update(peer, job.id, job.lifecycle_token, "owner",
+                                    job_decision.completion(peer, job)["revision"], False, None, dry_run=False)
+        return code, out
+
+    assert call(store, copy, job, preview_token=p["preview_token"], user_approved=True,
+                runner=stop_after_git)["resource_retired"]
+    assert job_decision.paused(store, job) and not store.job_worktree(job.id)
+    assert not store.conn.execute("SELECT ref FROM worktree_removals").fetchall()
 
 
 @pytest.mark.parametrize("active", [True, False])

@@ -311,8 +311,10 @@ def _hold_free_port(ref: str):
 
 def preview(store: Store, job_id: int, *, session: str, resource_ids: list[int] | None = None,
             after_close: bool = False, runner: jobspace.Runner | None = None) -> dict:
+    from .job_decision import cleanup_revision
     runner = runner or _run
     job = _job(store, job_id)
+    revision = cleanup_revision(store, job)
     claim = _owner(job, session) if job.status == "active" else None
     epoch = claim
     rows = store.job_resources(job_id)
@@ -384,7 +386,7 @@ def preview(store: Store, job_id: int, *, session: str, resource_ids: list[int] 
         now = time.time()
         plan = {"entries": entries, "kept": kept, "claim": epoch, "session": session if claim is not None else "",
                 "job_generation": job.lifecycle_token, "after_close": after_close, "closed_generation": None,
-                "claim_history": _claim_history(job)}
+                "claim_history": _claim_history(job), "cleanup_revision": revision}
         with _write(store):
             current = _job(store, job_id)
             _check_owner(current, plan, session)
@@ -399,6 +401,14 @@ def preview(store: Store, job_id: int, *, session: str, resource_ids: list[int] 
     return _report(job, dry_run=True, planned=planned, kept=kept, token=token, after_close=after_close)
 
 
+def _check_decision(store, job, plan):
+    from .job_decision import require_cleanup
+    try:
+        require_cleanup(store, job, plan.get("cleanup_revision", ""))
+    except ValueError as exc:
+        raise jobspace.JobSpaceError(str(exc)) from exc
+
+
 def _load_plan(store: Store, job: Job, token: str, session: str) -> dict:
     row = store.conn.execute(
         "SELECT plan FROM job_cleanup_previews WHERE token = ? AND workspace_id = ? AND job_uid = ? AND expires_at > ?",
@@ -407,6 +417,7 @@ def _load_plan(store: Store, job: Job, token: str, session: str) -> dict:
     if row is None:
         raise jobspace.JobSpaceError("Превью не найдено для этой работы, истекло или уже применялось")
     plan = json.loads(row["plan"])
+    _check_decision(store, job, plan)
     if not plan["after_close"] and job.status != "active":
         raise jobspace.JobSpaceError("Этот токен выдан для активной работы, без after_close")
     _check_owner(job, plan, session)
@@ -548,6 +559,7 @@ def _arm_remove(store: Store, job: Job, plan: dict, session: str, res: dict, exp
             raise _Keep("работа заменилась после превью")
         try:
             _check_job(current, plan, session)
+            _check_decision(store, current, plan)
         except jobspace.JobSpaceError as exc:
             raise _Keep(str(exc)) from exc
         _resource_stamp(store, job, res)
@@ -618,6 +630,10 @@ def _finish(store: Store, job: Job, plan: dict, session: str, attempt: str,
                 elif is_report:
                     removed.append({**_identity(res), **jobreports.record_removal(store, current_job, res, expected)})
                 else:
+                    try:
+                        _check_decision(store, current_job, plan)
+                    except jobspace.JobSpaceError as exc:
+                        raise _Keep(str(exc)) from exc
                     port = _port(store, job, res)
                     result = store.conn.execute(
                         "UPDATE job_resources SET removed_at = datetime('now') WHERE id = ? AND job_id = ? "

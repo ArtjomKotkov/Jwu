@@ -5,7 +5,6 @@ import os
 import re
 import time
 from contextlib import contextmanager
-from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
 
@@ -60,9 +59,13 @@ def has_manifest(store, job_id, resource_id):
     return uid is not None and store.get_meta(_key(store, uid, resource_id)) is not None
 
 
-def _binding(store, job, row):
-    return jobcleanup._hash(["compose-purge-v2", str(store.path), store.workspace_id, job.uid, job.id,
-                             job.status, job.lifecycle_token, job.assigned_key, job.closing_session, row])
+def _binding(store, job, row, *, legacy=False):
+    from . import job_access
+    if legacy:
+        return jobcleanup._hash(["compose-purge-v2", str(store.path), store.workspace_id, job.uid, job.id,
+                                 job.status, job.lifecycle_token, job.assigned_key, job_access.cleanup_origin(store, job), row])
+    return jobcleanup._hash(["compose-purge-v3", store.get_meta("storage:database_id"), store.workspace_id,
+                             job.uid, job.lifecycle_token, row])
 
 
 def _load(store, job, row):
@@ -72,8 +75,9 @@ def _load(store, job, row):
     try:
         saved = json.loads(raw)
         checksum = saved.pop("checksum")
-        _require(checksum == jobcleanup._hash(saved) and saved["binding"] == _binding(store, job, row)
-                 and saved["version"] in (1, 2) and set(saved["members"]) == set(saved["gone"]) == set(_KINDS)
+        _require(checksum == jobcleanup._hash(saved) and saved["version"] in (1, 2, 3)
+                 and saved["binding"] == _binding(store, job, row, legacy=saved["version"] < 3)
+                 and set(saved["members"]) == set(saved["gone"]) == set(_KINDS)
                  and _ID.fullmatch(saved["roots"]) and _ID.fullmatch(saved["config"])
                  and re.fullmatch("[0-9a-f]{32}", saved["attempt"])
                  and saved["members"]["container"] and saved["members"]["network"], _BAD_MANIFEST)
@@ -82,7 +86,7 @@ def _load(store, job, row):
             _require(len(members) <= 128 and all(pattern.fullmatch(k) and _ID.fullmatch(v)
                                                  for k, v in members.items()), _BAD_MANIFEST)
             _require(set(saved["gone"][kind]) <= members.keys(), _BAD_MANIFEST)
-        if saved["version"] == 2:
+        if saved["version"] >= 2:
             _require(saved["configs"].keys() == saved["members"]["container"].keys()
                      and all(_ID.fullmatch(v) for v in saved["configs"].values()), _BAD_MANIFEST)
         return saved
@@ -117,14 +121,18 @@ def verify_absent(store, job, row, runner):
 
 
 @contextmanager
-def _exclusive(store):
-    # Serialize cooperating removers across processes, without holding SQLite over Docker.
+def _exclusive(store, *, registration=False):
+    # Registrations may coexist, but must not slip between the last scan and Docker rm.
     # The kernel releases this directory lock even on abrupt process death.
     fd = os.open(Path(store.path).parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            mode = fcntl.LOCK_SH if registration else fcntl.LOCK_EX
+            fcntl.flock(fd, mode | fcntl.LOCK_NB)
         except BlockingIOError as exc:
+            if registration:
+                from .store import JobWorktreeConflict
+                raise JobWorktreeConflict("Идёт уборка Compose. Повторите регистрацию после сверки.") from exc
             raise jobcleanup._Keep("Уже выполняется уборка Compose. Повторите осмотр позже.") from exc
         yield
     finally:
@@ -139,7 +147,7 @@ def _checkpoint(store, number, rid, snapshot, revision, gone):
         prior = _load(store, job, row)
         _require(job.status == "done" and prior == snapshot["manifest"], _CHANGED)
         saved = dict(prior) if prior else {
-            "version": 2, "binding": _binding(store, job, row), "configs": snapshot["configs"],
+            "version": 3, "binding": _binding(store, job, row), "configs": snapshot["configs"],
             "roots": snapshot["roots"], "config": snapshot["config"],
             "members": {k: {ref: jobcleanup._hash(obj) for ref, obj in snapshot[k].items()} for k in _KINDS},
         }
@@ -163,14 +171,6 @@ def _owners(peers, project, uid):
                  and row["started"] and row["finished"], "Сначала отдельно остановите весь проект Compose.")
 
 
-def _created(raw):
-    # Docker uses RFC3339Nano, while Python 3.10 accepts exactly 3 or 6 fractional digits.
-    stamp = re.fullmatch(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?(Z|[+-]\d\d:\d\d)", raw)
-    _require(stamp)
-    micros = (stamp[2] or "").ljust(6, "0")[:6]
-    return datetime.fromisoformat(stamp[1] + "." + micros + stamp[3].replace("Z", "+00:00"))
-
-
 def _volumes(peers, data, volumes):
     _require(len({v["path"] for v in volumes.values()}) == len(volumes))
     for name, volume in volumes.items():
@@ -180,14 +180,14 @@ def _volumes(peers, data, volumes):
         users = [(row, m) for row in peers.values() for m in row["mounts"]
                  if m["Type"] == "volume" and m["Name"] == name]
         _require(users and all(m["Source"] == volume["path"] for _, m in users))
-        created = _created(volume["created"])
+        created = stand._created(volume["created"])
         if not volume["anonymous"]:
             continue
         # An anonymous label survives reuse by a later container. Require an implicit
         # Docker mount created together with its only consumer, never an explicit source.
         _require(len(users) == 1 and "com.docker.compose.volume" not in volume["labels"])
         row, mount = users[0]
-        consumer = _created(row["use"]["created"])
+        consumer = stand._created(row["use"]["created"])
         explicit, _ = stand._mounts({**row, "mounts": []})
         _require(abs((created - consumer).total_seconds()) < 1
                  and name not in explicit and isinstance(row["use"]["declared"], dict)
@@ -200,8 +200,10 @@ def _repo(ref):
     return ref.split("@")[0].split(":")[0]
 
 
-def _images(store, project, uid, images, peers, uses, *, verified):
-    aliases = set()
+def _images(store, job, docker, project, images, peers, uses, *, verified):
+    uid = str(job.uid)
+    aliases = {}
+    digests = {}
     for iid, image in images.items():
         labels = image["labels"]
         service = labels[_SERVICE]
@@ -214,30 +216,49 @@ def _images(store, project, uid, images, peers, uses, *, verified):
                  and (verified or any(r["labels"][_SERVICE] == service and r["use"]["image"] == iid
                                       and r["use"]["ref"] in (repo, repo + ":latest") for r in peers.values())),
                  "Нет точного подтверждения собственного образа сервиса или есть другие теги.")
-        aliases.add(repo)
+        _require(repo not in aliases, "Неоднозначный образ сервиса Compose.")
+        aliases[repo] = iid
+        for digest in image["digests"] or []:
+            digests[digest.partition("@")[2]] = iid
     for row in peers.values():
         use = row["use"]
         if _repo(use["ref"]).startswith(project + "-"):
-            _require(use["image"] in images and _repo(use["ref"]) in aliases,
+            _require(aliases.get(_repo(use["ref"])) == use["image"],
                      "Образ с именем проекта не подтверждён по полному ID и меткам Compose.")
     for cid, use in uses.items():
         _require(_IMAGE_ID.fullmatch(use["image"]) and use["ref"])
         if cid not in peers:
             _require(use["image"] not in images and _repo(use["ref"]) not in aliases,
                      "Образ используется другим контейнером.")
-    for reg in store.conn.execute("SELECT ref,meta FROM job_resources WHERE kind='image' AND removed_at=''"):
+    # Keep the registry intact. The normal next step reconciles the image only
+    # once the Compose manifest and an independent Docker listing prove absence.
+    registered = {}
+    for reg in store.conn.execute("SELECT id,workspace_id,job_id,ref,meta FROM job_resources "
+                                  "WHERE kind='image' AND removed_at=''"):
         ref = reg["ref"]
-        stable = json.loads(reg["meta"] or "{}").get("image_id", ref)
-        _require(_repo(ref) not in aliases and not any(
-            iid[7:].startswith(value.removeprefix("sha256:")) for iid in images for value in (ref, stable)
-        ), "Есть отдельная регистрация образа.")
+        meta = json.loads(reg["meta"] or "{}")
+        stable = meta.get("image_id", "")
+        by_name = aliases.get(_repo(ref))
+        by_digest = digests.get(ref.rpartition("@")[2])
+        matches = {iid for iid in images if iid in (by_name, by_digest) or iid[7:].startswith(ref.removeprefix("sha256:"))
+                   or (stable and iid[7:].startswith(stable.removeprefix("sha256:"))) or ref.endswith("@" + iid)}
+        if not matches:
+            continue
+        stand._owned_registration(store, job, docker, reg, meta)
+        iid = "sha256:" + stable
+        _require(matches == {iid} and iid not in registered
+                 and (ref in (iid, stable) or (by_name == iid and ref in (_repo(ref), _repo(ref) + ":latest"))),
+                 "Не подтверждена однозначная регистрация образа Compose по полному ID.")
+        registered[iid] = reg["id"]
+    return registered
 
 
 def _scan(store, number, rid, runner, original=None, gone=(), *, read_only=False):
     """Rebuild the authorized remainder, retaining original provenance after container removal."""
     revision = stand._revision(store, number, rid, read_only=read_only)
     job, registrations, resource, authority = stand._registration(store, number, rid, read_only=read_only)
-    _require(job.status == "done" and job.closing_session, "Нужна сессия, закрывшая работу.")
+    # _registration already authenticates mutations. Inventory must work before recovery.
+    _require(job.status == "done", "Нужна закрытая работа.")
     saved = _load(store, job, resource)
     if original:
         _require(saved == original["manifest"], _CHANGED)
@@ -305,12 +326,12 @@ def _scan(store, number, rid, runner, original=None, gone=(), *, read_only=False
     # Retain even the removed identities to detect replacement consumers or registrations.
     source = original or objects
     stand._foreign(store, job, project, rows, owners, source["network"], source["volume"], roots, docker)
-    _images(store, project, uid, source["image"], owners, uses, verified=saved is not None)
+    registered = _images(store, job, docker, project, source["image"], owners, uses, verified=saved is not None)
     _require(stand._containers(docker) == rows, _CHANGED)
     docker.check_daemon()
     _require(revision == stand._revision(store, number, rid, read_only=read_only), _CHANGED)
     return docker, dict(objects, project=project, scope=scope, roots=root_identity, config=config,
-                        configs=configs, manifest=saved), revision
+                        configs=configs, manifest=saved, registered_images=registered), revision
 
 
 def _plan(snapshot):
@@ -321,6 +342,8 @@ def _plan(snapshot):
                 item.update(anonymous=row["anonymous"], created_at=row["created"])
             elif kind == "image":
                 item.update(tags=row["tags"])
+                if ref in snapshot["registered_images"]:
+                    item["image_resource_id"] = snapshot["registered_images"][ref]
             else:
                 item.update(name=row["name"])
             yield item

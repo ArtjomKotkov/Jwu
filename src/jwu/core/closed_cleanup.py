@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from contextlib import nullcontext
 
 from . import cleanup_instructions, cleanup_proof, gitops, job_access, jobreports, job_transfer, resource_inventory
 
@@ -10,16 +11,29 @@ from . import cleanup_instructions, cleanup_proof, gitops, job_access, jobreport
 _ORDER = ("compose", "container", "network", "volume", "image", "port", "report", "path", "worktree")
 
 
-def candidates(rows):
+def candidates(rows, *, missing=(), restored=False):
     """Independent targets for inspection. The live preview still decides every operation."""
-    kinds = {r["kind"] for r in rows}
+    kinds = {r["kind"] for r in rows} | {r["kind"] for r in missing}
     owned = [r for r in rows if resource_inventory._relation(r) == "owned" and r["kind"] in _ORDER]
     result = []
     for row in sorted(owned, key=lambda r: (_ORDER.index(r["kind"]), r["id"])):
         kind = row["kind"]
-        if kind == "worktree" and len(rows) != 1:
+        if kind == "worktree" and missing:
             continue
-        if kind in ("report", "path") and kinds & resource_inventory.DOCKER_KINDS:
+        if kind == "worktree" and len(rows) != 1:
+            # An unrelated scratch/report can stay on hold. Recheck both Git
+            # roots and the live registry again in job_worktree_removal_target.
+            from . import jobremoval
+            if any(other is not row and (other["kind"] not in ("path", "report")
+                    or not other.get("ref") or not row.get("ref")
+                    or jobremoval._path_dependency(row, other, allow_unclassified=restored and other["kind"] == "path"))
+                   for other in rows):
+                continue
+        if kind == "report" and kinds & resource_inventory.DOCKER_KINDS:
+            continue
+        if kind == "path" and (any(r["kind"] in resource_inventory.DOCKER_KINDS
+                                   and not resource_inventory.attached_container(r) for r in rows)
+                               or any(r["kind"] in resource_inventory.DOCKER_KINDS for r in missing)):
             continue
         if kind in ("network", "volume", "image") and kinds & {"compose", "container"}:
             continue
@@ -33,8 +47,8 @@ def _owner(store, job_id, session):
     job = store.get_job(job_id)
     ws = store.get_workspace(store.workspace_id)
     if (not ws or ws.archived or not job or job.status != "done" or not session
-            or not job.assigned_key or job.closing_session != session):
-        raise ValueError("Уборка доступна закрывшему назначенную работу чату")
+            or job_access.cleanup_session(store, job) != session):
+        raise ValueError("По поручению продолжить примите работу текущим чатом через jwu_job_reopen с assign_current=true.")
     job_access.require_write(store, job_id, external=True, reconcile_closed=True)
     return job
 
@@ -80,9 +94,12 @@ def _step(store, job, row, action, *, apply=False, token="", check_paths=None):
         return dict(preview_token=_hash(snapshot), planned=jobreports.details(row, snapshot))
     elif kind == "worktree":
         try:
-            return gitops.worktree_remove(store, row["ref"], delete_branch=False, job_id=number,
-                                         resource_id=rid, user_approved=apply, preview_token=token,
-                                         check_paths=check_paths)
+            owner = (job_access.closed_checkout(store, number, rid, job.lifecycle_token)
+                     if not job.assigned_key and job_access.cleanup_session(store, job) else nullcontext())
+            with owner:
+                return gitops.worktree_remove(store, row["ref"], delete_branch=False, job_id=number,
+                                             resource_id=rid, user_approved=apply, preview_token=token,
+                                             check_paths=check_paths)
         except gitops.Blocked as error:
             if error.level == "ask" and not apply:
                 return error.to_dict()
@@ -96,6 +113,16 @@ def _hash(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=True).encode()).hexdigest()
 
 
+def interruptions(store, job):
+    attempts = store.meta_items(store.workspace_meta_key(f"cleanup.attempt.{job.uid}."))
+    return [{k: record[k] for k in ("resource_id", "kind", "action")}
+            for record in map(json.loads, attempts.values())]
+
+
+def _finish(store, key):
+    store.conn.execute("DELETE FROM meta WHERE key=?", (store.workspace_meta_key(key),))
+
+
 def cleanup(store, job_id, session, *, action="next", resource_id=None, preview_token="", dry_run=True,
             check_paths=None):
     """Always derive the next target from live registrations. No batch deletion on a stale list."""
@@ -105,7 +132,7 @@ def cleanup(store, job_id, session, *, action="next", resource_id=None, preview_
         raise ValueError("Нужен номер регистрации ресурса")
     if type(dry_run) is not bool:
         raise ValueError("Нужно логическое значение dry_run.")
-    choices = candidates(rows + orphans)
+    choices = candidates(rows, missing=orphans, restored=not job.assigned_key)
     lost = next((r for r in orphans if resource_id in (None, r["id"])), None)
     if lost:
         if not dry_run and (action != "recover" or not preview_token or resource_id is None):
@@ -122,6 +149,8 @@ def cleanup(store, job_id, session, *, action="next", resource_id=None, preview_
                  for r in rows + orphans]
     result = dict(job_id=job_id, remaining=remaining, complete=not remaining, can_apply=False)
     if not remaining:
+        if pending := interruptions(store, job):
+            result.update(complete=False, uncertain=True, interrupted=pending)
         return result
     if not choices:
         return dict(result, reason="Остались подключённые или неподтверждённые ресурсы либо их зависимости.")
@@ -129,6 +158,8 @@ def cleanup(store, job_id, session, *, action="next", resource_id=None, preview_
     if row is None:
         raise ValueError("Ресурс недоступен или ещё нужен другим шагам уборки")
     rid, kind = row["id"], row["kind"]
+    attempt_key = f"cleanup.attempt.{job.uid}.{rid}"
+    interrupted = store.get_workspace_meta(attempt_key)
     result["alternative_ids"] = [r["id"] for r in choices if r["id"] != rid]
     if action not in ("next", "stop", "purge", "reconcile"):
         raise ValueError("Неизвестное действие уборки")
@@ -149,11 +180,14 @@ def cleanup(store, job_id, session, *, action="next", resource_id=None, preview_
             if compose_purge.has_manifest(store, job_id, rid):
                 action = "purge"
     result["action"] = action
+    if interrupted and json.loads(interrupted)["action"] == "verified" and action != "reconcile":
+        return dict(result, reason="Прервано выборочное удаление. Сверьте исходную попытку через verified.")
     if kind == "port" and action != "reconcile":
         return dict(result, reason=blocked or "Порт ещё занят или проверка Docker недоступна")
     if action != "reconcile" and resource_inventory._shared(store, job, row):
         return dict(result, reason="Пересечение с другим ресурсом или бронью")
-    before = [store.workspace_id, job.uid, job.lifecycle_token, session, rows, orphans, cleanup_instructions.scope(store)]
+    before = [store.workspace_id, job.uid, job.lifecycle_token, session, rows, orphans, interrupted,
+              cleanup_instructions.scope(store, job)]
     if not dry_run:
         digest, _, inner = preview_token.partition(":")
         if not inner or digest != _hash(["closed-cleanup-v1", before, rid, action, inner]):
@@ -184,9 +218,27 @@ def cleanup(store, job_id, session, *, action="next", resource_id=None, preview_
         return dict(result, preview_token=digest + ":" + inner, can_apply=True)
     if (_check(store, job_id, session).uid != job.uid
             or rows != store.job_resources(job_id) or orphans != cleanup_proof.missing(store, job)
-            or before[-1] != cleanup_instructions.scope(store)):
+            or before[-1] != cleanup_instructions.scope(store, job)):
         raise ValueError("Снимок уборки изменился. Получите новый.")
+    # Only the intent is committed under the registry lock. A lost response
+    # requires a new explicit observation rather than another automatic write.
+    external = action in ("stop", "purge") and kind in resource_inventory.DOCKER_KINDS | {"path"}
+    if external:
+        with store.job_write():
+            if (store.get_workspace_meta(attempt_key) != interrupted or _check(store, job_id, session).uid != job.uid
+                    or rows != store.job_resources(job_id) or before[-1] != cleanup_instructions.scope(store, job)):
+                raise ValueError("Изменился снимок попытки уборки.")
+            store.write_workspace_meta_locked(attempt_key, json.dumps(
+                dict(resource_id=rid, kind=kind, action=action, digest=digest)))
     outcome = _step(store, job, row, action, apply=True, token=inner, check_paths=check_paths)
+    if external and not (outcome.get("uncertain") or outcome.get("partial") or
+                         any(e.get("state") == "uncertain" for e in outcome.get("kept", []))):
+        if not outcome.get("applied") and not outcome.get("needs_reconcile") and not interrupted:
+            with store.job_write():
+                _finish(store, attempt_key)
+        elif action == "stop" and not outcome.get("reason"):
+            with store.job_write():
+                _finish(store, attempt_key)
     if (action == "purge" and kind not in ("worktree", "report")
             and (outcome.get("applied") or outcome.get("needs_reconcile")) and not outcome.get("reason")):
         check = resource_inventory.reconcile(store, job_id, [rid])

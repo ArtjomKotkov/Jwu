@@ -1207,11 +1207,15 @@ def checkout_gate(gate, ctx, reserve, **kwargs):
         _checkout_reserver.reset(marker)
 
 
-def checkout_outcome_locked(store, job_id, grant_id, outcome):
+def checkout_outcome_locked(store, job_id, grant_id, outcome, *, receipt_generation=None):
     if grant_id is None:
         return
     row = _grant_row(store, grant_id)
-    if row["status"] != "used" or row["op"] != "worktree_create" or not _bound(store, row, job_id):
+    # Record the result of the already consumed grant against the generation that ran Git.
+    original = (json.dumps((store.job_uid(job_id), receipt_generation))
+                if receipt_generation else _binding(store, job_id))
+    if (row["status"] != "used" or row["op"] != "worktree_create" or row["job_id"] != job_id
+            or store.get_workspace_meta(f"grant.generation.{grant_id}") != original):
         raise PolicyError("Изменилась привязка допуска к созданию копии.")
     _audit_locked(store, op=row["op"], remote=row["remote"], branch=row["branch"], job_id=job_id,
                   decision=f"result:{outcome}", detail=f"допуск #{grant_id}")

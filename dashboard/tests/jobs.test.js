@@ -76,26 +76,29 @@ test('resource history distinguishes inheritance, release and removal', () => {
   for (const label of ['Передана другой работе','Регистрация снята','Копия удалена','Унаследована'])
     assert.ok(root.text.includes(label))
 })
-test('previously assigned jobs explain owner-only recovery in order, without a dashboard action', () => {
+test('only a remaining registration suggests continuing cleanup', () => {
+  const card = removed => render({page:'job',ws:'team',data:{job:{...detail,status:'done',
+    resources:[{kind:'worktree',ref:'/copy',removed}]}}})
+  assert.match(card('').text,/Продолжи уборку работы №8 в team/)
+  assert.doesNotMatch(card('yesterday').text,/Продолжи уборку/)
+})
+test('resume in a chosen chat without a terminal or a dashboard write', () => {
   for (const status of ['paused','cancelled']) {
     for (const writable of [true,false]) {
       const job = {...detail,status,assignment:'unassigned'}
       const root = render({page:'job',ws:'team-a',writable,data:{job}})
-      assert.deepEqual(root.all('code').map(node => node.text).filter(text => text.includes('jwu -W')), [
-        'jwu -W team-a job transfer 8 --choose',
-      ])
-      assert.match(root.text, /терминале владельца/)
+      assert.doesNotMatch(root.text, /job transfer|терминал/)
       assert.match(root.text, /Продолжи работу №8 в team-a/)
       assert.equal(root.all('button').length, 0)
     }
   }
 })
 
-test('terminal instructions only appear for safe identifiers and recoverable assignments', () => {
+test('resume instructions only appear for safe identifiers and recoverable assignments', () => {
   const paused = {...detail,status:'paused',assignment:'unassigned'}
   const card = (props,ws='team') => render({page:'job',ws,writable:true,data:{job:{...paused,...props}}})
   for (const root of [card({},'team;exit'),card({id:'8;exit'}),card({status:'active'}),card({status:'done'})]) {
-    assert.doesNotMatch(root.text,/jwu -W/)
+    assert.doesNotMatch(root.text,/Продолжи работу/)
   }
   const manual = card({assignment:'manual',lifecycle_token:'snapshot'})
   assert.doesNotMatch(manual.text,/jwu -W/)

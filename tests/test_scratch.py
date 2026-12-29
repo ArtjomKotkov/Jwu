@@ -190,6 +190,27 @@ def test_review_directory_uses_job_number_and_normal_cleanup(env):
     assert not path.exists() and not store.job_resources(job.id)
 
 
+def test_auto_removes_sealed_scratch_and_rejects_changed_remainder(env, monkeypatch):
+    store, job, path = env
+    allocate(env)
+    seal(env)
+    job = close(env)
+    with job_access.actor("owner", job.lifecycle_token):
+        args = store, job.id, "owner"
+        expected = cleanup_recovery.scope(store, job)
+        assert cleanup_recovery.auto(*args, expected)["dry_run"] and path.exists()
+        with monkeypatch.context() as clock:
+            from types import SimpleNamespace
+            times = iter((0, 61))
+            clock.setattr(cleanup_recovery, "time", SimpleNamespace(monotonic=lambda: next(times)))
+            paused = cleanup_recovery.auto(*args, expected, dry_run=False)
+        assert paused["more"] and not paused["complete"] and path.exists()
+        assert cleanup_recovery.auto(*args, paused["expected_scope"], dry_run=False)["complete"]
+        assert not path.exists() and not store.job_resources(job.id)
+        with pytest.raises(ValueError, match="реестр изменились"):
+            cleanup_recovery.auto(*args, expected, dry_run=False)
+
+
 @pytest.mark.parametrize("folder, files", [
     ("jwu-job{n}", ["review.diff"]),
     ("jwu-job{n}0-abcdefgh", ["review.diff"]),
@@ -292,6 +313,35 @@ def test_blocked_orphan_leaves_independent_actions(env):
         result = cleanup_recovery.follow(*args, dry_run=False, preview_token=plan["preview_token"])
         assert not result["complete"] and result["remaining"] == [rid]
         assert not store.job_resources(job.id) and (path / "foreign").read_bytes() == b"keep"
+
+
+def test_auto_restores_only_witnessed_registration(env):
+    store, job, path = env
+    rid = allocate(env)
+    seal(env)
+    job = close(env)
+    lose_row(store, rid)
+    with job_access.actor("owner", job.lifecycle_token):
+        result = cleanup_recovery.auto(store, job.id, "owner", cleanup_recovery.scope(store, job), dry_run=False)
+    assert [s["action"] for s in result["steps"]] == ["recover", "purge"]
+    assert result["complete"] and not path.exists()
+
+
+def test_blocked_first_receipt_does_not_hide_second(env):
+    store, job, path = env
+    first = allocate(env)
+    seal(env)
+    other = store, job, path.with_name("second")
+    second = allocate(other)
+    seal(other)
+    job = close(env)
+    lose_row(store, first)
+    lose_row(store, second)
+    (path / "unexpected").write_text("keep")
+    with job_access.actor("owner",job.lifecycle_token):
+        result = cleanup_recovery.auto(store,job.id,"owner",cleanup_recovery.scope(store,job),dry_run=False)
+    assert not result["complete"] and result["remaining"] == [first]
+    assert path.exists() and not other[2].exists()
 
 
 def test_lost_old_path_is_held_not_silently_completed(env):

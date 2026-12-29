@@ -41,6 +41,7 @@ import functools
 import inspect
 import json
 import os
+import sqlite3
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -71,8 +72,8 @@ if TYPE_CHECKING:
 
 mcp = FastMCP("jwu", instructions=(
     "При продолжении начни с jwu_job_inspect(workspace, job_id). Для защищённых записей "
-    "назначенной работы передавай исходный lifecycle_token до согласования. При смене "
-    "исполнителя или снимка остановись, не подменяй токен свежим. "
+    "назначенной работы передавай исходный lifecycle_token до согласования. При неожиданной смене "
+    "исполнителя или снимка сверь состояние, не подменяй токен свежим. "
     "В сообщениях, вопросах и сводках всех агентов используй «План: <точное название> N/M» "
     "из plan_label. Для названия шага бери step_title: в нём раскрыты ссылки на другие планы. "
     "N — позиция текущего основного шага, M — число основных шагов без отменённых. "
@@ -85,9 +86,14 @@ mcp = FastMCP("jwu", instructions=(
     "первым; так же — «закрыть работу?», только если решения ещё нет. "
     "Прямое поручение на локальные действия Jwu выполняй без повторных вопросов. "
     "Если поручены закрытие, уборка и архивирование, выполни их по порядку. Перед удалением выйди из копии. "
-    "Штатную уборку закрывший чат ведёт сам через jwu_closed_cleanup_step без субагентов. "
+    "При закрытии зафиксируй порученные этапы request_cleanup и request_archive. "
+    "При отмене сразу останови этап и запиши decision. Сверяй completion, перед архивом — archive_ready. "
+    "По поручению продолжить здесь прими работу через jwu_job_reopen с assign_current=true, без формы и терминала. "
+    "Для done это меняет только исполнителя уборки. Штатную уборку текущий чат ведёт сам через jwu_closed_cleanup_step без субагентов. "
+    "При полной уборке после сверки реестра примени auto с expected_scope из cleanup_scope и dry_run=false. "
+    "Если вернулся review, сам сверь потери и выполни точный follow в пределах поручения. "
     "Если штатная уборка встала, передай весь остаток jwu-job-cleaner до завершения. "
-    "Закрывший чат применяет его план через follow и next. Не вызывай помощника после успешных шагов. "
+    "Текущий чат применяет его план через follow и next. Не вызывай помощника после успешных шагов. "
     "При новом препятствии продолжай с тем же помощником. "
     "Без промежуточных отчётов: один итог или конкретный блокер. Архивируй только после complete=true и сверки. "
     "Обычные команды Git — через jwu_git с исходными аргументами из проверенной копии. "
@@ -1545,7 +1551,7 @@ async def jwu_git_worktree_remove(path: str, delete_branch: bool = True, user_ap
     Этот режим не делает бэкап: удаляет только показанную копию, сохраняет ветку и снимает
     её регистрацию только после проверки Git. Статус работы не меняется. Для новой копии активной
     работы отдельно вызови jwu_job_worktree. После закрытия назначенной работы превью и удаление
-    доступны только закрывшей её сессии с точным lifecycle_token закрытой работы."""
+    доступны текущему исполнителю уборки с точным lifecycle_token закрытой работы."""
     import os
 
     from .core import gitops
@@ -2362,8 +2368,8 @@ def _progress_session():
 @mcp.tool()
 async def jwu_plan_progress(workspace: str, step: str, expected_scope: str, status: Optional[str] = None,
                             evidence: Optional[list[dict]] = None, access: str = "") -> dict:
-    """Только назначенный исполнитель в чате Build согласованного плана без повторного согласования
-    продвигает открытый шаг (doing/review/done) и добавляет проверенные доказательства {kind, text, ref}.
+    """Продвинуть открытый шаг (doing/review/done) и добавить проверенные доказательства {kind, text, ref}.
+    В локальном профиле согласование неизменённого шага сохраняется при смене чата.
     Первое разрешение на шаг запрашивает MCP через форму, если владелец заранее
     не разрешил локальный прогресс в профиле Build. Не дублируй форму вопросом.
     Только по отдельному поручению владельца при потере чата: access=revoke отзывает право
@@ -2383,17 +2389,14 @@ async def jwu_plan_progress(workspace: str, step: str, expected_scope: str, stat
         raise ValueError("Для отзыва или передачи права не передавайте status и evidence")
     if not workspace or (not access and status is None and not evidence):
         raise ValueError("Нужны точный workspace и статус или доказательство")
+    local = os.environ.get("JWU_MCP_SHARED") == "1" and os.environ.get("JWU_LOCAL_PLAN_PROGRESS") == "1"
     with _snapshot(workspace) as (store, ws):
         if ws.slug != workspace:
             raise ValueError("Укажите точный slug в workspace")
-        preview = plans.progress_preview(store, step, caller, expected_scope=expected_scope, access=access)
+        preview = plans.progress_preview(store, step, caller, expected_scope=expected_scope, access=access, local=local)
     include_listed = False
-    # Only the owner's server profile can pre-authorize first use. Never override
-    # revocation, a previous binding, or a request to transfer access.
-    local_first_use = (preview is not None and not access and preview.available[0][2] == 0
-                       and os.environ.get("JWU_MCP_SHARED") == "1"
-                       and os.environ.get("JWU_LOCAL_PLAN_PROGRESS") == "1")
-    if preview and not local_first_use:
+    local_allowed = local and preview and not access and (not preview.available[0][2] or preview.legacy_approval)
+    if preview and not local_allowed:
         ctx = mcp.get_context()
         if not ctx.session.check_client_capability(ClientCapabilities(elicitation={"form": {}})):
             raise ValueError("Для согласования прогресса нужна форма MCP")
@@ -2415,7 +2418,7 @@ async def jwu_plan_progress(workspace: str, step: str, expected_scope: str, stat
         include_listed = getattr(answer.data, "include_listed", False)
     return plans.record_session_progress(_job_write_store(workspace), step, caller, workspace=workspace,
                                          expected_scope=expected_scope, status=status, evidence=evidence,
-                                         approved=preview, include_listed=include_listed)
+                                         approved=preview, include_listed=include_listed, local=local)
 
 
 @mcp.tool()
@@ -3086,6 +3089,7 @@ async def jwu_job_start(
     """Начать НОВУЮ работу (job). Возвращает созданную работу + список уже существующих
     работ по тому же якорю (их не продолжаем — всегда новый цикл = новая работа).
 
+    В общем MCP проверенный чат назначается сразу. Сверьте executor_state=mine через jwu_job_inspect.
     Якорь: ключ задачи Jira (task_key) ЛИБО локальная фича (feature — id или ключ).
     Без обоих работа заводится без якоря — тогда обязателен title. step — шаг плана
     («PLAN-3/4а»), который делает эта работа: работа привяжется к нему (plan_step в ответе)."""
@@ -3093,8 +3097,11 @@ async def jwu_job_start(
     from .core import jobspace
 
     context = local_ops.context(store)
+    caller = _request_session_name() or ""
+    if os.environ.get("JWU_MCP_SHARED") == "1" and not caller:
+        raise ValueError("Для старта через общий MCP нужен подтверждённый чат. Работа не создана.")
     job, existing, display = local_ops.start_job(store, task_key=task_key, title=title, feature=feature,
-                                                 step=step, by=_request_session_name() or "")
+                                                 step=step, by=caller, executor=caller)
     payload = job.model_dump()
     payload["docker"] = jobspace.docker_names(job)    # метка и compose-проект стенда — брать как есть
     payload["existing_jobs"] = existing
@@ -3228,12 +3235,15 @@ async def jwu_job_status(job_id: int, status: str, workspace: Optional[str] = No
 @mcp.tool()
 async def jwu_job_close(job_id: int, summary: str, cleanup: bool = False,
                         workspace: Optional[str] = None,
-                        lifecycle_token: str = "") -> dict:
+                        lifecycle_token: str = "", request_cleanup: Optional[bool] = None,
+                        request_archive: Optional[bool] = None) -> dict:
     """Закрыть работу в явно указанном workspace, сохранив ресурсы. Уборка — только по отдельному выбору.
 
     summary — одна строка для трекинга. Передавайте cleanup=False. Для уборки отдельно
     сверьте jwu_job_resources, полномочия и точное превью соответствующей операции.
     Для обычного закрытия передайте lifecycle_token из снимка jwu_jobs до согласования.
+    request_cleanup и request_archive фиксируют отдельные решения владельца: true — поручено,
+    false — остановлено, пропуск — без изменения. Сами по себе не дают прав и ничего не удаляют.
     При порученной уборке после закрытия возьмите версию закрытой работы для jwu_closed_cleanup_step.
     При потере ответа повторите исходный запрос с тем же токеном. already_closed сообщает
     только о существующем статусе done: итог, журнал и заметки этим вызовом не менялись.
@@ -3244,6 +3254,8 @@ async def jwu_job_close(job_id: int, summary: str, cleanup: bool = False,
         raise ValueError("summary обязателен: одна строка простыми словами, что сделано")
     store = _job_write_store(workspace)
     if cleanup:
+        if request_cleanup is not None or request_archive is not None:
+            raise ValueError("Для записи решений передайте cleanup=false.")
         job = local_ops.get_job(store, job_id)
         if job is None:
             raise ValueError(f"Работа #{job_id} не найдена")
@@ -3252,8 +3264,9 @@ async def jwu_job_close(job_id: int, summary: str, cleanup: bool = False,
         already_closed, keys = True, []
     else:
         try:
-            already_closed, keys = local_ops.close_job(store, job_id, summary=summary, lifecycle_token=lifecycle_token,
-                                                      session=_executor_session())
+            already_closed, keys = local_ops.close_job(
+                store, job_id, summary=summary, lifecycle_token=lifecycle_token, session=_executor_session(),
+                request_cleanup=request_cleanup, request_archive=request_archive)
         except JobSpaceError as exc:
             raise ValueError(str(exc)) from exc
     payload = {"ok": True, "job_id": job_id, "closed": True, "context_notes": keys, "cleanup": None}
@@ -3262,17 +3275,64 @@ async def jwu_job_close(job_id: int, summary: str, cleanup: bool = False,
     return _stamp(payload, _resolve(workspace))
 
 
+async def _job_decision(message):
+    from mcp.types import ClientCapabilities
+    from pydantic import BaseModel, Field
+
+    ctx = mcp.get_context()
+    if not ctx.session.check_client_capability(ClientCapabilities(elicitation={"form": {}})):
+        raise ValueError("Для разового разрешения владельца нужна форма MCP.")
+
+    class Approval(BaseModel):
+        approve: bool = Field(title="Разрешить только показанную операцию", strict=True)
+
+    try:
+        answer = await asyncio.wait_for(ctx.elicit(message, Approval), timeout=150)
+    except asyncio.TimeoutError as exc:
+        raise ValueError("За 150 секунд клиент не передал ответ. Операция не выполнялась. "
+                         "Это тайм-аут, решение владельца не получено.") from exc
+    if answer.action != "accept" or not answer.data or not answer.data.approve:
+        raise ValueError("Операция не согласована.")
+
+
+async def _confirm_job(workspace, number, generation, caller, operation, snapshot, message, label, description):
+    """OpenCode's native question survives a disconnected client and a restarted MCP server."""
+    sid = _request_session_fields().get("ai.opencode/sessionID")
+    if not sid or not os.environ.get("JWU_OPENCODE_CLI"):
+        await _job_decision(message)
+        return None
+    from .core import job_decision
+    from .opencode_cleanup import question_answer
+
+    header = "Уборка"
+    question = {"questions": [dict(header=header, question=message,
+                                  options=[dict(label=label, description=description),
+                                           dict(label="Оставить как есть",
+                                                description="Сохранить ресурсы и текущие полномочия.")])]}
+    def check():
+        with local_ops.scoped_workspace(db_path(), workspace, write=True, exact=True) as (store, ws):
+            reply = job_decision.resolve(store, number, generation, caller, operation, snapshot, question,
+                                         lambda prompt, since: question_answer(sid, caller, prompt, since))
+            if callable(reply):
+                return reply
+            if reply is not None:
+                return _stamp(dict(reply, job_id=number, applied=False), ws)
+    return await asyncio.to_thread(check)
+
+
 @mcp.tool()
 async def jwu_job_reopen(job_id: int, workspace: Optional[str] = None, lifecycle_token: str = "",
-                         assign_current: bool = False) -> dict:
-    """Вернуть cancelled или paused в active с исходным lifecycle_token из jwu_jobs.
-    Для работы с назначением после явного выбора «Возобновить и назначить этому чату»
-    передай assign_current=True. Исполнитель берётся из метаданных вызова.
-    Действующее назначение другого чата заменить нельзя. Done переоткрыть нельзя."""
+                         assign_current: bool = False, expected_scope: str = "") -> dict:
+    """По поручению продолжить здесь передай assign_current=True и lifecycle_token из осмотра.
+    Текущий чат принимает работу без участия прежнего чата и повторного вопроса.
+    Активная работа остаётся активной. Для paused или cancelled требуется поручение возобновить.
+    Для done передай expected_scope из cleanup_scope: меняется только исполнитель уборки.
+    Ничего не удаляет и не снимает остановку.
+    После смены сверь jwu_job_inspect и jwu_job_resources. Для чтения назначение не меняй."""
     store = _job_write_store(workspace)
     was = local_ops.reopen_job(store, job_id, lifecycle_token=lifecycle_token,
-                               session=_executor_session(), assign_current=assign_current)
-    return _stamp({"ok": True, "job_id": job_id, "was": was}, _resolve(workspace))
+                               session=_executor_session(), assign_current=assign_current, expected_scope=expected_scope)
+    return _stamp({"ok": True, "job_id": job_id, "was": was, "assigned": assign_current}, _resolve(workspace))
 
 
 @mcp.tool()
@@ -3378,18 +3438,27 @@ async def jwu_job_worktree_rebind(job_id: int, path: str, branch: str, workspace
 async def jwu_job_resource(job_id: int, kind: str, ref: str, workspace: Optional[str] = None,
                            relation: Optional[str] = None, lifecycle_token: str = "",
                            scratch: str = "", files: Optional[list[str]] = None,
-                           hashes: Optional[dict[str, str]] = None) -> dict:
+                           hashes: Optional[dict[str, str]] = None, generated: str = "",
+                           preview_token: str = "") -> dict:
     """Записать ресурс в реестр работы; закрытие его не удаляет.
 
     relation: owned (создан работой) или attached (подключённый). Укажите workspace явно.
 
     kind: container | volume | network | image | compose | path | worktree. Для path/worktree
     укажи канонический абсолютный путь. Для одноразовых результатов назначенной работы укажи
-    kind=path, relation=owned, исходный lifecycle_token и scratch=create, files=[имена]:
+    kind=path, relation=owned и исходный lifecycle_token. Для общей папки запусков работы:
+    scratch=allocate, ref — разрешённый временный корень. files необязателен. Бери каталог ref
+    и env для дочернего процесса из ответа. Для одного прогона используй TemporaryDirectory внутри него.
+    Для отдельной папки scratch=create, files=[имена]:
     Jwu сам создаст новый приватный каталог ref в разрешённом временном корне и пустые файлы.
     Для ревью: jwu-job<job_id>-<суффикс>, 8–32 случайных символа [A-Za-z0-9_-], только .diff и .patch.
+    До записи дополнительных файлов в той же папке: scratch=extend, files=[новые имена].
     Не заменяй их и не храни там исходники. После записи результатов в журнал передай
     scratch=seal, hashes={имя: SHA-256} без files. Существующие каталоги не присваивай.
+    Для выборочной уборки в активной назначенной копии: kind=path, relation=owned,
+    ref — точный абсолютный путь .venv, node_modules, dist или build. Без scratch.
+    generated=prepare до создания, seal сразу после успешной сборки, preview перед уборкой.
+    Только если поручено освободить место, generated=remove с точным preview_token.
     Для стенда используй compose_project. Проверь warning: регистрация не гарантирует уборку.
     Для своего контейнера предпочтителен полный ID;
     при регистрации по имени Jwu запомнит ID обнаруженного контейнера.
@@ -3401,6 +3470,19 @@ async def jwu_job_resource(job_id: int, kind: str, ref: str, workspace: Optional
     """
     from .core import jobspace
 
+    if generated or preview_token:
+        from .core import generated_cleanup
+        from .opencode_cleanup import check_sessions
+        if (not workspace or not lifecycle_token or kind != "path" or relation != "owned"
+                or scratch or files is not None or hashes is not None):
+            raise ValueError("Для generated нужны workspace, версия активной работы, kind=path и relation=owned.")
+        caller = _executor_session()
+        def run():
+            with local_ops.scoped_workspace(db_path(), workspace, write=True, exact=True) as (store, ws):
+                return _stamp(generated_cleanup.manage(store, job_id, caller, ref, generated,
+                              preview_token=preview_token, check_paths=lambda paths: check_sessions(caller, paths)), ws)
+        return await asyncio.to_thread(run)
+
     if kind not in jobspace.RESOURCE_KINDS:
         raise ValueError(f"kind: {', '.join(jobspace.RESOURCE_KINDS)}")
     store = _job_write_store(workspace)
@@ -3410,7 +3492,8 @@ async def jwu_job_resource(job_id: int, kind: str, ref: str, workspace: Optional
     if scratch or files is not None or hashes is not None:
         from .core.scratch import manage
         rid = manage(store, job_id, _executor_session(), kind, relation, ref, scratch, files, hashes)
-        return _stamp({"ok": True, "id": rid, "ref": ref, "scratch": scratch}, _resolve(workspace))
+        result = rid if isinstance(rid, dict) else {"id": rid, "ref": ref}
+        return _stamp({"ok": True, **result, "scratch": scratch}, _resolve(workspace))
     try:
         rid = jobspace.register_resource(store, job_id, kind, ref, shared_mcp=True, relation=relation,
                                          session=_executor_session())
@@ -3434,7 +3517,8 @@ async def jwu_job_resources(job_id: int, workspace: Optional[str] = None,
     inspect_resource_id. Если известен только путь или имя, inspect_ref ищет точное совпадение
     в реестре и подтверждениях этой работы, без обращения к произвольному пути. При hold
     сохрани объект. Вызов не выдаёт прав.
-    cleanup_scope привязывает план к остатку."""
+    cleanup_scope привязывает план к остатку. completion — решения по уборке и архиву.
+    Перед архивом заново проверь archive_ready в своём чате и фактический остаток."""
     from .core import cleanup_recovery, resource_inventory
 
     def read():
@@ -3442,14 +3526,15 @@ async def jwu_job_resources(job_id: int, workspace: Optional[str] = None,
             job = local_ops.get_job(store, job_id)
             if job is None:
                 raise ValueError(f"Работа #{job_id} не найдена")
-            result = resource_inventory.inventory(store, job)
+            result = resource_inventory.inventory(store, job, caller=_executor_session())
             if job.status == "done":
-                result["cleanup_candidates"] = [r["resource_id"] for r in result["orphans"]] + result["advice"]["order"]
+                result["cleanup_candidates"] = ([] if result["completion"]["cleanup"] == "paused" else
+                                                [r["resource_id"] for r in result["orphans"]] + result["advice"]["order"])
                 result["cleanup_scope"] = cleanup_recovery.scope(store, job)
             if inspect_ref:
                 if inspect_resource_id is not None or job.status != "done":
                     raise ValueError("Для поиска укажите только inspect_ref в закрытой работе.")
-                result["lookup"] = cleanup_recovery.lookup(result, inspect_ref)
+                result["lookup"] = cleanup_recovery.lookup(result, inspect_ref, store=store)
             elif inspect_resource_id is not None:
                 result["observation"] = cleanup_recovery.inspect_resource(store, job, inspect_resource_id)
             return _stamp(result, ws)
@@ -3459,15 +3544,50 @@ async def jwu_job_resources(job_id: int, workspace: Optional[str] = None,
 @mcp.tool()
 async def jwu_closed_cleanup_step(job_id: int, workspace: str, lifecycle_token: str, action: str = "next",
                                   resource_id: Optional[int] = None, dry_run: bool = True, preview_token: str = "",
-                                  order: Optional[list[int]] = None, expected_scope: str = "") -> dict:
-    """Полная уборка только по прямому поручению, только закрывшим чатом. До уборки перенеси
-    текущий чат из копии в основную папку. Передай версию закрытой работы. Сначала action=next:
+                                  order: Optional[list[int]] = None, expected_scope: str = "",
+                                  log_ref: str = "", source_message: str = "", result_message: str = "",
+                                  source_messages: Optional[list[str]] = None, cleaner_message: str = "",
+                                  request_cleanup: Optional[bool] = None, request_archive: Optional[bool] = None,
+                                  backup_file: str = "") -> dict:
+    """Уборка работы по поручению владельца. Если cleanup_executor не mine, прими работу здесь
+    через jwu_job_reopen с assign_current=true и перечитай реестр. Done сохранится. До удаления перенеси
+    текущий чат из копии в основную папку. Передай версию закрытой работы. Для полной уборки
+    action=auto, expected_scope из jwu_job_resources.cleanup_scope, dry_run=false. Без order,
+    resource_id и preview_token. По умолчанию auto только показывает очередь. При more=true
+    сверь остаток и продолжи. При review проверь потери и примени выданный action (follow или verified).
+    preserve — превью сохранения через retain, только если владелец разрешил сохранить остаток.
+    При изменении поручения action=decision, expected_scope из completion.revision, dry_run=false.
+    Меняй только названные этапы: request_cleanup или request_archive, false — остановить,
+    true — новое прямое поручение. Решение не назначает исполнителя и ничего не удаляет.
+    При uncertain остановись и сверь результат. Для отдельного шага сначала action=next:
     получи следующий шаг. Если он заблокирован, сверь остаток и проверь независимый resource_id
     из alternative_ids через next. При can_apply=true передай ровно action, resource_id, preview_token из ответа
     с dry_run=false. После каждого шага снова next. stop останавливает Compose; purge удаляет собственные
     ресурсы, включая именованные и анонимные тома, образы, временные данные и ignored; reconcile
     сверяет исчезнувшие объекты и порты. Для orphans передай next с ID из осмотра. recover
     восстанавливает только регистрацию; после него заново проверь реестр и получи свежее превью.
+    Для собственного старого лога после полной уборки: action=log, log_ref — абсолютный путь,
+    source_message и result_message — ID запуска shell и его фонового результата в этом чате.
+    Для одиночного диффа с исходным SHA-256 в выводе команды: action=artifact, log_ref —
+    точный путь к диффу, source_message — ID исходного запуска, без result_message.
+    Для сверки с независимым экспортом или исходным выводом Git в этом же чате
+    укажи один ID подтверждающего сообщения в source_messages. Имя папки не доказывает принадлежность.
+    Для изменённой зарегистрированной папки: action=verified, resource_id, при необходимости
+    source_messages — ID исходных сообщений Build с записью диффов и SHA-256. Неизвестные файлы остаются.
+    Для единственного вложения в отдельной временной папке работы: action=verified, resource_id,
+    source_message с исходным jwu_attachments и backup_file — путь к сохранённой идентичной копии.
+    Для согласованного сохранения старой зарегистрированной папки на месте: action=retain с resource_id.
+    Удаления нет, запись переходит в retained, даже если принадлежность содержимого неизвестна.
+    Для согласованного сохранения остатка после verified: action=retain, resource_id; для одиночного
+    внешнего диффа без доказательств удаления — log_ref. Только журнал и реестр, файлы остаются.
+    Для собственных ресурсов используй auto без истории чата. Для старых неклассифицированных
+    объектов с отдельным риском потери данных используй action=manual:
+    превью и dry_run=false с preview_token для решения владельца здесь же. При requires_question
+    передай объект question без правок инструменту question. После ответа повтори тот же вызов.
+    При pending без requires_question не дублируй вопрос. При declined остановись. При restored продолжи auto.
+    Для записи проверки помощника в применяемом auto или follow передай cleaner_message —
+    ID системного результата jwu-job-cleaner. При пустом order в follow запишется только итог.
+    Сначала превью, затем те же аргументы с preview_token и dry_run=false. Чужие находки оставь.
     Без force и удаления ветки. Не архивируй до complete=true.
     Штатно работай без субагентов. Если штатная уборка встала, передай весь остаток
     jwu-job-cleaner до завершения. Для первого шага его плана с ID order и
@@ -3481,13 +3601,109 @@ async def jwu_closed_cleanup_step(job_id: int, workspace: str, lifecycle_token: 
 
     caller = _executor_session()
     if not caller or not lifecycle_token:
-        raise ValueError("Нужен закрывший чат и версия закрытой работы")
+        raise ValueError("Нужны текущий чат и версия закрытой работы")
+    if backup_file and (action != "verified" or not source_message or source_messages is not None):
+        raise ValueError("Для сверки сохранённого вложения нужны verified, source_message и backup_file.")
     closing_id = _request_session_fields().get("ai.opencode/sessionID")
     def check_paths(paths):
         check_sessions(caller, paths, closing_id=closing_id)
 
+    if action == "decision":
+        from .core import job_decision
+        if (resource_id is not None or preview_token or order is not None or log_ref or source_message
+                or result_message or source_messages is not None or cleaner_message):
+            raise ValueError("Решение по этапам записывается отдельно от уборки.")
+        with local_ops.scoped_workspace(db_path(), workspace, write=True, exact=True) as (store, ws):
+            return _stamp(job_decision.update(store, job_id, lifecycle_token, caller, expected_scope,
+                                              request_cleanup, request_archive, dry_run=dry_run), ws)
+    if request_cleanup is not None or request_archive is not None:
+        raise ValueError("Для изменения решения используйте action=decision.")
+    if source_messages is not None and action not in ("verified", "artifact", "auto"):
+        raise ValueError("Список сообщений применим только к verified, artifact или auto.")
+    if cleaner_message and (action not in ("auto", "follow") or dry_run):
+        raise ValueError("Для записи результата помощника нужен применяемый auto или follow.")
+    if action == "manual":
+        from .core import manual_cleanup
+
+        if (not workspace or not closing_id or resource_id is not None or order is not None or expected_scope
+                or log_ref or source_message or result_message or dry_run == bool(preview_token)):
+            raise ValueError("Для ручной работы нужны точный workspace, номер, версия и чат OpenCode.")
+
+        def manual(approved="", consume=None):
+            with local_ops.scoped_workspace(db_path(), workspace, write=True, exact=True) as (store, ws):
+                return _stamp(manual_cleanup.run(store, job_id, lifecycle_token, caller,
+                              check_paths=check_paths, approved_token=approved, consume=consume), ws)
+
+        plan = await asyncio.to_thread(manual)
+        if dry_run:
+            return plan
+        if not plan["can_apply"] or preview_token != plan["preview_token"]:
+            raise ValueError("Нужно точное превью ручной работы.")
+        if plan.get("access_only"):
+            return await asyncio.to_thread(manual, preview_token)
+        items = [{k: v for k, v in entry.items() if k != "preview_token"}
+                 for entry in plan["planned"]]
+        effect = ("Снять регистрацию подтверждённого отсутствующего объекта?" if plan.get("reconcile")
+                  else "Разрешить разовое удаление без резервной копии?")
+        message = (f"{workspace} · ручная работа №{job_id}. {effect} "
+                   "Остальные ресурсы, ветка и общий stash сохранятся.\n" + json.dumps(items, ensure_ascii=False))
+        decision = await _confirm_job(
+            workspace, job_id, lifecycle_token, caller, "manual", preview_token, message,
+            "Подтвердить операцию",
+            "Только для показанного состава. Ветка и общий stash сохранятся.")
+        if isinstance(decision, dict):
+            return dict(decision, restored=False, removed=[], complete=False)
+        return await asyncio.to_thread(manual, preview_token, decision)
+
     def run():
         with local_ops.scoped_workspace(db_path(), workspace, write=True, exact=True) as (store, ws):
+            if action == "retain":
+                from .core import verified_files
+                if order is not None or expected_scope or source_message or result_message:
+                    raise ValueError("Для сохранения нужен ID остатка или точный путь диффа.")
+                return _stamp(verified_files.retain(store, job_id, caller, resource_id, log_ref, dry_run=dry_run,
+                              preview_token=preview_token, check_paths=check_paths), ws)
+            if action == "verified":
+                from . import opencode_log
+                from .core import verified_files
+                if order is not None or expected_scope or log_ref or (source_message and not backup_file) or result_message:
+                    raise ValueError("Для сверки папки нужны resource_id и при необходимости source_messages.")
+                download = (lambda path: opencode_log.downloaded_file(
+                    closing_id, caller, ws.slug, path, source_message)) if backup_file else None
+                return _stamp(verified_files.cleanup(store, job_id, caller, resource_id, dry_run=dry_run,
+                              download=download, backup_file=backup_file,
+                              preview_token=preview_token, check_paths=check_paths, evidence=lambda path:
+                              opencode_log.recorded_outputs(closing_id, caller, path, source_messages)), ws)
+            if action in ("log", "artifact"):
+                from . import opencode_log
+                from .core import redirected_log
+                if (resource_id is not None or order is not None or expected_scope
+                        or (action == "log") != bool(result_message) or len(source_messages or []) > 1):
+                    raise ValueError("Укажите путь и исходное сообщение. Только для лога нужен ещё результат запуска.")
+                return _stamp(redirected_log.cleanup(store, job_id, caller, log_ref,
+                              source_message, result_message, dry_run=dry_run, preview_token=preview_token,
+                              execution=lambda: opencode_log.execution(closing_id, caller, log_ref, source_message,
+                                                                        result_message, *(source_messages or [])),
+                              check_paths=check_paths), ws)
+            if log_ref or source_message or result_message:
+                raise ValueError("Путь и сообщения применимы только к action=log или artifact.")
+            if action == "auto":
+                from .core import cleanup_recovery, manual_cleanup
+                if resource_id is not None or order is not None or preview_token:
+                    raise ValueError("Для auto нужен только снимок всей работы, без выбора ресурсов.")
+                if source_messages is not None:
+                    from .opencode_cleanup import MissingCloseResult, job_history
+                    try:
+                        plan = manual_cleanup.restore(
+                            store, job_id, lifecycle_token, caller, expected_scope, dry_run=dry_run,
+                            verify=lambda job, previous: job_history(closing_id, caller, ws.slug, job, previous, source_messages))
+                    except MissingCloseResult as exc:
+                        return _stamp(dict(action="auto", job_id=job_id, complete=False, steps=[],
+                                           owner_review=True, reason=str(exc)), ws)
+                    if plan:
+                        return _stamp(plan, ws)
+                return _stamp(cleanup_recovery.auto(
+                    store, job_id, caller, expected_scope, dry_run=dry_run, check_paths=check_paths), ws)
             if action == "follow":
                 from .core import cleanup_recovery
                 if resource_id is not None:
@@ -3501,6 +3717,29 @@ async def jwu_closed_cleanup_step(job_id: int, workspace: str, lifecycle_token: 
                                             dry_run=dry_run, preview_token=preview_token,
                                             check_paths=check_paths)
             return _stamp(result, ws)
+    if cleaner_message:
+        from .opencode_cleanup import cleaner_result
+        from .core import cleanup_recovery
+        completed = await asyncio.to_thread(cleaner_result, closing_id, caller, cleaner_message, workspace, job_id)
+        def with_helper():
+            held = action == "follow" and order == [] and not preview_token
+            with local_ops.scoped_workspace(db_path(), workspace, write=True, exact=True) as (store, ws):
+                cleanup_recovery.check_helper(store, job_id, caller, completed)
+                if held:
+                    job = closed_cleanup._check(store, job_id, caller)
+                    if expected_scope != cleanup_recovery.scope(store, job) or resource_id is not None:
+                        raise ValueError("Состав уборки изменился.")
+                    result = _stamp(dict(action="follow", steps=[], complete=False, held=True), ws)
+            if not held:
+                result = run()
+            try:
+                with local_ops.scoped_workspace(db_path(), workspace, write=True, exact=True) as (store, ws):
+                    cleanup_recovery.record_helper(store, job_id, caller, cleaner_message, result)
+                result["helper_recorded"] = True
+            except (ValueError, RuntimeError, OSError, sqlite3.Error):
+                result["helper_recorded"] = False
+            return result
+        return await asyncio.to_thread(with_helper)
     return await asyncio.to_thread(run)
 
 

@@ -30,6 +30,25 @@ def request(store, job, session="new-owner"):
                 user_approved=True)
 
 
+def test_cleanup_pause_survives_transfer_and_new_executor_can_resume(env):
+    from jwu.core import job_access, job_decision
+    store, job = env
+
+    def decide(current, caller, value):
+        with job_access.actor(caller, current.lifecycle_token):
+            return job_decision.update(store, current.id, current.lifecycle_token, caller,
+                                       job_decision.completion(store, current)["revision"],
+                                       value, None, dry_run=False)
+
+    decide(job, "old-owner", False)
+    transfer(store, **request(store, job))
+    current = store.get_job(job.id)
+    assert job_decision.paused(store, current)
+    with pytest.raises(ValueError):
+        decide(job, "old-owner", True)
+    assert decide(current, "new-owner", True)["completion"]["cleanup"] == "requested"
+
+
 def test_other_workspace_launch_cannot_block_or_monitor_transfer(env, monkeypatch):
     from jwu.builtin import claude_workers
     from jwu.core.job_inspect import inspect_job

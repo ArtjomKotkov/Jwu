@@ -101,6 +101,21 @@ def _apply(store, job, docker, plan, session="test-owner", approved=True, discar
                             user_approved=approved, discard_local_changes=discard)
 
 
+def test_preview_does_not_survive_cleanup_stop_and_resume(env):
+    from jwu.core import job_access, job_decision
+    store, job, docker = env
+    rid, _ = _port(store, job)
+    plan = _preview(store, job, docker, [rid])
+    with job_access.actor("test-owner", job.lifecycle_token):
+        for request in (False, True):
+            job_decision.update(store, job.id, job.lifecycle_token, "test-owner",
+                                job_decision.completion(store, job)["revision"], request, None, dry_run=False)
+            with pytest.raises(jobspace.JobSpaceError):
+                _apply(store, job, docker, plan)
+            assert store.job_resources(job.id)
+    assert _apply(store, job, docker, _preview(store, job, docker, [rid]))["removed"]
+
+
 def test_exact_scoped_apply_from_second_connection_ignores_new_resources(env):
     store, job, docker = env
     rid, port = _port(store, job)
