@@ -30,13 +30,17 @@ def _owner(store, number, session):
 
 def create(store, number, session, ref, files):
     path = resource_paths.canonical(ref)
-    if (not _valid_name(path.name)
-            or not isinstance(files, list) or not 1 <= len(files) <= 128
+    if (not isinstance(files, list) or not 1 <= len(files) <= 128
             or not all(_valid_name(name) for name in files)
             or len({unicodedata.normalize("NFD", name).casefold() for name in files}) != len(files)):
         raise ValueError("Укажите новый каталог и 1–128 разных простых имён временных файлов.")
     with store.job_write():
         job = _owner(store, number, session)
+        if not _valid_name(path.name):
+            # The unsuffixed jwu-job<UID> belongs to the stand, not the review.
+            if (not re.fullmatch(rf"jwu-job{job.id}-[A-Za-z0-9_-]{{8,32}}", path.name)
+                    or not all(name.endswith((".diff", ".patch")) for name in files)):
+                raise ValueError(f"Для диффов используйте jwu-job{job.id}-<суффикс>, для остальных файлов — простое имя.")
         info = {"relation": "owned", "scratch_id": secrets.token_hex(16), "files": {},
                 "creator": jobcleanup._hash([job.lifecycle_token, session])}
         row = dict(id=0, job_id=number, kind="path", ref=ref, meta=info)

@@ -44,7 +44,8 @@ def test_complete_standalone_sources():
             assert "доказательств" in content and re.search(r"сним(?:ок|к[аеу])", content), name
         if name != "jwu-session-init":
             assert "jwu-session-init" in content, name
-        for other in re.findall(r"(?<![\w-])jwu-[a-z]+(?:-[a-z]+)*", content):
+        references = content.replace("jwu-job<job_id>-<суффикс>", "")
+        for other in re.findall(r"(?<![\w-])jwu-[a-z]+(?:-[a-z]+)*", references):
             assert other in EXPECTED_SKILLS | agents | {"jwu-workflow"}, (name, other)
 
 

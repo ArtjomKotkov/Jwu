@@ -173,6 +173,40 @@ def test_bad_names_rejected_before_creation(env, files):
     assert not env[2].exists()
 
 
+def test_review_directory_uses_job_number_and_normal_cleanup(env):
+    store, job, root = env
+    path = root.with_name(f"jwu-job{job.id}-aB12_c-9")
+    review = store, job, path
+    rid = allocate(review, ["full.diff", "changes.patch"])
+    assert path.stat().st_mode & 0o777 == 0o700
+    assert all(p.stat().st_mode & 0o777 == 0o600 for p in path.iterdir())
+    with pytest.raises(ValueError):
+        allocate(review, ["full.diff"])
+    assert seal(review) == rid
+    closed = close(review)
+    with job_access.actor("owner", closed.lifecycle_token):
+        plan = closed_cleanup.cleanup(store, closed.id, "owner")
+        assert plan["can_apply"] and apply(store, closed, plan)["complete"]
+    assert not path.exists() and not store.job_resources(job.id)
+
+
+@pytest.mark.parametrize("folder, files", [
+    ("jwu-job{n}", ["review.diff"]),
+    ("jwu-job{n}0-abcdefgh", ["review.diff"]),
+    ("jwu-job{n}-", ["review.diff"]),
+    ("jwu-job{n}-abcdefgh", ["review.diff", "debug.log"]),
+    ("jwu-job{n}-abcdefgh", ["../outside.diff"]),
+    ("jwu-job{n}-abcdefgh", ["jwu-job1.diff"]),
+    ("jwu-report-abcdefgh", ["review.patch"]),
+])
+def test_reserved_scratch_names_stay_protected(env, folder, files):
+    store, job, root = env
+    path = root.with_name(folder.format(n=job.id))
+    with pytest.raises(ValueError):
+        allocate((store, job, path), files)
+    assert not path.exists() and not store.job_resources(job.id)
+
+
 def test_no_adoption_or_resealing(env):
     store, job, path = env
     allocate(env)
