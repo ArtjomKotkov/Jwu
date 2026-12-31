@@ -63,20 +63,21 @@ def _repo(store, path: str, source: str) -> tuple[_Git, str, int | None]:
     ws = store.get_workspace(store.workspace_id)
     registered = {entry.path for entry in ws.paths} if ws and not ws.archived else set()
     resource_id = None
-    if str(root) not in registered:
-        job = go._job_of(store, str(root))
+    if (root / ".git").is_file():
+        component = go.linked_component(store, root, runner=_runner)
+        if not component or component[0] != store.workspace_id:
+            raise go.GitOpError("Нужен зарегистрированный репозиторий или его рабочая копия")
+        identity = component[1]
+        main = identity.main
+        job = go._job_of(store, str(root), strict=True)
         resource = store.job_worktree(job) if job else None
-        if not resource or resource["ref"] != path or resource["meta"]["repo"] not in registered:
-            raise go.GitOpError("Нужен зарегистрированный репозиторий или его рабочая копия задачи")
-        main = Path(resource["meta"]["repo"])
-        try:
-            identity = linked_worktree.identify(_runner, root, source=main)
-        except linked_worktree.WorktreeIdentityError as exc:
-            raise go.GitOpError(str(exc)) from exc
-        if (identity.main != main or identity.branch != resource["meta"]["branch"]
-                or _HEADS + identity.branch != _ref(_Git(root), source)):
-            raise go.GitOpError("Источник не совпадает с зарегистрированной веткой работы")
-        root, resource_id = main, resource["id"]
+        if (identity.root != root or _HEADS + identity.branch != _ref(_Git(root), source)
+                or (resource and (resource["ref"] != path or identity.branch != resource["meta"]["branch"]))):
+            raise go.GitOpError("Источник не совпадает с зарегистрированной веткой работы или веткой личной копии")
+        go.check_linked_origin(_runner, identity)
+        root, resource_id = main, resource["id"] if resource else None
+    if str(root) not in registered:
+        raise go.GitOpError("Нужен зарегистрированный основной репозиторий")
     git = _Git(root)
     if git.read("rev-parse", "--show-toplevel") != str(root):
         raise go.GitOpError("Путь не является корнем зарегистрированного Git-репозитория")
@@ -135,6 +136,28 @@ def _primary_id(git, store):
     store.check_worktree_path(git.root, include_paths=True)
     nodes = [git.root.stat(), Path(git.read("rev-parse", "--absolute-git-dir")).stat()]
     return [(s.st_dev, s.st_ino) for s in nodes]
+
+
+def _checkout_id(store, primary, dest, ref, sha):
+    if dest.root == primary.root:
+        return _primary_id(dest, store)
+    # A linked destination belongs to the same repository, but never take over a job's tree.
+    component = go.linked_component(store, dest.root, runner=_runner)
+    if not component or component[0] != store.workspace_id or component[1].main != primary.root:
+        raise go.GitOpError("Целевая копия не принадлежит исходному репозиторию")
+    identity = component[1]
+    try:
+        store.check_worktree_path(dest.root, include_paths=True)
+        store.check_worktree_path(identity.admin, include_paths=True)
+    except ValueError as exc:
+        raise go.GitOpError(f"Целевая копия занята или изменилась: {exc}") from exc
+    if (identity.root != dest.root or identity.entry.lock is not None or identity.head != sha
+            or _HEADS + identity.branch != ref):
+        raise go.GitOpError("Целевая копия заблокирована или её ветка изменилась")
+    go.check_linked_origin(_runner, identity)
+    _check_hook(dest, "reference-transaction")
+    _check_target_options(dest, identity.branch)
+    return identity.nodes
 
 
 def _clean_target(git: _Git, ref: str, sha: str) -> bool:
@@ -287,7 +310,7 @@ def _prepare(git, source, target, tree, resolutions, message):
 @gp.audited_operation
 def local_merge(store, path, source, target, *, dry_run=True, expected_source="", expected_target="", expected_plan="",
                 user_approved=False, resolutions: dict[str, str] | None = None, notify=None) -> dict:
-    """Preview/apply a local Git merge; only an exact, clean primary checkout can be updated in place."""
+    """Preview/apply a local merge in the verified checkout holding the target branch."""
     if resolutions is not None and (not isinstance(resolutions, dict) or not resolutions or any(
             not isinstance(k, str) or not isinstance(v, str) or "\0" in v for k, v in resolutions.items())):
         raise go.GitOpError("resolutions: нужен непустой объект {конфликтный путь: итоговый текст UTF-8}")
@@ -334,18 +357,17 @@ def local_merge(store, path, source, target, *, dry_run=True, expected_source=""
         result["resolutions"] = resolutions
 
     checkout = _target_checkout(git, dst)
+    dest_git = _Git(Path(checkout)) if checkout and checkout != str(git.root) else git
     result.update(checkout=checkout, mode="checkout" if checkout else "temporary-worktree")
     identity = []
     if result["kind"] != "already-up-to-date":
         _check_hook(git, "reference-transaction")
         _check_target_options(git, target_branch)
-        if checkout == str(git.root):
-            identity = _primary_id(git, store)
-            if not _clean_target(git, dst, target_sha):
+        if checkout:
+            identity = _checkout_id(store, git, dest_git, dst, target_sha)
+            if not _clean_target(dest_git, dst, target_sha):
                 result.update(ok=False, blocked="target-dirty-or-busy")
-        elif checkout:
-            result.update(ok=False, blocked="target-checked-out")
-    snapshot = ["local-merge-v3", str(Path(store.path).resolve()), store.workspace_id, path, rid, str(git.root),
+    snapshot = ["local-merge-v4", str(Path(store.path).resolve()), store.workspace_id, path, rid, str(git.root),
                 src, dst, source_sha, target_sha, result["kind"], result["mode"], checkout, identity,
                 result.get("blocked"), result["conflicts"], tree]
     result["plan_id"] = hashlib.sha256(json.dumps(snapshot, separators=(",", ":")).encode("ascii")).hexdigest()
@@ -376,7 +398,8 @@ def local_merge(store, path, source, target, *, dry_run=True, expected_source=""
         if _target_checkout(git, dst) != checkout:
             raise go.GitOpError("Состояние рабочих копий изменилось; повтори превью")
         if checkout:
-            if _primary_id(git, store) != identity or not _clean_target(git, dst, target_sha):
+            if (_checkout_id(store, git, dest_git, dst, target_sha) != identity
+                    or not _clean_target(dest_git, dst, target_sha)):
                 raise go.GitOpError("Целевая рабочая копия изменилась или занята")
         _check_hook(git, "reference-transaction")
 
@@ -386,10 +409,12 @@ def local_merge(store, path, source, target, *, dry_run=True, expected_source=""
         result_sha = _prepare(git, source_sha, target_sha, tree, resolutions,
                               f"Merge branch '{source_branch}' into {target_branch}")
         recheck()
-    destination = nullcontext(git) if checkout else _temporary_checkout(git, target_branch)
+    destination = nullcontext(dest_git) if checkout else _temporary_checkout(git, target_branch)
     with destination as dest:
         _check_hook(dest, "reference-transaction")
-        if (_target_checkout(git, dst) != str(dest.root) or not _clean_target(dest, dst, target_sha)
+        if (_target_checkout(git, dst) != str(dest.root)
+                or (checkout and _checkout_id(store, git, dest, dst, target_sha) != identity)
+                or not _clean_target(dest, dst, target_sha)
                 or _tip(git, src) != source_sha or _tip(git, dst) != target_sha):
             raise go.GitOpError("Репозиторий изменился перед применением; повтори превью")
         _check_target_options(dest, target_branch)

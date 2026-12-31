@@ -114,6 +114,16 @@ def workspace_for_path(
         cur = Path(normalize_path(path))
     except OSError:  # папки может уже не быть
         return None
+    from . import gitops
+    try:
+        component = gitops.linked_component(store, cur)
+    except gitops.GitOpError as exc:
+        if strict:
+            raise WorkspaceError(str(exc)) from exc
+        return None
+    if component:
+        owner, identity = component
+        return store.get_workspace(owner), str(identity.main)
     # (глубина, привязанная ли, путь, workspace_id)
     cands: list[tuple[int, int, str, int]] = []
     for row in store.all_workspace_paths():

@@ -346,10 +346,13 @@ def _db_touch(argv: list[str], db_paths: list[str]) -> bool:
 def _guarded(store, path: str) -> tuple[bool, str]:
     """(guard включён для папки, репозиторий). Вне воркспейсов jwu — не наше дело."""
     from . import gitpolicy as gp
-    from .workspaces import workspace_for_path
+    from .workspaces import WorkspaceError, workspace_for_path
 
     real = path if os.path.isdir(path) else os.path.dirname(path)
-    found = workspace_for_path(store, real)
+    try:
+        found = workspace_for_path(store, real, strict=True)
+    except WorkspaceError:
+        return True, ""
     if found is None:
         return False, ""
     ws, _ = found

@@ -34,6 +34,32 @@ def conflict(store, repo, tmp_path):
     return start
 
 
+@pytest.mark.parametrize("mode", ["merge", "rebase"])
+def test_personal_linked_resolution_checks_policy_and_exact_files(store, repo, tmp_path, mode):
+    store.add_workspace_path(store.workspace_id, str(repo.resolve()))
+    copy = tmp_path.resolve() / "personal"
+    sh(repo, "worktree", "add", "-qb", "topic", str(copy))
+    for root, value in [(copy, "ours"), (repo, "theirs")]:
+        (root / "a.txt").write_text(value)
+        sh(root, "commit", "-qam", value)
+    sh(repo, "push", "-q", "origin", "develop")
+    ctx = go.context(store, str(copy), require_workspace=True)
+    assert go.sync(ctx, mode=mode, user_approved=True)["conflicts"] == ["a.txt"]
+    (copy / "a.txt").write_text("resolved\n")
+    (copy / "draft").write_text("keep")
+    ctx = go.context(store, str(copy), require_workspace=True)
+    with pytest.raises(go.GitOpError):
+        go.sync_continue(ctx, files=["a.txt", "draft"], user_approved=True)
+    ctx.policy.rules.insert(0, gp.Rule(name="deny", branch=["topic"], ops={"commit":"deny"}))
+    with pytest.raises(go.Blocked):
+        go.sync_continue(ctx, files=["a.txt"], user_approved=True)
+    assert sh(copy, "ls-files", "-u")
+    ctx.policy.rules.pop(0)
+    assert go.sync_continue(ctx, files=["a.txt"], user_approved=True)["ok"]
+    assert sh(copy, "show", "HEAD:a.txt") == "resolved"
+    assert sh(copy, "status", "--short") == "?? draft"
+
+
 def test_continue_does_not_stage_foreign_untracked_file(conflict):
     ctx, copy, _ = conflict()
     sh(copy, 'add', '--', '.dockerignore')

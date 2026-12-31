@@ -22,18 +22,22 @@ from ..core.store import Store
 
 def workspace_id_for_path(store, cwd):
     root = gitinfo.find_repo_root(cwd)
-    registered = gitops.registered_component(store, root) if root else None
-    if not root or ((root / ".git").is_file() and not registered):
-        raise ValueError("Не подтверждена привязка рабочей копии")
-    match = workspaces.workspace_for_path(store, registered[1] if registered else cwd, strict=True)
-    if not match or match[0].archived or (registered and registered[0] != match[0].id):
+    if not root:
+        raise ValueError("Не найден корень Git-репозитория")
+    if (root / ".git").is_file():
+        registered = gitops.linked_component(store, Path(cwd).resolve())
+        if not registered:
+            raise ValueError("Не подтверждена связанная копия. Проверьте привязку основного репозитория к workspace.")
+        return registered[0]
+    match = workspaces.workspace_for_path(store, cwd, strict=True)
+    if not match or match[0].archived:
         raise ValueError("Нет активного workspace для каталога Git")
     ws, binding = match
     if not any(p.path == binding for p in store.workspace_paths(ws.id)):
         raise ValueError("Не подтверждён исходный компонент")
-    if Path(binding).resolve() != (Path(registered[1]) if registered else root):
+    if Path(binding).resolve() != root:
         raise ValueError("Нужна точная привязка корня репозитория к workspace")
-    if root and not registered and workspaces.workspace_for_path(store, root, strict=True) != match:
+    if workspaces.workspace_for_path(store, root, strict=True) != match:
         raise ValueError("Разные привязки у каталога и корня репозитория")
     return ws.id
 

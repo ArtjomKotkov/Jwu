@@ -151,15 +151,68 @@ def test_conflict_leaves_git_objects_and_refs_untouched(setup):
     assert gp.audit_log(store) == []
 
 
-def test_refuses_target_in_linked_checkout(setup, tmp_path):
+@pytest.mark.parametrize("registered", [False, True])
+def test_clean_personal_linked_target(setup, tmp_path, registered):
+    store, repo, base = setup
+    source = edit(repo, "source.txt", "source\n")
+    linked = tmp_path.resolve() / "linked"
+    git(repo, "worktree", "add", "-q", str(linked), "target")
+    if registered:
+        store.add_workspace_path(store.workspace_id, str(linked))
+    before = checkout_state(repo)
+    preview = plan(setup)
+    assert preview["ok"] and preview["kind"] == "fast-forward"
+    assert preview["checkout"] == str(linked) and git(linked, "rev-parse", "HEAD") == base
+    with pytest.raises(go.Blocked):
+        apply(setup, preview)
+    assert apply(setup, preview, user_approved=True)["changed"]
+    assert git(linked, "rev-parse", "HEAD") == source and (linked / "source.txt").read_text() == "source\n"
+    assert checkout_state(repo) == before and not git(linked, "status", "--porcelain")
+
+
+def test_refuses_dirty_target_in_linked_checkout(setup, tmp_path):
     _, repo, base = setup
     edit(repo, "source.txt", "source\n")
     linked = tmp_path.resolve() / "linked"
     git(repo, "worktree", "add", "-q", str(linked), "target")
+    (linked / "local.txt").write_text("draft")
     preview = plan(setup)
-    assert not preview["ok"] and preview["blocked"] == "target-checked-out" and preview["checkout"] == str(linked)
+    assert not preview["ok"] and preview["blocked"] == "target-dirty-or-busy" and preview["checkout"] == str(linked)
     assert not apply(setup, preview, user_approved=True)["changed"]
     assert git(linked, "rev-parse", "HEAD") == base and not (linked / "source.txt").exists()
+    assert (linked / "local.txt").read_text() == "draft"
+
+
+@pytest.mark.parametrize("change", ["lock", "other-workspace", "job", "replaced", "dirty", "index", "origin"])
+def test_recheck_personal_target_after_preview(setup, change):
+    store, repo, base = setup
+    edit(repo, "source.txt", "source\n")
+    linked = repo.parent / "linked"
+    git(repo, "worktree", "add", "-q", str(linked), "target")
+    preview = plan(setup)
+    assert preview["ok"]
+    if change == "lock":
+        git(repo, "worktree", "lock", str(linked))
+    if change == "other-workspace":
+        other = store.create_workspace("elsewhere")
+        store.add_workspace_path(other.id, str(linked))
+    if change == "job":
+        job = store.create_job("TEST-1")
+        store.add_job_resource(job.id, "worktree", str(linked), {"repo":str(repo), "branch":"target"})
+    if change == "replaced":
+        git(repo, "worktree", "remove", str(linked))
+        git(repo, "worktree", "add", "-q", str(linked), "target")
+    if change == "dirty":
+        (linked / "common.txt").write_text("draft")
+    if change == "index":
+        git(linked, "update-index", "--skip-worktree", "common.txt")
+    if change == "origin":
+        git(repo, "config", "extensions.worktreeConfig", "true")
+        git(linked, "config", "--worktree", "remote.origin.url", "https://different.invalid/other.git")
+    with pytest.raises(go.GitOpError):
+        apply(setup, preview, user_approved=True)
+    assert git(linked, "rev-parse", "HEAD") == base
+    assert not (linked / "source.txt").exists()
 
 
 def test_fast_forward_updates_clean_main_checkout(setup):
@@ -582,13 +635,14 @@ def test_resolve_exact_result_including_uncontested_changes(setup, opened):
     assert len(git(repo, "worktree", "list").splitlines()) == len(before[3].splitlines())
 
 
-def test_unregistered_linked_caller_is_not_a_registered_task(setup):
+def test_personal_linked_source_resolves_to_primary_without_job(setup):
     store, repo, _ = setup
     git(repo, "switch", "-q", "target")
     path = repo.parent / "unregistered-copy"
     git(repo, "worktree", "add", "-q", str(path), "feature/source")
-    with pytest.raises(go.GitOpError, match="зарегистрированный"):
-        plan((store, path, setup[2]))
+    result = plan((store, path, setup[2]))
+    assert result["repository"] == str(repo) and result["ok"]
+    assert not store.list_jobs()
 
 
 def test_rejects_binary_conflict_resolution_before_gate(setup):

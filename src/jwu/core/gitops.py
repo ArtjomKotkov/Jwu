@@ -73,6 +73,7 @@ class Ctx:
     origin_target: str = ""
     removal_attempt: str | None = None
     ambiguous_origin: bool = False
+    linked_identity: linked_worktree.Identity | None = None
 
     def require_write(self, *, creating: bool = False, removing_job_worktree: bool = False) -> None:
         """Recheck before admission and each write. SQLite cannot fence an already running Git."""
@@ -80,6 +81,13 @@ class Ctx:
             raise GitOpError("У origin несколько URL. Нельзя однозначно определить сервер для записи.")
         try:
             current = _job_of(self.store, self.root, strict=True, removal_attempt=self.removal_attempt)
+            if self.linked_identity:
+                current_link = linked_component(self.store, Path(self.root), runner=self.runner)
+                if (not current_link or current_link[0] != self.store.workspace_id
+                        or current_link[1].nodes != self.linked_identity.nodes
+                        or current_link[1].main != self.linked_identity.main):
+                    raise GitOpError("Изменился исходный репозиторий рабочей копии.")
+                check_linked_origin(self.runner, current_link[1])
             # jobspace authorizes creation from the main checkout, with the destination job on ctx.
             if creating and current is None:
                 current = self.job_id
@@ -182,15 +190,23 @@ def context(store: "Store", path: str, *, runner: Runner = _run, notify: Optiona
     if not info:
         raise GitOpError(f"{path}: не git-репозиторий")
     job_id = _job_of(store, info["root"])
-    if require_workspace and job_id is not None:
-        registered = registered_component(store, Path(path).resolve())
-        if not registered or registered[0] != store.workspace_id:
-            raise GitOpError("Не подтверждена точная регистрация копии в workspace")
-    elif job_id is None and (require_workspace or store.all_workspace_paths()):
+    linked_identity = None
+    if require_workspace or (job_id is None and store.all_workspace_paths()):
         from .git_command import workspace_id_for_path
 
         try:
-            if workspace_id_for_path(store, Path(path).resolve()) != store.workspace_id:
+            root = Path(info["root"])
+            if (root / ".git").is_file():
+                component = linked_component(store, Path(path).resolve(), runner=runner)
+                if not component or component[0] != store.workspace_id:
+                    raise GitOpError("Не подтверждён основной репозиторий связанной копии в этом workspace")
+                if component[1].root != root:
+                    raise GitOpError("Корень копии не совпадает с результатом Git.")
+                if job_id is None:
+                    linked_identity = component[1]
+            elif job_id is not None:
+                raise GitOpError("Не подтверждена точная регистрация копии в workspace")
+            elif workspace_id_for_path(store, Path(path).resolve()) != store.workspace_id:
                 raise GitOpError("Репозиторий принадлежит другому workspace")
         except ValueError as exc:
             raise GitOpError(str(exc)) from exc
@@ -204,7 +220,7 @@ def context(store: "Store", path: str, *, runner: Runner = _run, notify: Optiona
     return Ctx(store=store, path=path, root=info["root"], remote=info["remote"], branch=info["branch"],
                head=info["head"], where="job" if job_id else gp.where_of(store, info["root"]), policy=policy,
                job_id=job_id, runner=runner, notify=notify, server=server or "", ambiguous_origin=server is None,
-               origin_target=info.get("target", ""))
+               origin_target=info.get("target", ""), linked_identity=linked_identity)
 
 
 def _policy_server(policy, runner, root, remote, *, allow_read=False):
@@ -1149,7 +1165,7 @@ def sync(ctx: Ctx, *, target: str = "", mode: str = "", user_approved: bool = Fa
         _record(ctx, f"{mode} origin/{target}: конфликты в {len(conflicts)} файлах (backup {ref})")
         return {"ok": False, "conflicts": conflicts, "mode": mode, "target": target, "backup": ref,
                 "next": "реши конфликты и вызови jwu_git_sync(action='continue', files=..., "
-                        "job_id=..., user_approved=True), либо action='abort'", "output": out[-1500:]}
+                        "user_approved=True), либо action='abort'", "output": out[-1500:]}
     _record(ctx, f"{mode} origin/{target} → {ctx.head[:8]} (backup {ref})")
     return {"ok": True, "mode": mode, "target": target, "head": ctx.head[:12], "backup": ref}
 
@@ -1166,8 +1182,12 @@ def sync_continue(ctx: Ctx, *, files: Optional[list[str]] = None, job_id: Option
     bound = _sync_context(ctx, st["in_progress"], job_id)
     conflicts = _sync_conflicts(ctx)
     if files is not None:
-        if job_id is None or not user_approved:
-            raise GitOpError("Для принятия конфликтов нужны зарегистрированная активная работа и подтверждение пользователя")
+        if not user_approved:
+            raise GitOpError("Для принятия конфликтов нужно подтверждение пользователя")
+        if job_id is None:
+            from .git_command import workspace_id_for_path
+            if workspace_id_for_path(ctx.store, Path(ctx.root)) != ctx.store.workspace_id:
+                raise GitOpError("Копия принадлежит другому workspace")
         if not conflicts or sorted(files) != conflicts:
             raise GitOpError(f"Перечисли точные пути всех нерешённых конфликтов: {conflicts!r}")
         if any((Path(ctx.root) / p).is_dir() for p in files):
@@ -1185,7 +1205,12 @@ def sync_continue(ctx: Ctx, *, files: Optional[list[str]] = None, job_id: Option
     paths = [f":(top,exclude,literal){p}" for p in conflicts]
     if not ctx.ok("diff", "--quiet", "--", *paths):
         raise GitOpError("Есть посторонние неиндексированные изменения")
-    _sync_gate(bound, st["in_progress"], user_approved, f"continue {st['in_progress']}: {conflicts!r}")
+    detail = f"continue {st['in_progress']}: {conflicts!r}"
+    if files and job_id is None:
+        gate_all(bound, [(op, bound.branch) for op in ("sync", "git:" + st["in_progress"], "add", "commit")],
+                 user_approved=user_approved, detail=detail)
+    else:
+        _sync_gate(bound, st["in_progress"], user_approved, detail)
     if files:
         ctx.write("--literal-pathspecs", "add", "--", *files)
         if _sync_conflicts(ctx) or _sync_index(ctx, approved) != saved["index"]:
@@ -1642,9 +1667,19 @@ def allowed_place(store: "Store", repo_root: str, path: Path) -> bool:
     return any(path != r and str(path).startswith(str(r) + "/") for r in roots)
 
 
-def registered_component(store: "Store", path: Path) -> tuple[int, str] | None:
-    """Prove which component owns a registered linked checkout before routing work."""
-    from .gitinfo import find_repo_root
+def check_linked_origin(runner, identity):
+    """A per-worktree override must not silently select a different repository policy."""
+    for mode in ([], ["--push"]):
+        args = ["remote", "get-url", *mode, "--all", "origin"]
+        main = runner(["git", "-C", str(identity.main), *args])
+        linked = runner(["git", "-C", str(identity.root), *args])
+        if main[0] not in (0, 2) or main != linked:
+            raise GitOpError("У связанной копии и основного репозитория разные адреса origin.")
+
+
+def linked_component(store: "Store", path: Path, *, runner=_run) -> tuple[int, linked_worktree.Identity] | None:
+    """A linked checkout inherits the exact registered primary root, regardless of job tracking."""
+    from .gitinfo import find_repo_root, _git_dir
 
     root = find_repo_root(path)
     if root is None or not (root / ".git").is_file():
@@ -1654,20 +1689,42 @@ def registered_component(store: "Store", path: Path) -> tuple[int, str] | None:
         " WHERE kind = 'worktree' AND removed_at = '' AND ref = ?",
         (str(root),),
     ).fetchall()
-    if not rows:
-        return None
-    if len(rows) != 1:
+    if len(rows) > 1:
         raise GitOpError(f"Неоднозначная регистрация рабочей копии: {root}")
-    row = rows[0]
+    row = rows[0] if rows else None
+    paths = store.all_workspace_paths()
     try:
-        store.check_worktree_path(root, resource_id=row["id"])
-        repo = Path(json.loads(row["meta"])["repo"])
-        identity = linked_worktree.identify(_run, root, source=repo, detached=True)
+        if row:
+            repo = Path(json.loads(row["meta"])["repo"])
+        else:
+            admin = _git_dir(root)
+            if not admin or admin.parent.name != "worktrees":
+                return None
+            repo = admin.parent.parent.parent
+        owners = {p.workspace_id for p in paths if p.path == str(repo)}
+        if not owners and not row and not any(path.is_relative_to(p.path) for p in paths):
+            return None
+        if len(owners) != 1:
+            raise GitOpError(f"Не найдена однозначная привязка основного репозитория {repo} к workspace.")
+        owner, = owners
+        if row and row["workspace_id"] != owner:
+            raise GitOpError("Рабочая копия и основной репозиторий относятся к разным workspace.")
+        for location in {root, path}:
+            direct = [p for p in paths if location.is_relative_to(p.path)]
+            if direct and max(direct, key=lambda p: len(Path(p.path).parts)).workspace_id != owner:
+                raise GitOpError("Папка связанной копии относится к другому workspace.")
+        ws = store.get_workspace(owner)
+        if not ws or ws.archived:
+            raise GitOpError("Workspace основного репозитория архивирован.")
+        store.check_worktree_path(root, resource_id=row["id"] if row else None)
+        identity = linked_worktree.identify(runner, root, source=repo, detached=True)
         if identity.main != repo:
             raise ValueError("Не совпал основной репозиторий")
-    except (JobWorktreeConflict, ValueError, KeyError, TypeError) as exc:
-        raise GitOpError(f"Не подтверждена регистрация рабочей копии: {root}") from exc
-    return row["workspace_id"], str(repo)
+        if not row:
+            store.check_worktree_path(identity.admin)
+    except (ValueError, KeyError, TypeError, OSError) as exc:
+        raise GitOpError(f"Не подтверждена связь рабочей копии {root} с исходным репозиторием: {exc}") from exc
+    return owner, identity
 
 
 @gp.audited_operation

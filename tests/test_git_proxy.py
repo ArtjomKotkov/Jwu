@@ -226,7 +226,7 @@ def test_registered_checkout_in_shared_jobs_dir(repo):
     jobs = repo.parent / "jobs"
     copy = jobs / "copy"
     git(repo, "worktree", "add", "-qb", "topic", copy)
-    assert proxy(copy, "status").returncode
+    assert proxy(copy, "status").returncode == 0
     with Store(db_path()) as store:
         team = store.get_workspace_by_slug("team")
         other = workspaces.create(store, "other")

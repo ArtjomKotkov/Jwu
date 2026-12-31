@@ -1367,7 +1367,7 @@ async def jwu_git_sync(path: str = "", action: str = "start", target: str = "", 
     target и mode по умолчанию из политики репозитория; перед этим backup-ссылка) | continue
     (конфликты решены — завершить) | abort (отменить merge/rebase). Конфликт — ok:false и список
     файлов. После правки вызови continue с точным списком всех ещё конфликтующих files,
-    абсолютным path рабочей копии активной работы и user_approved=True; job_id можно указать для сверки. Без files
+    абсолютным path этой копии и user_approved=True. Для личной копии job_id не нужен. Без files
     continue ничего не индексирует. Посторонние staged/изменённые tracked файлы блокируют продолжение;
     untracked не добавляются. Откатить всё — jwu_git_undo(backup)."""
     from .core import gitops
@@ -1394,8 +1394,9 @@ async def jwu_git_local_merge(workspace: str, path: str, source: str, target: st
     """Влить source в target: только локальные ветки, без переключения, fetch и push.
 
     Обязательны workspace (slug или id) и абсолютный path зарегистрированного корня
-    основного репозитория или зарегистрированной копии ветки-источника. Цель может быть свободна
-    или открыта в чистой основной копии. Для простых конфликтов можно передать resolutions
+    основного репозитория или его связанной копии ветки-источника. Цель может быть свободна
+    или открыта в чистой основной или личной связанной копии. Сверь checkout из превью.
+    Для простых конфликтов можно передать resolutions
     {путь: точный итоговый текст UTF-8} для всех конфликтных файлов: сначала новый preview, затем тот же ввод.
     Сначала dry_run=True. Для применения повтори те же workspace, path, source и target с dry_run=False
     и тремя значениями из превью: expected_source, expected_target и expected_plan=plan_id.
@@ -4472,25 +4473,13 @@ async def jwu_resolve_workspace(directory: str) -> dict:
 
 
 def _resolve_directory(store, directory):
-    from .core import gitops
-
     path = Path(directory).expanduser()
     if not path.is_absolute() or not path.is_dir():
         return {"source": "invalid_directory"}
     path = path.resolve()
     try:
-        copy = gitops.registered_component(store, path)
-        if copy:
-            owner, repo = copy
-            hit = ws_mod.workspace_for_path(store, repo, strict=True)
-            if not hit or hit[0].id != owner:
-                return {"source": "ambiguous"}
-            direct = [r for r in local_ops.all_paths(store) if path.is_relative_to(r.path)]
-            if direct and max(direct, key=lambda r: len(Path(r.path).parts)).workspace_id != owner:
-                return {"source": "ambiguous"}
-        else:
-            hit = ws_mod.workspace_for_path(store, path, strict=True)
-    except (ws_mod.WorkspaceError, gitops.GitOpError):
+        hit = ws_mod.workspace_for_path(store, path, strict=True)
+    except ws_mod.WorkspaceError:
         return {"source": "ambiguous"}
     if not hit or hit[0].archived:
         return {"source": "unbound"}
@@ -4499,11 +4488,10 @@ def _resolve_directory(store, directory):
     result = {"source": "cwd", "directory": str(path), "matched_path": root,
               "workspace": ws.slug, "provider": ws.provider,
               "tags": binding.tags if binding else [], "version": _version()}
-    if copy:
-        result["component_path"] = repo
-    elif binding:
+    if binding:
         repo_root = gitinfo.find_repo_root(path)
-        result["component_path"] = str(repo_root) if repo_root and repo_root.is_relative_to(root) else root
+        result["component_path"] = (str(repo_root) if repo_root and repo_root.is_relative_to(root)
+                                    and not (repo_root / ".git").is_file() else root)
     if "component_path" in result:
         from .core.chat_targets import trusted_target
         target = trusted_target(store, result["component_path"])

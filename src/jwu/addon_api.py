@@ -115,14 +115,10 @@ def workspace_slug(store: "Store") -> str:
 
 
 def graph_checkout(state, directory, *, require_clean=False):
-    from pathlib import Path
     from .core import gitops
 
     store = _storage(state)
-    ctx = gitops.context(store, str(directory), register_policy=False)
-    if ctx.job_id is None and not any(Path(p.path).resolve() == Path(ctx.root).resolve()
-                                      for p in store.workspace_paths(store.workspace_id)):
-        raise ValueError("unregistered checkout")
+    ctx = gitops.context(store, str(directory), register_policy=False, require_workspace=True)
     if require_clean and gitops.status(ctx)["files"]:
         raise ValueError("PR checkout has local changes; use the exact revision diff")
     return SimpleNamespace(root=ctx.root, head=ctx.head, branch=ctx.branch,
